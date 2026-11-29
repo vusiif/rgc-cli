@@ -766,6 +766,8 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
         scale,
         max_dimension,
         diff_ref: preloaded_diff_ref,
+        diff_ref_arc: None,
+        retain_pre_diff_image: false,
         diff_threshold,
         crop_changed,
         highlight_diff,

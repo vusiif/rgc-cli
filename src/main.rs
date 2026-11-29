@@ -15,6 +15,7 @@ pub mod mcp;
 pub mod output;
 pub mod pipeline;
 pub mod som;
+pub mod stdio;
 pub mod template;
 pub mod transform;
 
@@ -125,6 +126,13 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
     if args.mcp {
         mcp::run_mcp_server()
             .map_err(|e| ApiError::new(ErrorCode::IoError, format!("MCP server error: {e}")))?;
+        return Ok(());
+    }
+
+    // 0.2. Handle persistent JSONL stdio pipe mode
+    if args.stdio {
+        stdio::run_stdio_server()
+            .map_err(|e| ApiError::new(ErrorCode::IoError, format!("Stdio server error: {e}")))?;
         return Ok(());
     }
 
@@ -249,7 +257,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
     }
 
     if args.open
-        && args.clipboard
+        && (args.clipboard || args.base64)
         && destination == OutputDestination::Auto
         && args.output.is_none()
         && args.output_file.is_none()
@@ -257,7 +265,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
     {
         return Err(ApiError::new(
             ErrorCode::BadArgs,
-            "Cannot use '--open' in clipboard-only mode: no file was saved to disk.",
+            "Cannot use '--open' in clipboard-only or base64-only mode: no file was saved to disk.",
         )
         .with_stage("argument_validation")
         .with_suggestion(
@@ -606,6 +614,8 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
         scale: args.scale,
         max_dimension: args.max_dimension,
         diff_ref,
+        diff_ref_arc: None,
+        retain_pre_diff_image: false,
         diff_threshold: args.diff_threshold,
         crop_changed: args.crop_changed,
         highlight_diff: args.highlight_diff,
@@ -675,7 +685,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
 
     if is_stdout {
         output::write_to_stdout(&dynamic_image, format, args.quality)?;
-    } else if destination != OutputDestination::Auto || !args.clipboard {
+    } else if destination != OutputDestination::Auto || (!args.clipboard && !args.base64) {
         let saved_path = output::save_image(&dynamic_image, &destination, format, args.quality)?;
 
         if let Ok(meta) = fs::metadata(&saved_path) {
@@ -750,6 +760,17 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
 
     // 7. Handle JSON output mode
     if args.json {
+        let (image_base64, mime_type) = if args.base64 {
+            let (b64, mime, encoded_len) =
+                output::encode_image_base64(&dynamic_image, format, args.quality)?;
+            if file_size_bytes.is_none() {
+                file_size_bytes = Some(encoded_len);
+            }
+            (Some(b64), Some(mime.to_string()))
+        } else {
+            (None, None)
+        };
+
         let result_payload = CaptureResultJson {
             status: "success".to_string(),
             path: saved_path_buf.map(|p| p.display().to_string()),
@@ -771,6 +792,8 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
             coordinates: coordinates_info,
             matches: template_matches,
             tiles: tile_diff_result.map(|t| t.tiles),
+            image_base64,
+            mime_type,
         };
         print_json_success(result_payload)?;
     }

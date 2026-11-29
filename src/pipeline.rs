@@ -14,6 +14,8 @@
 //! 9. Action verification click markers and drag trajectories
 //! 10. CoordinateTransform synthesis with bidirectional mapping across all metadata
 
+use std::sync::Arc;
+
 use image::{DynamicImage, RgbaImage};
 
 use crate::action::{self, ClickMarker, DragMarker};
@@ -38,6 +40,10 @@ pub struct PipelineOptions {
     pub scale: Option<f64>,
     pub max_dimension: Option<u32>,
     pub diff_ref: Option<DynamicImage>,
+    /// Optional shared reference image to avoid deep-cloning cached baselines across frames.
+    pub diff_ref_arc: Option<Arc<DynamicImage>>,
+    /// Retain the sanitized/scaled Stage 3 image (pre-diff-crop and pre-overlays) in `PipelineResult::pre_diff_image` when post-Stage-3 mutations occur.
+    pub retain_pre_diff_image: bool,
     pub diff_threshold: u8,
     pub crop_changed: bool,
     pub highlight_diff: bool,
@@ -62,6 +68,8 @@ pub struct PipelineOptions {
 #[derive(Debug)]
 pub struct PipelineResult {
     pub image: DynamicImage,
+    /// Present only when `retain_pre_diff_image` was true and post-Stage-3 cropping or overlays modified the image.
+    pub pre_diff_image: Option<DynamicImage>,
     pub cursor: Option<CursorInfo>,
     pub diff: Option<DiffResult>,
     pub elements: Option<Vec<UiElement>>,
@@ -220,24 +228,46 @@ pub fn execute_image_pipeline(
 
     // Stage 4: Visual diff comparison against reference image
     let mut diff_crop_offset = (0u32, 0u32);
-    let diff_result = if let Some(ref ref_image) = options.diff_ref {
-        let diff = output::calculate_image_diff(&current_img, ref_image, options.diff_threshold);
+    let effective_diff_ref = options.diff_ref_arc.as_deref().or(options.diff_ref.as_ref());
+    let diff_result = effective_diff_ref
+        .map(|ref_image| output::calculate_image_diff(&current_img, ref_image, options.diff_threshold));
 
-        if options.crop_changed {
-            if let Some(ref bbox) = diff.bbox {
-                let padding = 8u32;
-                diff_crop_offset = (
-                    bbox.x.saturating_sub(padding),
-                    bbox.y.saturating_sub(padding),
-                );
-                current_img = output::crop_to_diff_bbox(current_img, bbox, padding);
-            }
-        }
+    let will_crop = options.crop_changed
+        && diff_result
+            .as_ref()
+            .and_then(|d| d.bbox.as_ref())
+            .is_some();
+    let will_draw_highlight = options.highlight_diff
+        && diff_result
+            .as_ref()
+            .and_then(|d| d.bbox.as_ref())
+            .is_some();
+    let will_mutate_post_stage3 = will_crop
+        || will_draw_highlight
+        || options.grid.is_some()
+        || options.timestamp
+        || options.tag.is_some()
+        || options.som
+        || options.template_match.as_ref().is_some_and(|t| t.highlight)
+        || !options.clicks.is_empty()
+        || !options.drags.is_empty();
 
-        Some(diff)
+    let pre_diff_image = if options.retain_pre_diff_image && will_mutate_post_stage3 {
+        Some(current_img.clone())
     } else {
         None
     };
+
+    if will_crop {
+        if let Some(bbox) = diff_result.as_ref().and_then(|d| d.bbox.as_ref()) {
+            let padding = 8u32;
+            diff_crop_offset = (
+                bbox.x.saturating_sub(padding),
+                bbox.y.saturating_sub(padding),
+            );
+            current_img = output::crop_to_diff_bbox(current_img, bbox, padding);
+        }
+    }
 
     let mut rgba = current_img.into_rgba8();
 
@@ -397,6 +427,7 @@ pub fn execute_image_pipeline(
 
     Ok(PipelineResult {
         image: DynamicImage::ImageRgba8(rgba),
+        pre_diff_image,
         cursor: final_cursor,
         diff: diff_result,
         elements: detected_elements,
@@ -778,5 +809,48 @@ mod tests {
 
         assert_eq!(processed.width(), 100);
         assert_eq!(processed.height(), 100);
+    }
+
+    #[test]
+    fn test_execute_image_pipeline_diff_ref_arc_and_retain_pre_diff() {
+        let mut prev_rgba = image::RgbaImage::new(100, 100);
+        for p in prev_rgba.pixels_mut() {
+            *p = image::Rgba([10, 20, 30, 255]);
+        }
+        let prev_arc = Arc::new(DynamicImage::ImageRgba8(prev_rgba.clone()));
+
+        // Modify a 10x10 patch in current frame and request crop_changed + grid + retain_pre_diff_image
+        let mut curr_rgba = prev_rgba;
+        for y in 40..50 {
+            for x in 40..50 {
+                curr_rgba.put_pixel(x, y, image::Rgba([250, 250, 250, 255]));
+            }
+        }
+        let curr_raw = DynamicImage::ImageRgba8(curr_rgba.clone());
+
+        let opts = PipelineOptions {
+            diff_ref_arc: Some(Arc::clone(&prev_arc)),
+            retain_pre_diff_image: true,
+            diff_threshold: 10,
+            crop_changed: true,
+            grid: Some(25),
+            ..Default::default()
+        };
+
+        let res = execute_image_pipeline(curr_raw, 1.0, (0, 0), Some((0, 0)), &opts).unwrap();
+        let diff = res.diff.expect("Diff should be computed from diff_ref_arc");
+        assert!(diff.changed);
+        assert_eq!(diff.changed_pixels, 100);
+        // Output image was cropped around 10x10 patch + 8px padding on each side = 26x26
+        assert_eq!(res.image.width(), 26);
+        assert_eq!(res.image.height(), 26);
+
+        // Pre-diff retained image remains full 100x100 and ungridded
+        let pre = res
+            .pre_diff_image
+            .expect("pre_diff_image should be retained when mutated");
+        assert_eq!(pre.width(), 100);
+        assert_eq!(pre.height(), 100);
+        assert_eq!(pre.to_rgba8().get_pixel(25, 0), &image::Rgba([10, 20, 30, 255]));
     }
 }

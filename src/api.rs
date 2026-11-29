@@ -294,6 +294,10 @@ pub struct CaptureResultJson {
     pub matches: Option<Vec<TemplateMatchResult>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tiles: Option<Vec<crate::transform::DiffTile>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_base64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
 }
 
 /// Structured JSON representation of the continuous recording result.
@@ -309,4 +313,45 @@ pub struct RecordResultJson {
     pub height: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_capture_result_json_base64_serialization() {
+        let base = CaptureResultJson {
+            status: "success".to_string(),
+            path: None,
+            width: 100,
+            height: 50,
+            format: ImageFormat::Png,
+            clipboard: false,
+            size_bytes: Some(12),
+            diff: None,
+            cursor: None,
+            elements: None,
+            action_verification: None,
+            clicks: None,
+            drags: None,
+            coordinates: None,
+            matches: None,
+            tiles: None,
+            image_base64: None,
+            mime_type: None,
+        };
+        let without_b64 = serde_json::to_string(&base).unwrap();
+        assert!(!without_b64.contains("imageBase64"));
+        assert!(!without_b64.contains("mimeType"));
+
+        let with_b64 = CaptureResultJson {
+            image_base64: Some("AQID".to_string()),
+            mime_type: Some("image/png".to_string()),
+            ..base
+        };
+        let serialized = serde_json::to_string(&with_b64).unwrap();
+        assert!(serialized.contains(r#""imageBase64":"AQID""#));
+        assert!(serialized.contains(r#""mimeType":"image/png""#));
+    }
 }

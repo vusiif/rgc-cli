@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use image::DynamicImage;
-use log::debug;
+use log::{debug, warn};
 use xcap::Window;
 
 use crate::capture::screen::get_monitors;
@@ -108,6 +108,109 @@ pub fn find_window<'a>(windows: &'a [Window], query: &str) -> Result<&'a Window,
     Err(CaptureError::WindowNotFound(query.to_string()))
 }
 
+/// Compute physical monitor-relative crop bounds `(x, y, width, height)` for a window.
+///
+/// Returns `None` if the window has zero area or does not overlap the monitor.
+pub fn compute_monitor_relative_window_crop(
+    win_x: i32,
+    win_y: i32,
+    win_w: u32,
+    win_h: u32,
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: u32,
+    mon_h: u32,
+    scale_factor: f32,
+) -> Option<(u32, u32, u32, u32)> {
+    if win_w == 0 || win_h == 0 || mon_w == 0 || mon_h == 0 {
+        return None;
+    }
+
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor as f64
+    } else {
+        1.0
+    };
+
+    let rel_x = ((win_x - mon_x) as f64 * scale).round() as i64;
+    let rel_y = ((win_y - mon_y) as f64 * scale).round() as i64;
+    let phys_w = (win_w as f64 * scale).round() as i64;
+    let phys_h = (win_h as f64 * scale).round() as i64;
+
+    let max_w = mon_w as i64;
+    let max_h = mon_h as i64;
+
+    let x0 = rel_x.clamp(0, max_w);
+    let y0 = rel_y.clamp(0, max_h);
+    let x1 = (rel_x + phys_w).clamp(0, max_w);
+    let y1 = (rel_y + phys_h).clamp(0, max_h);
+
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+
+    Some((x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
+}
+
+fn capture_window_via_monitor_crop(target: &Window) -> Result<image::RgbaImage, String> {
+    let win_x = target.x().map_err(|e| format!("window.x(): {e}"))?;
+    let win_y = target.y().map_err(|e| format!("window.y(): {e}"))?;
+    let win_w = target.width().map_err(|e| format!("window.width(): {e}"))?;
+    let win_h = target.height().map_err(|e| format!("window.height(): {e}"))?;
+
+    let monitor = target
+        .current_monitor()
+        .map_err(|e| format!("window.current_monitor(): {e}"))?;
+    let mon_x = monitor.x().unwrap_or(0);
+    let mon_y = monitor.y().unwrap_or(0);
+    let mon_w = monitor.width().map_err(|e| format!("monitor.width(): {e}"))?;
+    let mon_h = monitor.height().map_err(|e| format!("monitor.height(): {e}"))?;
+    let scale_factor = monitor.scale_factor().unwrap_or(1.0);
+
+    let (crop_x, crop_y, crop_w, crop_h) = compute_monitor_relative_window_crop(
+        win_x,
+        win_y,
+        win_w,
+        win_h,
+        mon_x,
+        mon_y,
+        mon_w,
+        mon_h,
+        scale_factor,
+    )
+    .ok_or_else(|| {
+        format!(
+            "window bounds ({win_x}, {win_y}, {win_w}x{win_h}) do not overlap monitor ({mon_x}, {mon_y}, {mon_w}x{mon_h})"
+        )
+    })?;
+
+    debug!(
+        "Fallback monitor-region crop: x={}, y={}, w={}, h={} (scale={})",
+        crop_x, crop_y, crop_w, crop_h, scale_factor
+    );
+    monitor
+        .capture_region(crop_x, crop_y, crop_w, crop_h)
+        .map_err(|e| format!("monitor.capture_region(): {e}"))
+}
+
+fn capture_target_image(target: &Window) -> Result<DynamicImage, CaptureError> {
+    match target.capture_image() {
+        Ok(raw) => Ok(DynamicImage::ImageRgba8(raw)),
+        Err(err) => {
+            warn!(
+                "Direct window capture failed ({err}); falling back to monitor-region crop"
+            );
+            match capture_window_via_monitor_crop(target) {
+                Ok(raw) => Ok(DynamicImage::ImageRgba8(raw)),
+                Err(fallback_err) => {
+                    warn!("Monitor-region crop fallback also failed: {fallback_err}");
+                    Err(CaptureError::WindowCaptureFailed(err))
+                }
+            }
+        }
+    }
+}
+
 /// Capture screenshot of an application window identified by ID or title substring.
 pub fn capture_window(query: &str) -> Result<DynamicImage, CaptureError> {
     let windows = get_windows()?;
@@ -122,10 +225,7 @@ pub fn capture_window(query: &str) -> Result<DynamicImage, CaptureError> {
     }
 
     debug!("Capturing window id={}, title={:?}", id, title);
-    let raw = target
-        .capture_image()
-        .map_err(CaptureError::WindowCaptureFailed)?;
-    Ok(DynamicImage::ImageRgba8(raw))
+    capture_target_image(target)
 }
 
 /// Compute non-transparent bounding box and client area inset to trim system drop shadows and titlebars.
@@ -355,10 +455,7 @@ pub fn capture_window_instance(
         "Capturing window id={}, title={:?}, bounds=({}, {}) {}x{}",
         id, title, win_x, win_y, win_w, win_h
     );
-    let raw = target
-        .capture_image()
-        .map_err(CaptureError::WindowCaptureFailed)?;
-    let mut img = DynamicImage::ImageRgba8(raw);
+    let mut img = capture_target_image(target)?;
 
     let scale_factor = get_monitors()
         .ok()
@@ -631,5 +728,38 @@ mod tests {
 
         // 7. Empty monitors list -> fallback to 1.0
         assert_eq!(find_best_monitor_scale_factor(&[], 100, 100, 800, 600), 1.0);
+    }
+
+    #[test]
+    fn test_compute_monitor_relative_window_crop() {
+        // 1. Standard 1.0x DPI window inside primary monitor
+        assert_eq!(
+            compute_monitor_relative_window_crop(100, 200, 800, 600, 0, 0, 1920, 1080, 1.0),
+            Some((100, 200, 800, 600))
+        );
+
+        // 2. Fractional 150% DPI (1.4997071) maximized window: 1707x960 logical -> clamped to 2560x1440 physical
+        assert_eq!(
+            compute_monitor_relative_window_crop(
+                0, 0, 1708, 961, 0, 0, 2560, 1440, 1.499_707_1
+            ),
+            Some((0, 0, 2560, 1440))
+        );
+
+        // 3. Partially off-screen window on left/top edge gets clamped cleanly
+        assert_eq!(
+            compute_monitor_relative_window_crop(-10, -20, 200, 100, 0, 0, 1920, 1080, 1.0),
+            Some((0, 0, 190, 80))
+        );
+
+        // 4. Completely off-screen or zero-size window returns None
+        assert_eq!(
+            compute_monitor_relative_window_crop(3000, 0, 400, 300, 0, 0, 1920, 1080, 1.0),
+            None
+        );
+        assert_eq!(
+            compute_monitor_relative_window_crop(100, 100, 0, 300, 0, 0, 1920, 1080, 1.0),
+            None
+        );
     }
 }

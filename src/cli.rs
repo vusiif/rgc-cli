@@ -163,6 +163,15 @@ impl ImageFormat {
             ImageFormat::Gif => "gif",
         }
     }
+
+    pub fn mime_type(&self) -> &'static str {
+        match self {
+            ImageFormat::Png => "image/png",
+            ImageFormat::Jpeg => "image/jpeg",
+            ImageFormat::Webp => "image/webp",
+            ImageFormat::Gif => "image/gif",
+        }
+    }
 }
 
 impl std::fmt::Display for ImageFormat {
@@ -242,9 +251,9 @@ pub struct Cli {
     #[arg(
         long = "mcp",
         conflicts_with_all = [
-            "doctor", "list_monitors", "list_windows", "completions", "benchmark", "monitor", "window", "active_window", "client_only", "all_monitors", "region", "around_cursor", "output",
+            "doctor", "stdio", "list_monitors", "list_windows", "completions", "benchmark", "monitor", "window", "active_window", "client_only", "all_monitors", "region", "around_cursor", "output",
             "output_file", "output_dir", "clipboard", "delay", "format",
-            "coords", "json", "scale", "max_dimension", "quality", "open", "mask", "mask_window", "exclude_window",
+            "coords", "json", "base64", "scale", "max_dimension", "quality", "open", "mask", "mask_window", "exclude_window",
             "grid", "diff_with", "diff_threshold", "crop_changed", "highlight_diff", "tile_diff", "tile_size",
             "timestamp", "tag", "wait_change", "wait_stable", "wait_window", "wait_template", "wait_timeout", "wait_interval",
             "cursor", "highlight_cursor", "record", "fps",
@@ -253,6 +262,22 @@ pub struct Cli {
         ]
     )]
     pub mcp: bool,
+
+    /// Start persistent JSONL stdio pipe mode for low-latency captures with in-memory previous-frame diff caching
+    #[arg(
+        long = "stdio",
+        conflicts_with_all = [
+            "doctor", "mcp", "list_monitors", "list_windows", "completions", "benchmark", "monitor", "window", "active_window", "client_only", "all_monitors", "region", "around_cursor", "output",
+            "output_file", "output_dir", "clipboard", "delay", "format",
+            "coords", "json", "base64", "scale", "max_dimension", "quality", "open", "mask", "mask_window", "exclude_window",
+            "grid", "diff_with", "diff_threshold", "crop_changed", "highlight_diff", "tile_diff", "tile_size",
+            "timestamp", "tag", "wait_change", "wait_stable", "wait_window", "wait_template", "wait_timeout", "wait_interval",
+            "cursor", "highlight_cursor", "record", "fps",
+            "som", "som_threshold", "som_max_elements", "accessibility", "find_template",
+            "click_at", "drag", "verify_click", "verify_radius", "verify_timeout", "verify_threshold", "watch"
+        ]
+    )]
+    pub stdio: bool,
 
     /// List all available monitors and exit
     #[arg(
@@ -457,6 +482,16 @@ pub struct Cli {
     /// Output result as structured JSON (ideal for automation & AI agents)
     #[arg(long = "json")]
     pub json: bool,
+
+    /// Include inline base64-encoded image (`imageBase64` and `mimeType`) in `--json` data without writing a file unless an explicit output path is provided
+    #[arg(
+        long = "base64",
+        requires = "json",
+        conflicts_with_all = [
+            "doctor", "mcp", "list_monitors", "list_windows", "completions", "benchmark", "record", "watch"
+        ]
+    )]
+    pub base64: bool,
 
     /// Overlay visual grounding grid lines and coordinate anchors for AI agent visual localization (default step: 100px)
     #[arg(
@@ -1402,5 +1437,40 @@ mod tests {
         .unwrap();
         assert!(cli_tiles.tile_diff);
         assert_eq!(cli_tiles.tile_size, 64);
+    }
+
+    #[test]
+    fn test_cli_parsing_base64_options() {
+        let cli = Cli::try_parse_from(["rgc-cli", "--json", "--base64"]).unwrap();
+        assert!(cli.json);
+        assert!(cli.base64);
+
+        // --base64 requires --json
+        assert!(Cli::try_parse_from(["rgc-cli", "--base64"]).is_err());
+
+        // --base64 conflicts with non-capture modes
+        assert!(Cli::try_parse_from(["rgc-cli", "--json", "--base64", "--doctor"]).is_err());
+        assert!(Cli::try_parse_from(["rgc-cli", "--json", "--base64", "--list-monitors"]).is_err());
+        assert!(Cli::try_parse_from(["rgc-cli", "--json", "--base64", "--record", "2"]).is_err());
+        assert!(Cli::try_parse_from(["rgc-cli", "--json", "--base64", "--watch"]).is_err());
+    }
+
+    #[test]
+    fn test_cli_parsing_stdio_options() {
+        let cli = Cli::try_parse_from(["rgc-cli", "--stdio"]).unwrap();
+        assert!(cli.stdio);
+        assert!(!cli.mcp);
+
+        let cli_cfg = Cli::try_parse_from(["rgc-cli", "--stdio", "--config", "rgc.toml", "-v"]).unwrap();
+        assert!(cli_cfg.stdio);
+        assert!(cli_cfg.verbose);
+        assert_eq!(cli_cfg.config, Some(PathBuf::from("rgc.toml")));
+
+        // --stdio conflicts with --mcp, --json, --base64, --doctor, --watch
+        assert!(Cli::try_parse_from(["rgc-cli", "--stdio", "--mcp"]).is_err());
+        assert!(Cli::try_parse_from(["rgc-cli", "--stdio", "--json"]).is_err());
+        assert!(Cli::try_parse_from(["rgc-cli", "--stdio", "--doctor"]).is_err());
+        assert!(Cli::try_parse_from(["rgc-cli", "--stdio", "--watch"]).is_err());
+        assert!(Cli::try_parse_from(["rgc-cli", "--stdio", "-o", "shot.png"]).is_err());
     }
 }

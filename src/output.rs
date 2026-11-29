@@ -309,6 +309,18 @@ pub fn encode_image_bytes(
     Ok(buffer.into_inner())
 }
 
+/// Encodes `DynamicImage` into a base64 string along with its MIME type and byte length.
+pub fn encode_image_base64(
+    image: &DynamicImage,
+    format: ImageFormat,
+    quality: Option<u8>,
+) -> Result<(String, &'static str, u64), OutputError> {
+    let bytes = encode_image_bytes(image, format, quality)?;
+    let size_bytes = bytes.len() as u64;
+    let b64 = crate::mcp::base64::base64_encode(&bytes);
+    Ok((b64, format.mime_type(), size_bytes))
+}
+
 /// Writes image bytes directly to standard output for shell pipeline workflows.
 pub fn write_to_stdout(
     image: &DynamicImage,
@@ -1354,5 +1366,25 @@ mod tests {
         let mut corrupted = buf.clone();
         corrupted[vp8l_offset + 4..vp8l_offset + 8].copy_from_slice(&999999u32.to_le_bytes());
         assert!(extract_frame_subchunks(&corrupted).is_none());
+    }
+
+    #[test]
+    fn test_encode_image_base64_formats() {
+        let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(16, 16, Rgba([12, 34, 56, 255])));
+
+        for (fmt, expected_mime) in [
+            (ImageFormat::Png, "image/png"),
+            (ImageFormat::Webp, "image/webp"),
+            (ImageFormat::Jpeg, "image/jpeg"),
+            (ImageFormat::Gif, "image/gif"),
+        ] {
+            let (b64, mime, size) = encode_image_base64(&img, fmt, Some(80)).unwrap();
+            assert_eq!(mime, expected_mime);
+            assert!(size > 0);
+            let raw = crate::mcp::base64::base64_decode(&b64).unwrap();
+            assert_eq!(raw.len() as u64, size);
+            let decoded = image::load_from_memory(&raw).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (16, 16));
+        }
     }
 }
