@@ -3,7 +3,7 @@ use log::debug;
 use xcap::Monitor;
 
 use crate::capture::crop::resolve_crop_region;
-use crate::capture::types::{CaptureError, CapturedScreen, MonitorInfo};
+use crate::capture::types::{CaptureError, CaptureMethod, CapturedScreen, MonitorInfo};
 use crate::cli::{CoordMode, Region};
 
 /// Retrieve all connected monitors from the system.
@@ -165,6 +165,8 @@ pub fn capture_screen_with_details(
         scale_factor,
         crop_offset,
         monitor_origin: (mon_x, mon_y),
+        capture_method: CaptureMethod::DirectMonitor,
+        warnings: Vec::new(),
     })
 }
 

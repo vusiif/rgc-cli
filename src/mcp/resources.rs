@@ -149,8 +149,11 @@ pub fn read_resource(uri: &str) -> Result<ResourceReadResult, JsonRpcError> {
     } else if let Some(win_id_str) = uri.strip_prefix("screen://window/") {
         let image = capture_and_sanitize_resource(
             capture::CaptureTarget::Window {
-                query: win_id_str,
-                client_only: false,
+                selector: capture::WindowSelector::from_query(win_id_str),
+                options: capture::WindowCaptureOptions {
+                    use_window_cache: true,
+                    ..Default::default()
+                },
             },
             &format!("window for '{uri}'"),
         )?;
@@ -215,8 +218,11 @@ pub fn compute_resource_fingerprint(uri: &str) -> Option<u64> {
     } else if let Some(win_id_str) = uri.strip_prefix("screen://window/") {
         if let Ok(img) = capture_and_sanitize_resource(
             capture::CaptureTarget::Window {
-                query: win_id_str,
-                client_only: false,
+                selector: capture::WindowSelector::from_query(win_id_str),
+                options: capture::WindowCaptureOptions {
+                    use_window_cache: true,
+                    ..Default::default()
+                },
             },
             uri,
         ) {

@@ -180,6 +180,34 @@ impl std::fmt::Display for ImageFormat {
     }
 }
 
+/// PNG compression preset balancing encode latency and output file size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PngCompression {
+    /// Ultra-fast deflate compression (lowest latency, default)
+    #[default]
+    Fast,
+    /// Balanced deflate compression (smaller files with moderate encode time)
+    Balanced,
+    /// Maximum deflate compression (smallest PNG files, slower encode)
+    Best,
+}
+
+impl FromStr for PngCompression {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fast" => Ok(PngCompression::Fast),
+            "balanced" | "default" => Ok(PngCompression::Balanced),
+            "best" | "max" => Ok(PngCompression::Best),
+            other => Err(format!(
+                "Invalid pngCompression '{other}': expected 'fast', 'balanced', or 'best'"
+            )),
+        }
+    }
+}
+
 /// Parses and validates a downscaling factor between 0.01 and 1.0.
 pub fn parse_scale_factor(s: &str) -> Result<f64, String> {
     let factor: f64 = s
@@ -226,8 +254,13 @@ pub fn parse_record_duration(s: &str) -> Result<f32, String> {
     long_about = "Fast, lightweight, and cross-platform screen capture utility supporting multi-monitor selection, high-DPI scaling, clipboard export, and stdout streaming.",
     group(
         ArgGroup::new("window_target")
-            .args(["window", "active_window"])
-            .multiple(false)
+            .args(["window", "hwnd", "pid", "process", "active_window"])
+            .multiple(true)
+    ),
+    group(
+        ArgGroup::new("window_selector")
+            .args(["window", "hwnd", "pid", "process", "wait_window"])
+            .multiple(true)
     )
 )]
 pub struct Cli {
@@ -235,9 +268,9 @@ pub struct Cli {
     #[arg(
         long = "doctor",
         conflicts_with_all = [
-            "mcp", "list_monitors", "list_windows", "completions", "benchmark", "monitor", "window", "active_window", "client_only", "all_monitors", "region", "around_cursor", "output",
+            "mcp", "list_monitors", "list_windows", "completions", "benchmark", "monitor", "window", "hwnd", "pid", "process", "exact", "require_unique", "include_noise", "active_window", "client_only", "no_fallback", "capture_timeout_ms", "all_monitors", "region", "around_cursor", "output",
             "output_file", "output_dir", "clipboard", "delay", "coords",
-            "scale", "max_dimension", "quality", "open", "mask", "mask_window", "exclude_window",
+            "scale", "max_dimension", "quality", "png_compression", "open", "mask", "mask_window", "exclude_window",
             "grid", "diff_with", "diff_threshold", "crop_changed", "highlight_diff", "tile_diff", "tile_size",
             "timestamp", "tag", "wait_change", "wait_stable", "wait_window", "wait_template", "wait_timeout", "wait_interval",
             "cursor", "highlight_cursor", "record", "fps",
@@ -251,9 +284,9 @@ pub struct Cli {
     #[arg(
         long = "mcp",
         conflicts_with_all = [
-            "doctor", "stdio", "list_monitors", "list_windows", "completions", "benchmark", "monitor", "window", "active_window", "client_only", "all_monitors", "region", "around_cursor", "output",
+            "doctor", "stdio", "list_monitors", "list_windows", "completions", "benchmark", "monitor", "window", "hwnd", "pid", "process", "exact", "require_unique", "include_noise", "active_window", "client_only", "no_fallback", "capture_timeout_ms", "all_monitors", "region", "around_cursor", "output",
             "output_file", "output_dir", "clipboard", "delay", "format",
-            "coords", "json", "base64", "scale", "max_dimension", "quality", "open", "mask", "mask_window", "exclude_window",
+            "coords", "json", "base64", "scale", "max_dimension", "quality", "png_compression", "open", "mask", "mask_window", "exclude_window",
             "grid", "diff_with", "diff_threshold", "crop_changed", "highlight_diff", "tile_diff", "tile_size",
             "timestamp", "tag", "wait_change", "wait_stable", "wait_window", "wait_template", "wait_timeout", "wait_interval",
             "cursor", "highlight_cursor", "record", "fps",
@@ -267,9 +300,9 @@ pub struct Cli {
     #[arg(
         long = "stdio",
         conflicts_with_all = [
-            "doctor", "mcp", "list_monitors", "list_windows", "completions", "benchmark", "monitor", "window", "active_window", "client_only", "all_monitors", "region", "around_cursor", "output",
+            "doctor", "mcp", "list_monitors", "list_windows", "completions", "benchmark", "monitor", "window", "hwnd", "pid", "process", "exact", "require_unique", "include_noise", "active_window", "client_only", "no_fallback", "capture_timeout_ms", "all_monitors", "region", "around_cursor", "output",
             "output_file", "output_dir", "clipboard", "delay", "format",
-            "coords", "json", "base64", "scale", "max_dimension", "quality", "open", "mask", "mask_window", "exclude_window",
+            "coords", "json", "base64", "scale", "max_dimension", "quality", "png_compression", "open", "mask", "mask_window", "exclude_window",
             "grid", "diff_with", "diff_threshold", "crop_changed", "highlight_diff", "tile_diff", "tile_size",
             "timestamp", "tag", "wait_change", "wait_stable", "wait_window", "wait_template", "wait_timeout", "wait_interval",
             "cursor", "highlight_cursor", "record", "fps",
@@ -284,9 +317,9 @@ pub struct Cli {
         short = 'l',
         long = "list-monitors",
         conflicts_with_all = [
-            "doctor", "mcp", "list_windows", "completions", "benchmark", "monitor", "window", "active_window", "client_only", "all_monitors", "region", "around_cursor", "output",
+            "doctor", "mcp", "list_windows", "completions", "benchmark", "monitor", "window", "hwnd", "pid", "process", "exact", "require_unique", "include_noise", "active_window", "client_only", "no_fallback", "capture_timeout_ms", "all_monitors", "region", "around_cursor", "output",
             "output_file", "output_dir", "clipboard", "delay", "coords",
-            "scale", "max_dimension", "quality", "open", "mask", "mask_window", "exclude_window",
+            "scale", "max_dimension", "quality", "png_compression", "open", "mask", "mask_window", "exclude_window",
             "grid", "diff_with", "diff_threshold", "crop_changed", "highlight_diff", "tile_diff", "tile_size",
             "timestamp", "tag", "wait_change", "wait_stable", "wait_window", "wait_template", "wait_timeout", "wait_interval",
             "click_at", "drag", "verify_click", "verify_radius", "verify_timeout", "verify_threshold"
@@ -298,9 +331,9 @@ pub struct Cli {
     #[arg(
         long = "list-windows",
         conflicts_with_all = [
-            "doctor", "mcp", "list_monitors", "completions", "benchmark", "monitor", "window", "active_window", "client_only", "all_monitors", "region", "around_cursor", "output",
+            "doctor", "mcp", "list_monitors", "completions", "benchmark", "monitor", "window", "hwnd", "pid", "process", "exact", "require_unique", "active_window", "client_only", "no_fallback", "capture_timeout_ms", "all_monitors", "region", "around_cursor", "output",
             "output_file", "output_dir", "clipboard", "delay", "coords",
-            "scale", "max_dimension", "quality", "open", "mask", "mask_window", "exclude_window",
+            "scale", "max_dimension", "quality", "png_compression", "open", "mask", "mask_window", "exclude_window",
             "grid", "diff_with", "diff_threshold", "crop_changed", "highlight_diff", "tile_diff", "tile_size",
             "timestamp", "tag", "wait_change", "wait_stable", "wait_window", "wait_template", "wait_timeout", "wait_interval",
             "click_at", "drag", "verify_click", "verify_radius", "verify_timeout", "verify_threshold"
@@ -314,9 +347,9 @@ pub struct Cli {
         value_name = "SHELL",
         value_enum,
         conflicts_with_all = [
-            "doctor", "mcp", "list_monitors", "list_windows", "benchmark", "monitor", "window", "active_window", "client_only", "all_monitors", "region", "around_cursor", "output",
+            "doctor", "mcp", "list_monitors", "list_windows", "benchmark", "monitor", "window", "hwnd", "pid", "process", "exact", "require_unique", "include_noise", "active_window", "client_only", "no_fallback", "capture_timeout_ms", "all_monitors", "region", "around_cursor", "output",
             "output_file", "output_dir", "clipboard", "delay", "coords",
-            "scale", "max_dimension", "quality", "format", "json", "open", "mask", "mask_window", "exclude_window",
+            "scale", "max_dimension", "quality", "png_compression", "format", "json", "open", "mask", "mask_window", "exclude_window",
             "grid", "diff_with", "diff_threshold", "crop_changed", "highlight_diff", "tile_diff", "tile_size",
             "timestamp", "tag", "wait_change", "wait_stable", "wait_window", "wait_template", "wait_timeout", "wait_interval",
             "click_at", "drag", "verify_click", "verify_radius", "verify_timeout", "verify_threshold"
@@ -329,24 +362,64 @@ pub struct Cli {
         short = 'm',
         long = "monitor",
         value_name = "INDEX",
-        conflicts_with_all = ["window", "active_window", "all_monitors"]
+        conflicts_with_all = ["window", "hwnd", "pid", "process", "active_window", "all_monitors"]
     )]
     pub monitor: Option<usize>,
 
-    /// Window to capture by ID or title substring (e.g. -w 1234 or -w "Code")
+    /// Window to capture by decimal ID, 0x-prefixed hex HWND, or title/app substring (e.g. -w 1234, -w 0x000B0CAC, or -w "Code")
     #[arg(
         short = 'w',
         long = "window",
-        value_name = "ID|TITLE",
+        value_name = "ID|HWND|TITLE",
         conflicts_with_all = ["monitor", "active_window", "all_monitors"]
     )]
     pub window: Option<String>,
+
+    /// Explicit window handle / ID to capture (supports decimal ID or 0x-prefixed hex HWND)
+    #[arg(
+        long = "hwnd",
+        value_name = "HEX|DEC",
+        value_parser = crate::capture::parse_hwnd_arg,
+        conflicts_with_all = ["monitor", "active_window", "all_monitors"]
+    )]
+    pub hwnd: Option<u32>,
+
+    /// Filter target window by owning process ID (PID); composable with -w / --hwnd / --process
+    #[arg(
+        long = "pid",
+        value_name = "PID",
+        conflicts_with_all = ["monitor", "active_window", "all_monitors"]
+    )]
+    pub pid: Option<u32>,
+
+    /// Filter target window by process / application name (case-insensitive, optional .exe suffix); composable with -w / --hwnd / --pid
+    #[arg(
+        long = "process",
+        value_name = "NAME",
+        conflicts_with_all = ["monitor", "active_window", "all_monitors"]
+    )]
+    pub process: Option<String>,
+
+    /// Require exact case-insensitive match on window title / process name instead of prefix/substring
+    #[arg(long = "exact", requires = "window_selector")]
+    pub exact: bool,
+
+    /// Fail with AMBIGUOUS_WINDOW_MATCH (exit code 13) and candidate list JSON when more than one window matches
+    #[arg(long = "require-unique", requires = "window_selector")]
+    pub require_unique: bool,
+
+    /// Include OS/shell utility noise windows (e.g. IME, Program Manager, tiny <=1x1 windows) in --list-windows and window selection
+    #[arg(
+        long = "include-noise",
+        conflicts_with_all = ["monitor", "all_monitors"]
+    )]
+    pub include_noise: bool,
 
     /// Capture currently focused/active desktop window
     #[arg(
         long = "active-window",
         visible_alias = "active",
-        conflicts_with_all = ["monitor", "window", "all_monitors"]
+        conflicts_with_all = ["monitor", "window", "hwnd", "pid", "process", "wait_window", "exact", "require_unique", "all_monitors"]
     )]
     pub active_window: bool,
 
@@ -354,11 +427,24 @@ pub struct Cli {
     #[arg(long = "client-only", requires = "window_target")]
     pub client_only: bool,
 
+    /// Fail fast instead of falling back to monitor-region cropping when direct window capture fails
+    #[arg(long = "no-fallback")]
+    pub no_fallback: bool,
+
+    /// Per-window capture timeout in milliseconds (100-60000, default: 3000)
+    #[arg(
+        long = "capture-timeout-ms",
+        value_name = "MS",
+        default_value_t = crate::capture::DEFAULT_CAPTURE_TIMEOUT_MS,
+        value_parser = clap::value_parser!(u64).range(100..=60000)
+    )]
+    pub capture_timeout_ms: u64,
+
     /// Capture all connected monitors stitched into a unified virtual desktop panorama
     #[arg(
         short = 'a',
         long = "all-monitors",
-        conflicts_with_all = ["monitor", "window", "active_window"]
+        conflicts_with_all = ["monitor", "window", "hwnd", "pid", "process", "active_window"]
     )]
     pub all_monitors: bool,
 
@@ -398,7 +484,7 @@ pub struct Cli {
     #[arg(
         long = "mask-window",
         value_name = "ID|TITLE[:effect]",
-        conflicts_with_all = ["window", "active_window"],
+        conflicts_with_all = ["window", "hwnd", "pid", "process", "active_window"],
         action = clap::ArgAction::Append
     )]
     pub mask_window: Vec<MaskWindow>,
@@ -407,7 +493,7 @@ pub struct Cli {
     #[arg(
         long = "exclude-window",
         value_name = "ID|TITLE",
-        conflicts_with_all = ["window", "active_window"],
+        conflicts_with_all = ["window", "hwnd", "pid", "process", "active_window"],
         action = clap::ArgAction::Append
     )]
     pub exclude_window: Vec<String>,
@@ -478,6 +564,10 @@ pub struct Cli {
         value_parser = clap::value_parser!(u8).range(1..=100)
     )]
     pub quality: Option<u8>,
+
+    /// PNG compression preset: 'fast' (default, lowest latency), 'balanced', or 'best' (smallest size)
+    #[arg(long = "png-compression", value_enum, default_value_t = PngCompression::Fast)]
+    pub png_compression: PngCompression,
 
     /// Output result as structured JSON (ideal for automation & AI agents)
     #[arg(long = "json")]
@@ -718,6 +808,30 @@ pub struct Cli {
     /// Suppress non-error output
     #[arg(short = 'q', long = "quiet")]
     pub quiet: bool,
+}
+
+impl Cli {
+    /// Returns true if any deterministic window selector flag was supplied.
+    pub fn has_window_selector(&self) -> bool {
+        self.window.is_some()
+            || self.wait_window.is_some()
+            || self.hwnd.is_some()
+            || self.pid.is_some()
+            || self.process.is_some()
+    }
+
+    /// Build a [`crate::capture::WindowSelector`] from CLI flags.
+    pub fn build_window_selector(&self) -> crate::capture::WindowSelector {
+        crate::capture::WindowSelector {
+            query: self.window.clone().or_else(|| self.wait_window.clone()),
+            hwnd: self.hwnd,
+            pid: self.pid,
+            process: self.process.clone(),
+            exact: self.exact,
+            require_unique: self.require_unique,
+            include_noise: self.include_noise,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1472,5 +1586,80 @@ mod tests {
         assert!(Cli::try_parse_from(["rgc-cli", "--stdio", "--doctor"]).is_err());
         assert!(Cli::try_parse_from(["rgc-cli", "--stdio", "--watch"]).is_err());
         assert!(Cli::try_parse_from(["rgc-cli", "--stdio", "-o", "shot.png"]).is_err());
+    }
+
+    #[test]
+    fn test_cli_parsing_no_fallback() {
+        let cli_win = Cli::try_parse_from(["rgc-cli", "-w", "Code", "--no-fallback"]).unwrap();
+        assert!(cli_win.no_fallback);
+        assert_eq!(cli_win.window.as_deref(), Some("Code"));
+
+        let cli_active = Cli::try_parse_from(["rgc-cli", "--active-window", "--no-fallback"]).unwrap();
+        assert!(cli_active.no_fallback);
+        assert!(cli_active.active_window);
+
+        let cli_wait = Cli::try_parse_from(["rgc-cli", "--wait-window", "Code", "--no-fallback"]).unwrap();
+        assert!(cli_wait.no_fallback);
+
+        // Conflicts with non-capture commands
+        assert!(Cli::try_parse_from(["rgc-cli", "--no-fallback", "--doctor"]).is_err());
+        assert!(Cli::try_parse_from(["rgc-cli", "--no-fallback", "--mcp"]).is_err());
+        assert!(Cli::try_parse_from(["rgc-cli", "--no-fallback", "--list-windows"]).is_err());
+    }
+
+    #[test]
+    fn test_cli_parsing_deterministic_window_selectors_timeout_and_png_compression() {
+        // Composable intersection selector with hex HWND, PID, process, exact, require-unique, timeout, png-compression
+        let cli = Cli::try_parse_from([
+            "rgc-cli",
+            "-w",
+            "Terminal",
+            "--hwnd",
+            "0x000B0CAC",
+            "--pid",
+            "4242",
+            "--process",
+            "WindowsTerminal.exe",
+            "--exact",
+            "--require-unique",
+            "--include-noise",
+            "--client-only",
+            "--capture-timeout-ms",
+            "1500",
+            "--png-compression",
+            "balanced",
+        ])
+        .unwrap();
+        assert_eq!(cli.window.as_deref(), Some("Terminal"));
+        assert_eq!(cli.hwnd, Some(0x000B_0CAC));
+        assert_eq!(cli.pid, Some(4242));
+        assert_eq!(cli.process.as_deref(), Some("WindowsTerminal.exe"));
+        assert!(cli.exact);
+        assert!(cli.require_unique);
+        assert!(cli.include_noise);
+        assert!(cli.client_only);
+        assert_eq!(cli.capture_timeout_ms, 1500);
+        assert_eq!(cli.png_compression, PngCompression::Balanced);
+        assert!(cli.has_window_selector());
+
+        // --list-windows --include-noise is permitted
+        let cli_lw = Cli::try_parse_from(["rgc-cli", "--list-windows", "--include-noise"]).unwrap();
+        assert!(cli_lw.list_windows);
+        assert!(cli_lw.include_noise);
+
+        // --exact and --require-unique require at least one window selector
+        assert!(Cli::try_parse_from(["rgc-cli", "--exact"]).is_err());
+        assert!(Cli::try_parse_from(["rgc-cli", "--require-unique"]).is_err());
+        assert!(Cli::try_parse_from(["rgc-cli", "--active-window", "--exact"]).is_err());
+
+        // Window selector flags conflict with monitor / all-monitors / active-window
+        assert!(Cli::try_parse_from(["rgc-cli", "--hwnd", "0x1234", "-m", "0"]).is_err());
+        assert!(Cli::try_parse_from(["rgc-cli", "--pid", "123", "--all-monitors"]).is_err());
+        assert!(Cli::try_parse_from(["rgc-cli", "--process", "Code", "--active-window"]).is_err());
+
+        // Invalid HWND or out-of-range capture timeout rejected
+        assert!(Cli::try_parse_from(["rgc-cli", "--hwnd", "not-hex"]).is_err());
+        assert!(Cli::try_parse_from(["rgc-cli", "--capture-timeout-ms", "50"]).is_err());
+        assert!(Cli::try_parse_from(["rgc-cli", "--capture-timeout-ms", "70000"]).is_err());
     }
 }

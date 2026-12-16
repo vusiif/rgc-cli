@@ -4,7 +4,7 @@ use xcap::Monitor;
 
 use crate::capture::crop::resolve_crop_region;
 use crate::capture::screen::{capture_screen_with_details, get_monitors};
-use crate::capture::types::{CaptureError, CapturedScreen};
+use crate::capture::types::{CaptureError, CaptureMethod, CapturedScreen};
 use crate::cli::{CoordMode, Region};
 
 struct MonItem {
@@ -131,6 +131,8 @@ pub fn capture_all_monitors_with_details(
         scale_factor: primary_scale,
         crop_offset,
         monitor_origin: (min_x, min_y),
+        capture_method: CaptureMethod::AllMonitorsPanorama,
+        warnings: Vec::new(),
     })
 }
 

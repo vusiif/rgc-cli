@@ -9,7 +9,11 @@ use crate::action::{self, ClickMarker};
 use crate::capture;
 use crate::cli::CoordMode;
 use crate::mcp::base64::base64_encode;
+use crate::mcp::tools::capture_error_to_tool_result;
 use crate::mcp::types::{ToolCallResult, ToolContent, ToolDefinition};
+use crate::mcp::validation::{
+    parse_mcp_capture_timeout_ms, parse_mcp_png_compression, parse_mcp_window_selector,
+};
 use crate::output::{self, ImageFormat};
 
 /// Returns the MCP tool definition for `verify_action`.
@@ -46,11 +50,47 @@ pub fn get_verify_action_tool_definition() -> ToolDefinition {
                 },
                 "window": {
                     "type": "string",
-                    "description": "Optional window ID or title substring to capture."
+                    "description": "Optional window ID, 0x-prefixed hex HWND, or title substring to capture."
+                },
+                "hwnd": {
+                    "description": "Optional explicit window handle / ID (integer or hex/decimal string)."
+                },
+                "pid": {
+                    "type": "integer",
+                    "description": "Optional owning process ID filter for window targeting."
+                },
+                "process": {
+                    "type": "string",
+                    "description": "Optional process / application name filter for window targeting."
+                },
+                "exact": {
+                    "type": "boolean",
+                    "description": "Optional flag requiring exact case-insensitive window title / process matching."
+                },
+                "requireUnique": {
+                    "type": "boolean",
+                    "description": "Optional flag failing with structured AMBIGUOUS_WINDOW_MATCH candidate list if multiple windows match."
+                },
+                "includeNoise": {
+                    "type": "boolean",
+                    "description": "Optional flag to include OS/shell utility noise windows during non-ID window matching."
                 },
                 "clientOnly": {
                     "type": "boolean",
                     "description": "Optional flag when capturing a window to trim outer drop shadows and titlebars, returning only the application client/working area."
+                },
+                "noFallback": {
+                    "type": "boolean",
+                    "description": "Optional flag to fail fast instead of falling back to monitor-region cropping if direct window capture fails."
+                },
+                "captureTimeoutMs": {
+                    "type": "integer",
+                    "description": "Optional per-window capture timeout in milliseconds (100-60000, default: 3000)."
+                },
+                "pngCompression": {
+                    "type": "string",
+                    "enum": ["fast", "balanced", "best"],
+                    "description": "Optional PNG compression preset ('fast' default, 'balanced', or 'best')."
                 },
                 "allMonitors": {
                     "type": "boolean",
@@ -79,21 +119,38 @@ pub fn get_verify_action_tool_definition() -> ToolDefinition {
     }
 }
 
+enum VerifyCaptureErr {
+    Capture(&'static str, capture::CaptureError),
+    Message(String),
+}
+
+impl VerifyCaptureErr {
+    fn into_tool_result(self) -> ToolCallResult {
+        match self {
+            VerifyCaptureErr::Capture(prefix, err) => capture_error_to_tool_result(prefix, err),
+            VerifyCaptureErr::Message(msg) => ToolCallResult {
+                content: vec![ToolContent::Text { text: msg }],
+                is_error: true,
+            },
+        }
+    }
+}
+
 fn capture_single_target(
     monitor: Option<usize>,
-    window_query: Option<&str>,
-    client_only: bool,
+    window_selector: Option<&capture::WindowSelector>,
+    win_opts: capture::WindowCaptureOptions,
     all_monitors: bool,
     active_window: bool,
-) -> Result<image::DynamicImage, String> {
+) -> Result<image::DynamicImage, VerifyCaptureErr> {
     let target = if active_window {
-        capture::CaptureTarget::ActiveWindow { client_only }
+        capture::CaptureTarget::ActiveWindow { options: win_opts }
     } else if all_monitors {
         capture::CaptureTarget::AllMonitors
-    } else if let Some(win) = window_query {
+    } else if let Some(selector) = window_selector {
         capture::CaptureTarget::Window {
-            query: win,
-            client_only,
+            selector: selector.clone(),
+            options: win_opts,
         }
     } else {
         capture::CaptureTarget::Monitor { index: monitor }
@@ -107,7 +164,7 @@ fn capture_single_target(
     };
 
     let captured = capture::capture_unified(target, None, CoordMode::Logical)
-        .map_err(|e| format!("{err_prefix}: {e}"))?;
+        .map_err(|e| VerifyCaptureErr::Capture(err_prefix, e))?;
 
     let cfg = crate::config::get_active_config();
     let privacy_policy = crate::config::PrivacyPolicy::from_config(&cfg.privacy);
@@ -129,10 +186,10 @@ fn capture_single_target(
         &pipeline_opts,
     )
     .map_err(|e| {
-        format!(
+        VerifyCaptureErr::Message(format!(
             "Privacy redaction failed in action verification: {}",
             e.message
-        )
+        ))
     })?;
 
     Ok(res.image)
@@ -189,11 +246,48 @@ pub fn execute_verify_action_tool(arguments: &serde_json::Value) -> ToolCallResu
         .get("allMonitors")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let window_query = arguments.get("window").and_then(|v| v.as_str());
+    let window_selector = match parse_mcp_window_selector(arguments) {
+        Ok(sel) => sel,
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
     let client_only = arguments
         .get("clientOnly")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let no_fallback = arguments
+        .get("noFallback")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let capture_timeout_ms = match parse_mcp_capture_timeout_ms(arguments) {
+        Ok(ms) => ms,
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
+    let png_compression = match parse_mcp_png_compression(arguments) {
+        Ok(p) => p,
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
+    let win_opts = capture::WindowCaptureOptions {
+        client_only,
+        coords: CoordMode::Logical,
+        no_fallback,
+        capture_timeout_ms,
+        use_window_cache: true,
+    };
     let crop_to_roi = arguments
         .get("cropToRoi")
         .and_then(|v| v.as_bool())
@@ -234,18 +328,13 @@ pub fn execute_verify_action_tool(arguments: &serde_json::Value) -> ToolCallResu
     // 1. Capture baseline frame
     let before_img = match capture_single_target(
         monitor,
-        window_query,
-        client_only,
+        window_selector.as_ref(),
+        win_opts,
         all_monitors,
         active_window,
     ) {
         Ok(img) => img,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
+        Err(e) => return e.into_tool_result(),
     };
 
     // 2. Wait for UI interaction effect to take place
@@ -254,18 +343,13 @@ pub fn execute_verify_action_tool(arguments: &serde_json::Value) -> ToolCallResu
     // 3. Capture follow-up frame
     let after_img = match capture_single_target(
         monitor,
-        window_query,
-        client_only,
+        window_selector.as_ref(),
+        win_opts,
         all_monitors,
         active_window,
     ) {
         Ok(img) => img,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
+        Err(e) => return e.into_tool_result(),
     };
 
     // 4. Verify action changes around target coordinate
@@ -320,7 +404,13 @@ pub fn execute_verify_action_tool(arguments: &serde_json::Value) -> ToolCallResu
     // 6. Handle output file saving if requested
     if let Some(ref out_p) = output_path {
         let dest = output::OutputDestination::File(out_p.clone());
-        if let Err(e) = output::save_image(&annotated_img, &dest, ImageFormat::Png, None) {
+        if let Err(e) = output::save_image_with_options(
+            &annotated_img,
+            &dest,
+            ImageFormat::Png,
+            None,
+            png_compression,
+        ) {
             return ToolCallResult {
                 content: vec![ToolContent::Text {
                     text: format!(
@@ -337,16 +427,22 @@ pub fn execute_verify_action_tool(arguments: &serde_json::Value) -> ToolCallResu
 
     // 7. Embed Base64 image if requested
     if return_base64 {
-        let mut bytes = Vec::new();
-        let mut cursor = std::io::Cursor::new(&mut bytes);
-        if let Err(e) = annotated_img.write_to(&mut cursor, image::ImageFormat::Png) {
-            return ToolCallResult {
-                content: vec![ToolContent::Text {
-                    text: format!("Failed to encode image to PNG: {e}"),
-                }],
-                is_error: true,
-            };
-        }
+        let bytes = match output::encode_image_bytes_with_options(
+            &annotated_img,
+            ImageFormat::Png,
+            None,
+            png_compression,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                return ToolCallResult {
+                    content: vec![ToolContent::Text {
+                        text: format!("Failed to encode image to PNG: {e}"),
+                    }],
+                    is_error: true,
+                };
+            }
+        };
 
         let b64 = base64_encode(&bytes);
         content.push(ToolContent::Image {

@@ -17,11 +17,13 @@ Fast, lightweight, and cross-platform command-line screen capture utility and Mo
 
 ## 🌟 Features
 
+- **Deterministic Window Selection & PerMonitorV2 WGC Capture**: Native Windows Per-Monitor V2 DPI awareness for fast, zero-drift direct window capture (`captureMethod: "direct_window"`), composable selectors (`-w` with decimal ID / `0x` hex HWND, `--hwnd`, `--pid`, `--process`, `--exact`, `--require-unique`), default OS noise filtering (`--include-noise`), scored tie-breaking, explicit `--no-fallback`, and configurable `--capture-timeout-ms`.
+- **Persistent JSONL Stdio Pipe Mode**: `--stdio` keeps the process warm with in-memory previous-frame diff caching and short-TTL window handle reuse for sub-50ms repeated captures.
 - **Animated WebP Recording & GIF Streaming**: Continuous screen recording (`--record <SECS>`) saving into truecolor Animated WebP (`-o rec.webp`) or streaming GIF (`-o rec.gif`) with low memory footprint and high compression.
-- **Client-Area Window Trimming**: Use `--client-only` with `-w, --window` to automatically trim OS drop shadows, blur margins, and titlebars, returning exclusively the application workspace while auto-remapping coordinate systems.
+- **Client-Area Window Trimming**: Use `--client-only` with `-w, --window` (or `--hwnd`/`--pid`/`--process`/`--active-window`) to automatically trim OS drop shadows, blur margins, and titlebars, returning exclusively the application workspace while auto-remapping coordinate systems.
 - **Pure Cross-Platform**: Native support for Windows, macOS, and Linux (X11 & Wayland) with 100% safe Rust code (`#![forbid(unsafe_code)]`).
 - **Model Context Protocol (MCP)**: Built-in `--mcp` stdio server implementing the official MCP JSON-RPC 2.0 specification for seamless AI agent integration (Claude Desktop, Cursor, Cline, Roo Code).
-- **Modern Formats (PNG, JPEG, WebP)**: Native WebP encoding support, typically delivering ~20-35% file size reduction compared to PNG with lossless or near-lossless clarity.
+- **Modern Formats (PNG, JPEG, WebP)**: Native WebP encoding plus lossless opaque RGBA8-to-RGB8 PNG fast-stripping with `--png-compression <fast|balanced|best>` presets.
 - **Structured JSON Mode**: `--json` flag formats monitor lists, captured metadata, and errors into machine-readable JSON envelopes, ideal for scripting and automation.
 - **System Diagnostics**: Built-in `--doctor` flag to inspect platform display subsystems, DPI scales, capture backends, and clipboard readiness.
 - **Direct Clipboard Export**: Copy screenshots directly to the system clipboard via `--clipboard` / `-c` without touching the filesystem.
@@ -39,13 +41,13 @@ Fast, lightweight, and cross-platform command-line screen capture utility and Mo
 
 ## 📦 Installation & Build
 
-Ensure you have the Rust toolchain installed (1.75+ recommended):
+Ensure you have the Rust toolchain installed (MSRV 1.88+):
 
 ```bash
 cargo build --release
 ```
 
-The compiled release binary is located at `target/release/rgc-cli` (or `rgc-cli.exe` on Windows), typically weighing in at approximately **~2 to 3 MB** thanks to LTO and binary stripping.
+The compiled release binary is located at `target/release/rgc-cli` (or `rgc-cli.exe` on Windows), typically weighing in at approximately **~5 MB** with LTO and binary stripping.
 
 ---
 
@@ -57,13 +59,22 @@ Usage: rgc-cli [OPTIONS]
 Options:
       --doctor                Run diagnostic environment check and inspect capture capabilities
       --mcp                   Start Model Context Protocol (MCP) stdio server for AI agent automation
+      --stdio                 Start persistent JSONL stdio pipe mode for low-latency captures with in-memory diff & window handle caching
   -l, --list-monitors         List all available monitors and exit
       --list-windows          List all active application windows and exit
   -m, --monitor <INDEX>       Monitor index to capture (0-indexed). Defaults to primary monitor
-  -w, --window <ID|TITLE>     Capture a specific window by ID or title substring (e.g. -w 1234 or -w "Code")
+  -w, --window <ID|HWND|TITLE> Capture window by decimal ID, 0x-prefixed hex HWND, or title/app substring (e.g. -w 1234, -w 0x000B0CAC, or -w "Code")
+      --hwnd <HEX|DEC>        Explicit window handle / ID to capture (supports decimal ID or 0x-prefixed hex HWND)
+      --pid <PID>             Filter target window by owning process ID (PID); composable with -w / --hwnd / --process
+      --process <NAME>        Filter target window by process / application name (case-insensitive, optional .exe suffix); composable with -w / --hwnd / --pid
+      --exact                 Require exact case-insensitive match on window title / process name instead of prefix/substring
+      --require-unique        Fail with AMBIGUOUS_WINDOW_MATCH (exit code 13) and candidate list JSON when >1 window matches
+      --include-noise         Include OS/shell utility noise windows (e.g. IME, Program Manager, <=1x1 windows) in --list-windows and window selection
       --active-window         Capture currently focused/active desktop window (alias: --active)
-      --client-only           Capture only the application window client/working area (trims system drop shadows and titlebars, requires -w or --active-window)
-  -a, --all-monitors          Capture all connected monitors stitched into a virtual desktop panorama (conflicts with -m, -w, --active-window)
+      --client-only           Capture only the application window client/working area (trims system drop shadows and titlebars)
+      --no-fallback           Fail fast instead of falling back to monitor-region cropping when direct window capture fails
+      --capture-timeout-ms <MS> Per-window capture timeout in milliseconds (100-60000, default: 3000)
+  -a, --all-monitors          Capture all connected monitors stitched into a virtual desktop panorama (conflicts with -m, -w, --hwnd, --pid, --process, --active-window)
   -r, --region <x,y,w,h>      Region to capture in coordinates: 'x,y,w,h' (e.g. 100,100,800,600)
       --around-cursor [RAD]   Dynamically crop a square bounding box centered around the mouse cursor (default radius: 200px, range: 10..=4096)
       --coords <MODE>         Coordinate system for region: 'logical' (default, scaled by DPI) or 'physical' (raw pixels)
@@ -80,6 +91,8 @@ Options:
       --scale <FACTOR>        Downscale image by a factor between 0.01 and 1.0 (e.g. 0.5 for half resolution)
       --max-dimension <PX>    Constrain maximum width or height to PX pixels, preserving aspect ratio
       --quality <1-100>       Compression quality for JPEG output (1-100, defaults to 85)
+      --png-compression <MODE> PNG compression preset: 'fast' (default, lowest latency), 'balanced', or 'best' (smallest size)
+      --base64                Include inline base64-encoded image (`imageBase64` and `mimeType`) in `--json` output
       --grid [STEP]           Overlay visual grounding grid lines and coordinate anchors (default step: 100px)
       --diff-with <IMAGE>     Compare with reference screenshot and compute difference bounding box
       --diff-threshold <0-255> Pixel difference tolerance threshold (default: 16)
@@ -264,16 +277,22 @@ rgc-cli --completions bash > /etc/bash_completion.d/rgc-cli
 rgc-cli --completions zsh > "${fpath[1]}/_rgc-cli"
 ```
 
-#### 13. Window-Level Precise Capture
+#### 13. Window-Level Precise & Deterministic Capture
 ```bash
-# List all active windows (titles, processes, IDs)
+# List active windows (ID, Windows HWND hex, PID, state, dimensions, and title; filters OS noise by default)
 rgc-cli --list-windows
 
-# Capture a specific window by title substring (case-insensitive)
+# Include OS/shell utility noise windows when diagnosing window handles
+rgc-cli --list-windows --include-noise --json
+
+# Capture a specific window by title substring (ranked: exact > prefix > substring, non-minimized first)
 rgc-cli -w "Visual Studio Code" -o vscode.png
 
-# Capture a window by numeric window ID and open immediately
-rgc-cli -w 197430 --open
+# Capture by decimal ID or 0x-prefixed Windows HWND with strict direct capture (no monitor-crop fallback)
+rgc-cli --hwnd 0x000B0CAC --no-fallback --png-compression balanced --json -o app.png
+
+# Composable deterministic selector with ambiguity guard (fails with exit code 13 + candidates JSON if >1 match)
+rgc-cli --pid 824 --process "Antigravity" --exact --require-unique --capture-timeout-ms 2000 --json -o app.png
 
 # Window capture with regional crop inside the window
 rgc-cli -w "Chrome" -r 0,0,800,600 -o browser_top.png
@@ -472,13 +491,14 @@ Output:
 ### Exposed MCP Tools
 
 1. **`list_monitors`**: Enumerate all connected screens, resolutions, and DPI scale factors.
-2. **`list_windows`**: Enumerate all active application windows, titles, IDs, and positions.
-3. **`capture_screen`**: Capture screen, window, stitched multi-monitor panorama, or cropped region with direct base64 image payload (`image/png`, `image/webp`, `image/jpeg`, `image/gif`) or output file.
-   - Arguments: `monitor` (int), `window` (string), `allMonitors` (bool), `region` (string `"x,y,w,h"`), `coords` (`"logical"` | `"physical"`), `format` (`"png"` | `"jpeg"` | `"webp"` | `"gif"`), `scale` (number `0.01..1.0`), `maxDimension` (int `>0`), `quality` (int `1..100`), `grid` (int, pixel step), `diffWith` (string, path or Base64), `diffThreshold` (int, 0..255), `cropChanged` (bool), `highlightDiff` (bool), `timestamp` (bool), `tag` (string), `waitChange` (bool), `waitTimeoutMs` (int), `waitIntervalMs` (int), `cursor` (bool), `highlightCursor` (bool), `som` (bool), `somThreshold` (int), `somMaxElements` (int), `clickAt` (string | string[]), `drag` (string | string[]), `redactions` (array), `maskWindows` (array), `outputPath` (string), `returnBase64` (bool).
-4. **`record_screen`**: Continuously record screen, window, or panorama over a specified duration into an animated GIF or sequence of frames.
-   - Arguments: `durationSecs` (number, required), `fps` (int, 1..30, default 5), `monitor` (int), `window` (string), `allMonitors` (bool), `cursor` (bool), `highlightCursor` (bool), `scale` (number), `maxDimension` (int), `outputPath` (string), `returnBase64` (bool).
+2. **`list_windows`**: Enumerate active application windows with `id`, `hwnd` (Windows hex), `pid`, `title`, `appName`, geometry, `state` (`normal`/`minimized`/`maximized`), `isFocused`, and `isMaximized`.
+   - Arguments: `includeNoise` (bool, default `false`).
+3. **`capture_screen`**: Capture screen, window, stitched multi-monitor panorama, or cropped region with direct base64 image payload (`image/png`, `image/webp`, `image/jpeg`, `image/gif`) or output file, returning `captureMethod` (`direct_window`, `monitor_crop_fallback`, `direct_monitor`, `all_monitors_panorama`) and optional `warnings`.
+   - Arguments: `monitor` (int), `window` (string: ID, `0x` HWND, or title), `hwnd` (string|int), `pid` (int), `process` (string), `exact` (bool), `requireUnique` (bool), `includeNoise` (bool), `noFallback` (bool), `captureTimeoutMs` (int, `100..=60000`), `allMonitors` (bool), `region` (string `"x,y,w,h"`), `coords` (`"logical"` | `"physical"`), `format` (`"png"` | `"jpeg"` | `"webp"` | `"gif"`), `pngCompression` (`"fast"` | `"balanced"` | `"best"`), `scale` (number `0.01..1.0`), `maxDimension` (int `>0`), `quality` (int `1..100`), `grid` (int, pixel step), `diffWith` (string, path or Base64), `diffThreshold` (int, 0..255), `cropChanged` (bool), `highlightDiff` (bool), `timestamp` (bool), `tag` (string), `waitChange` (bool), `waitTimeoutMs` (int), `waitIntervalMs` (int), `cursor` (bool), `highlightCursor` (bool), `som` (bool), `somThreshold` (int), `somMaxElements` (int), `clickAt` (string | string[]), `drag` (string | string[]), `redactions` (array), `maskWindows` (array), `outputPath` (string), `returnBase64` (bool).
+4. **`record_screen`**: Continuously record screen, window, or panorama over a specified duration into an animated WebP, animated GIF, or sequence of frames.
+   - Arguments: `durationSecs` (number, required), `fps` (int, 1..30, default 5), `monitor` (int), `window` (string), `hwnd` (string|int), `pid` (int), `process` (string), `exact` (bool), `requireUnique` (bool), `includeNoise` (bool), `noFallback` (bool), `captureTimeoutMs` (int), `allMonitors` (bool), `cursor` (bool), `highlightCursor` (bool), `scale` (number), `maxDimension` (int), `outputPath` (string), `returnBase64` (bool).
 5. **`verify_action`**: Capture screen state before and after an interaction, verifying whether a localized visual UI change occurred within a radius around (x, y). Returns verification status, changed pixel stats, bounding box, and an annotated screenshot with click ripple feedback.
-   - Arguments: `x` (int, required), `y` (int, required), `radius` (int, default 100), `timeoutMs` (int, default 500), `threshold` (int, default 10), `monitor` (int), `window` (string), `outputPath` (string), `returnBase64` (bool).
+   - Arguments: `x` (int, required), `y` (int, required), `radius` (int, default 100), `timeoutMs` (int, default 500), `threshold` (int, default 10), `monitor` (int), `window` (string), `hwnd` (string|int), `pid` (int), `process` (string), `exact` (bool), `requireUnique` (bool), `includeNoise` (bool), `noFallback` (bool), `captureTimeoutMs` (int), `pngCompression` (`"fast"` | `"balanced"` | `"best"`), `outputPath` (string), `returnBase64` (bool).
 6. **`doctor`**: Diagnostic check of display subsystem, active backend, and clipboard capabilities.
 
 ### Exposed MCP Resources & Subscriptions
@@ -528,14 +548,22 @@ In `--json` mode or standard CLI usage, exit codes adhere strictly to the follow
 | Exit Code | Error Code Identifier | Stage | Description |
 |:---:|:---|:---|:---|
 | **0** | `SUCCESS` | `complete` | Operation succeeded |
-| **1** | `GENERIC_ERROR` | `execution` | Uncategorized failure |
-| **2** | `BAD_ARGS` | `cli_parsing` | Invalid arguments or conflicting CLI flags |
-| **3** | `NO_MONITOR` / `MONITOR_NOT_FOUND` | `monitor_selection` | No display found or specified index is out of bounds |
-| **4** | `REGION_OUT_OF_BOUNDS` | `region_calculation` | Crop coordinates exceed target monitor dimensions |
-| **5** | `CAPTURE_FAILED` | `capture` | OS capture API failed to capture display buffer |
-| **6** | `FORMAT_MISMATCH` | `format_inference` | Explicit `--format` contradicts file extension |
-| **7** | `IO_ERROR` / `ENCODE_FAILED` | `output_save` | Disk write error, missing permissions, or encoding failure |
-| **8** | `CLIPBOARD_ERROR` | `clipboard_export` | System clipboard unavailable or write failed |
+| **1** | `BAD_ARGS` | `cli_parsing` | Invalid arguments, conflicting CLI flags, or strict privacy mask error |
+| **2** | `NO_MONITOR` | `monitor_selection` | No display found on system |
+| **3** | `MONITOR_NOT_FOUND` | `monitor_selection` | Specified monitor index is out of bounds |
+| **4** | `REGION_OUT_OF_BOUNDS` | `region_calculation` | Crop coordinates exceed target monitor/window dimensions |
+| **5** | `PERMISSION_DENIED` | `capture` | OS screen/window capture permission denied |
+| **6** | `CAPTURE_FAILED` | `capture` / `window_capture` | OS capture API failed (or direct capture failed with `--no-fallback`) |
+| **7** | `CLIPBOARD_FAILED` | `clipboard_export` | System clipboard unavailable or write failed |
+| **8** | `ENCODE_FAILED` | `output_save` | Image/video encoding failed |
+| **9** | `SAVE_FAILED` | `output_save` | Failed to save output file to disk |
+| **10** | `FORMAT_MISMATCH` | `format_inference` | Explicit `--format` contradicts file extension |
+| **11** | `IO_ERROR` | `output_save` | Filesystem or stdio I/O error |
+| **12** | `WINDOW_NOT_FOUND` | `window_selection` | No window matched the provided selector |
+| **13** | `AMBIGUOUS_WINDOW_MATCH` | `window_selection` | Multiple windows matched under `--require-unique` (includes `details.candidates`) |
+| **14** | `CAPTURE_TIMEOUT` | `window_capture` | Window capture exceeded `--capture-timeout-ms` |
+| **15** | `WINDOW_MINIMIZED` | `window_capture` | Target window is minimized (includes `details` with `id`, `hwnd`, `title`, `state`) |
+| **127** | `UNKNOWN` | `execution` | Uncategorized internal error |
 
 ---
 
@@ -582,7 +610,19 @@ Run all unit tests in headless environments (no physical display or clipboard ne
 cargo test
 ```
 
-Run hardware-dependent tests (requires active graphical desktop session and clipboard access):
+Run live window capture regression tests (release build recommended for latency assertions):
+
+```bash
+cargo test --release --test live_window_capture -- --ignored --nocapture
+```
+
+Run the Windows benchmark comparison script (compares `rgc-cli` against `wgccli` if installed on `PATH`, or runs an `rgc-cli`-only baseline):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bench_compare.ps1 -Runs 5
+```
+
+Run all hardware-dependent tests (requires active graphical desktop session and clipboard access):
 
 ```bash
 cargo test -- --ignored

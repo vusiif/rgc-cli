@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::action::{ActionVerificationResult, ClickMarker, DragMarker};
+use crate::capture::CaptureMethod;
 use crate::cli::ImageFormat;
 use crate::coords::CoordinateSpaceInfo;
 use crate::transform::DiffResult;
@@ -13,6 +14,9 @@ pub enum ErrorCode {
     NoMonitor,
     MonitorNotFound,
     WindowNotFound,
+    AmbiguousWindowMatch,
+    CaptureTimeout,
+    WindowMinimized,
     RegionOutOfBounds,
     PermissionDenied,
     CaptureFailed,
@@ -31,6 +35,9 @@ impl ErrorCode {
             ErrorCode::NoMonitor => 2,
             ErrorCode::MonitorNotFound => 3,
             ErrorCode::WindowNotFound => 12,
+            ErrorCode::AmbiguousWindowMatch => 13,
+            ErrorCode::CaptureTimeout => 14,
+            ErrorCode::WindowMinimized => 15,
             ErrorCode::RegionOutOfBounds => 4,
             ErrorCode::PermissionDenied => 5,
             ErrorCode::CaptureFailed => 6,
@@ -54,6 +61,8 @@ pub struct ApiError {
     pub stage: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
     pub exit_code: i32,
 }
 
@@ -65,6 +74,7 @@ impl ApiError {
             message: message.into(),
             stage: None,
             suggestion: None,
+            details: None,
             exit_code,
         }
     }
@@ -76,6 +86,11 @@ impl ApiError {
 
     pub fn with_suggestion(mut self, suggestion: impl Into<String>) -> Self {
         self.suggestion = Some(suggestion.into());
+        self
+    }
+
+    pub fn with_details(mut self, details: serde_json::Value) -> Self {
+        self.details = Some(details);
         self
     }
 }
@@ -298,6 +313,10 @@ pub struct CaptureResultJson {
     pub image_base64: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_method: Option<CaptureMethod>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warnings: Option<Vec<String>>,
 }
 
 /// Structured JSON representation of the continuous recording result.
@@ -340,18 +359,35 @@ mod tests {
             tiles: None,
             image_base64: None,
             mime_type: None,
+            capture_method: None,
+            warnings: None,
         };
         let without_b64 = serde_json::to_string(&base).unwrap();
         assert!(!without_b64.contains("imageBase64"));
         assert!(!without_b64.contains("mimeType"));
+        assert!(!without_b64.contains("captureMethod"));
+        assert!(!without_b64.contains("warnings"));
 
         let with_b64 = CaptureResultJson {
             image_base64: Some("AQID".to_string()),
             mime_type: Some("image/png".to_string()),
+            capture_method: Some(CaptureMethod::DirectWindow),
+            warnings: None,
             ..base
         };
         let serialized = serde_json::to_string(&with_b64).unwrap();
         assert!(serialized.contains(r#""imageBase64":"AQID""#));
         assert!(serialized.contains(r#""mimeType":"image/png""#));
+        assert!(serialized.contains(r#""captureMethod":"direct_window""#));
+        assert!(!serialized.contains("warnings"));
+
+        let with_fallback = CaptureResultJson {
+            capture_method: Some(CaptureMethod::MonitorCropFallback),
+            warnings: Some(vec!["Direct window capture failed; fell back to monitor crop".to_string()]),
+            ..with_b64
+        };
+        let fallback_json = serde_json::to_string(&with_fallback).unwrap();
+        assert!(fallback_json.contains(r#""captureMethod":"monitor_crop_fallback""#));
+        assert!(fallback_json.contains(r#""warnings":["Direct window capture failed; fell back to monitor crop"]"#));
     }
 }

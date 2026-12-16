@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use thiserror::Error;
 
-pub use crate::cli::ImageFormat;
+pub use crate::cli::{ImageFormat, PngCompression};
 
 // Re-export API and Transform modules so all existing output::* call sites remain 100% compatible
 pub use crate::api::*;
@@ -270,11 +270,56 @@ pub fn copy_to_clipboard(image: &DynamicImage) -> Result<(), OutputError> {
     Ok(())
 }
 
-/// Encodes DynamicImage into byte buffer using specified format and optional JPEG quality.
-pub fn encode_image_bytes(
+/// Returns true if every pixel in an RGBA8 image is completely opaque (`alpha == 255`).
+pub fn is_rgba8_opaque(rgba: &image::RgbaImage) -> bool {
+    rgba.as_raw().chunks_exact(4).all(|px| px[3] == 255)
+}
+
+/// Losslessly pack an opaque RGBA8 image into tightly packed RGB8 bytes (3 bytes per pixel).
+fn pack_rgba8_to_rgb8(rgba: &image::RgbaImage) -> Vec<u8> {
+    let raw = rgba.as_raw();
+    let pixel_count = raw.len() / 4;
+    let mut rgb = Vec::with_capacity(pixel_count * 3);
+    for px in raw.chunks_exact(4) {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+    }
+    rgb
+}
+
+/// Encode `DynamicImage` as PNG using explicit compression preset and opaque RGBA->RGB8 fast-strip.
+fn encode_png_to_writer<W: std::io::Write>(
+    image: &DynamicImage,
+    writer: W,
+    png_compression: PngCompression,
+) -> Result<(), image::ImageError> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::{ExtendedColorType, ImageEncoder};
+
+    let compression = match png_compression {
+        PngCompression::Fast => CompressionType::Fast,
+        PngCompression::Balanced => CompressionType::Default,
+        PngCompression::Best => CompressionType::Best,
+    };
+    let encoder = PngEncoder::new_with_quality(writer, compression, FilterType::Adaptive);
+
+    if let DynamicImage::ImageRgba8(rgba) = image {
+        if is_rgba8_opaque(rgba) {
+            let rgb = pack_rgba8_to_rgb8(rgba);
+            return encoder.write_image(&rgb, rgba.width(), rgba.height(), ExtendedColorType::Rgb8);
+        }
+    }
+
+    image.write_with_encoder(encoder)
+}
+
+/// Encodes DynamicImage into byte buffer using specified format, JPEG quality, and PNG compression preset.
+pub fn encode_image_bytes_with_options(
     image: &DynamicImage,
     format: ImageFormat,
     quality: Option<u8>,
+    png_compression: PngCompression,
 ) -> Result<Vec<u8>, OutputError> {
     use std::io::Cursor;
 
@@ -283,8 +328,7 @@ pub fn encode_image_bytes(
 
     match format {
         ImageFormat::Png => {
-            image
-                .write_to(&mut buffer, image::ImageFormat::Png)
+            encode_png_to_writer(image, &mut buffer, png_compression)
                 .map_err(OutputError::StdoutFailed)?;
         }
         ImageFormat::Webp => {
@@ -309,28 +353,48 @@ pub fn encode_image_bytes(
     Ok(buffer.into_inner())
 }
 
+/// Encodes DynamicImage into byte buffer using specified format and optional JPEG quality (default fast PNG).
+pub fn encode_image_bytes(
+    image: &DynamicImage,
+    format: ImageFormat,
+    quality: Option<u8>,
+) -> Result<Vec<u8>, OutputError> {
+    encode_image_bytes_with_options(image, format, quality, PngCompression::Fast)
+}
+
+/// Encodes `DynamicImage` into a base64 string along with its MIME type and byte length, with explicit PNG preset.
+pub fn encode_image_base64_with_options(
+    image: &DynamicImage,
+    format: ImageFormat,
+    quality: Option<u8>,
+    png_compression: PngCompression,
+) -> Result<(String, &'static str, u64), OutputError> {
+    let bytes = encode_image_bytes_with_options(image, format, quality, png_compression)?;
+    let size_bytes = bytes.len() as u64;
+    let b64 = crate::mcp::base64::base64_encode(&bytes);
+    Ok((b64, format.mime_type(), size_bytes))
+}
+
 /// Encodes `DynamicImage` into a base64 string along with its MIME type and byte length.
 pub fn encode_image_base64(
     image: &DynamicImage,
     format: ImageFormat,
     quality: Option<u8>,
 ) -> Result<(String, &'static str, u64), OutputError> {
-    let bytes = encode_image_bytes(image, format, quality)?;
-    let size_bytes = bytes.len() as u64;
-    let b64 = crate::mcp::base64::base64_encode(&bytes);
-    Ok((b64, format.mime_type(), size_bytes))
+    encode_image_base64_with_options(image, format, quality, PngCompression::Fast)
 }
 
-/// Writes image bytes directly to standard output for shell pipeline workflows.
-pub fn write_to_stdout(
+/// Writes image bytes directly to standard output for shell pipeline workflows with explicit PNG preset.
+pub fn write_to_stdout_with_options(
     image: &DynamicImage,
     format: ImageFormat,
     quality: Option<u8>,
+    png_compression: PngCompression,
 ) -> Result<(), OutputError> {
     use std::io::ErrorKind;
 
     debug!("Streaming image bytes to stdout in format: {:?}", format);
-    let bytes = encode_image_bytes(image, format, quality)?;
+    let bytes = encode_image_bytes_with_options(image, format, quality, png_compression)?;
 
     let mut out = stdout().lock();
     use std::io::Write;
@@ -349,6 +413,15 @@ pub fn write_to_stdout(
         return Err(OutputError::StdoutIoFailed(e));
     }
     Ok(())
+}
+
+/// Writes image bytes directly to standard output for shell pipeline workflows.
+pub fn write_to_stdout(
+    image: &DynamicImage,
+    format: ImageFormat,
+    quality: Option<u8>,
+) -> Result<(), OutputError> {
+    write_to_stdout_with_options(image, format, quality, PngCompression::Fast)
 }
 
 /// Generates a millisecond-precision, collision-resistant screenshot filename.
@@ -429,18 +502,19 @@ pub fn resolve_output_path(
     }
 }
 
-/// Save a `DynamicImage` to the filesystem destination with optional JPEG quality.
+/// Save a `DynamicImage` to the filesystem destination with optional JPEG quality and PNG preset.
 /// Uses a temporary file write and atomic replace strategy to prevent partial writes.
-pub fn save_image(
+pub fn save_image_with_options(
     image: &DynamicImage,
     destination: &OutputDestination,
     format: ImageFormat,
     quality: Option<u8>,
+    png_compression: PngCompression,
 ) -> Result<PathBuf, OutputError> {
     let file_path = resolve_output_path(destination, format)?;
     debug!(
-        "Saving image ({:?}, quality={:?}) to: {:?}",
-        format, quality, file_path
+        "Saving image ({:?}, quality={:?}, png_compression={:?}) to: {:?}",
+        format, quality, png_compression, file_path
     );
 
     let parent = file_path.parent().unwrap_or_else(|| Path::new("."));
@@ -453,8 +527,25 @@ pub fn save_image(
     let temp_path = parent.join(temp_name);
 
     let write_res = (|| -> Result<(), OutputError> {
-        if format == ImageFormat::Jpeg && quality.is_some() {
-            let bytes = encode_image_bytes(image, format, quality)?;
+        if format == ImageFormat::Png {
+            let file = fs::File::create(&temp_path).map_err(|e| OutputError::SaveFailed {
+                path: file_path.clone(),
+                source: image::ImageError::IoError(e),
+            })?;
+            let mut writer = std::io::BufWriter::with_capacity(128 * 1024, file);
+            encode_png_to_writer(image, &mut writer, png_compression).map_err(|e| {
+                OutputError::SaveFailed {
+                    path: file_path.clone(),
+                    source: e,
+                }
+            })?;
+            use std::io::Write;
+            writer.flush().map_err(|e| OutputError::SaveFailed {
+                path: file_path.clone(),
+                source: image::ImageError::IoError(e),
+            })?;
+        } else if format == ImageFormat::Jpeg && quality.is_some() {
+            let bytes = encode_image_bytes_with_options(image, format, quality, png_compression)?;
             fs::write(&temp_path, bytes).map_err(|e| OutputError::SaveFailed {
                 path: file_path.clone(),
                 source: image::ImageError::IoError(e),
@@ -496,6 +587,16 @@ pub fn save_image(
     }
 
     Ok(file_path)
+}
+
+/// Save a `DynamicImage` to the filesystem destination with optional JPEG quality (default fast PNG).
+pub fn save_image(
+    image: &DynamicImage,
+    destination: &OutputDestination,
+    format: ImageFormat,
+    quality: Option<u8>,
+) -> Result<PathBuf, OutputError> {
+    save_image_with_options(image, destination, format, quality, PngCompression::Fast)
 }
 
 /// Opens a saved image file using the system's default image viewer.
@@ -1386,5 +1487,109 @@ mod tests {
             let decoded = image::load_from_memory(&raw).unwrap();
             assert_eq!((decoded.width(), decoded.height()), (16, 16));
         }
+    }
+
+    #[test]
+    fn test_opaque_rgba_fast_strip_png_lossless_and_smaller() {
+        // Build a structured 128x128 opaque RGBA8 test image (simulating desktop UI content).
+        let mut rgba = RgbaImage::new(128, 128);
+        for (x, y, px) in rgba.enumerate_pixels_mut() {
+            *px = Rgba([
+                ((x * 3 + y) % 256) as u8,
+                ((y * 5 + x / 2) % 256) as u8,
+                (((x ^ y) * 7) % 256) as u8,
+                255,
+            ]);
+        }
+        assert!(is_rgba8_opaque(&rgba));
+
+        let img = DynamicImage::ImageRgba8(rgba.clone());
+
+        // Compare against naive unstripped 4-channel RGBA PNG at the same Fast compression.
+        let mut raw_rgba_png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut raw_rgba_png, image::ImageFormat::Png).unwrap();
+        let naive_len = raw_rgba_png.into_inner().len();
+
+        let fast_bytes =
+            encode_image_bytes_with_options(&img, ImageFormat::Png, None, PngCompression::Fast)
+                .unwrap();
+        let balanced_bytes =
+            encode_image_bytes_with_options(&img, ImageFormat::Png, None, PngCompression::Balanced)
+                .unwrap();
+        let best_bytes =
+            encode_image_bytes_with_options(&img, ImageFormat::Png, None, PngCompression::Best)
+                .unwrap();
+
+        // Fast-strip RGB8 must be strictly smaller than unstripped RGBA8 PNG, and Best <= Fast.
+        assert!(
+            fast_bytes.len() < naive_len,
+            "RGB8 fast-strip ({}) should be smaller than unstripped RGBA8 ({})",
+            fast_bytes.len(),
+            naive_len
+        );
+        assert!(
+            best_bytes.len() <= fast_bytes.len(),
+            "Best ({}) should be <= Fast ({})",
+            best_bytes.len(),
+            fast_bytes.len()
+        );
+
+        // Lossless pixel-for-pixel roundtrip across all presets, encoded as RGB8 (no alpha channel).
+        for bytes in [&fast_bytes, &balanced_bytes, &best_bytes] {
+            let decoded = image::load_from_memory(bytes).unwrap();
+            assert_eq!(decoded.color(), image::ColorType::Rgb8);
+            assert_eq!(decoded.to_rgba8(), rgba);
+        }
+
+        // Non-opaque RGBA8 (even a single pixel with alpha < 255) must preserve alpha channel.
+        let mut semi = rgba;
+        semi.put_pixel(10, 10, Rgba([10, 20, 30, 128]));
+        assert!(!is_rgba8_opaque(&semi));
+        let semi_img = DynamicImage::ImageRgba8(semi.clone());
+        let semi_bytes =
+            encode_image_bytes_with_options(&semi_img, ImageFormat::Png, None, PngCompression::Fast)
+                .unwrap();
+        let semi_decoded = image::load_from_memory(&semi_bytes).unwrap();
+        assert_eq!(semi_decoded.color(), image::ColorType::Rgba8);
+        assert_eq!(semi_decoded.to_rgba8(), semi);
+    }
+
+    #[test]
+    fn test_save_image_with_png_compression_presets() {
+        let mut rgba = RgbaImage::new(64, 64);
+        for (x, y, px) in rgba.enumerate_pixels_mut() {
+            *px = Rgba([(x * 4) as u8, (y * 4) as u8, 120, 255]);
+        }
+        let img = DynamicImage::ImageRgba8(rgba.clone());
+        let tmp_dir = std::env::temp_dir().join(format!("rgc_png_preset_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        let p_fast = tmp_dir.join("fast.png");
+        let p_bal = tmp_dir.join("balanced.png");
+        save_image_with_options(
+            &img,
+            &OutputDestination::File(p_fast.clone()),
+            ImageFormat::Png,
+            None,
+            PngCompression::Fast,
+        )
+        .unwrap();
+        save_image_with_options(
+            &img,
+            &OutputDestination::File(p_bal.clone()),
+            ImageFormat::Png,
+            None,
+            PngCompression::Balanced,
+        )
+        .unwrap();
+
+        let dec_fast = image::open(&p_fast).unwrap();
+        let dec_bal = image::open(&p_bal).unwrap();
+        assert_eq!(dec_fast.color(), image::ColorType::Rgb8);
+        assert_eq!(dec_bal.color(), image::ColorType::Rgb8);
+        assert_eq!(dec_fast.to_rgba8(), rgba);
+        assert_eq!(dec_bal.to_rgba8(), rgba);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

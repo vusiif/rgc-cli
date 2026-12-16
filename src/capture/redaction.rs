@@ -2,7 +2,7 @@ use log::{debug, warn};
 use xcap::Window;
 
 use crate::capture::types::CaptureError;
-use crate::capture::window::find_window;
+use crate::capture::window::{find_window, platform_window_coord_space, WindowCoordSpace};
 use crate::cli::{CoordMode, MaskEffect, MaskRegion, MaskWindow, Region};
 
 /// Status of window privacy mask resolution.
@@ -292,6 +292,11 @@ pub fn build_redactions(
                         }
                     };
 
+                    let mask_scale = match platform_window_coord_space() {
+                        WindowCoordSpace::Physical => 1.0,
+                        WindowCoordSpace::Logical => scale_factor,
+                    };
+
                     if let Some((x, y, w, h)) = resolve_window_mask_bounds(
                         win_x,
                         win_y,
@@ -299,7 +304,7 @@ pub fn build_redactions(
                         win_h,
                         mon_x,
                         mon_y,
-                        scale_factor,
+                        mask_scale,
                         crop_offset.0,
                         crop_offset.1,
                         canvas_w,

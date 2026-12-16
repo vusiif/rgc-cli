@@ -1,7 +1,9 @@
 use crate::capture;
 use crate::cli::CoordMode;
 use crate::mcp::base64::base64_encode;
+use crate::mcp::tools::capture_error_to_tool_result;
 use crate::mcp::types::{ToolCallResult, ToolContent, ToolDefinition};
+use crate::mcp::validation::{parse_mcp_capture_timeout_ms, parse_mcp_window_selector};
 use crate::output;
 
 /// Returns the MCP tool definition for `record_screen`.
@@ -26,11 +28,42 @@ pub fn get_record_tool_definition() -> ToolDefinition {
                 },
                 "window": {
                     "type": "string",
-                    "description": "Optional window ID or title substring to record."
+                    "description": "Optional window ID, 0x-prefixed hex HWND, or title substring to record."
+                },
+                "hwnd": {
+                    "description": "Optional explicit window handle / ID (integer or hex/decimal string)."
+                },
+                "pid": {
+                    "type": "integer",
+                    "description": "Optional owning process ID filter for window targeting."
+                },
+                "process": {
+                    "type": "string",
+                    "description": "Optional process / application name filter for window targeting."
+                },
+                "exact": {
+                    "type": "boolean",
+                    "description": "Optional flag requiring exact case-insensitive window title / process matching."
+                },
+                "requireUnique": {
+                    "type": "boolean",
+                    "description": "Optional flag failing with structured AMBIGUOUS_WINDOW_MATCH candidate list if multiple windows match."
+                },
+                "includeNoise": {
+                    "type": "boolean",
+                    "description": "Optional flag to include OS/shell utility noise windows during non-ID window matching."
                 },
                 "clientOnly": {
                     "type": "boolean",
                     "description": "Optional flag when capturing a window to trim outer drop shadows and titlebars, returning only the application client/working area."
+                },
+                "noFallback": {
+                    "type": "boolean",
+                    "description": "Optional flag to fail fast instead of falling back to monitor-region cropping if direct window capture fails."
+                },
+                "captureTimeoutMs": {
+                    "type": "integer",
+                    "description": "Optional per-window capture timeout in milliseconds (100-60000, default: 3000)."
                 },
                 "allMonitors": {
                     "type": "boolean",
@@ -163,7 +196,28 @@ pub fn execute_record_tool(arguments: &serde_json::Value) -> ToolCallResult {
         .get("allMonitors")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let window_query = arguments.get("window").and_then(|v| v.as_str());
+    let window_selector = match parse_mcp_window_selector(arguments) {
+        Ok(sel) => sel,
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
+    let no_fallback = arguments
+        .get("noFallback")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let capture_timeout_ms = match parse_mcp_capture_timeout_ms(arguments) {
+        Ok(ms) => ms,
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
     let cursor_flag = arguments
         .get("cursor")
         .and_then(|v| v.as_bool())
@@ -336,12 +390,20 @@ pub fn execute_record_tool(arguments: &serde_json::Value) -> ToolCallResult {
         som_max_elements: 50,
     };
 
+    let win_opts = capture::WindowCaptureOptions {
+        client_only,
+        coords: CoordMode::Logical,
+        no_fallback,
+        capture_timeout_ms,
+        use_window_cache: true,
+    };
+
     let target = if all_monitors {
         capture::CaptureTarget::AllMonitors
-    } else if let Some(win) = window_query {
+    } else if let Some(selector) = window_selector {
         capture::CaptureTarget::Window {
-            query: win,
-            client_only,
+            selector,
+            options: win_opts,
         }
     } else {
         capture::CaptureTarget::Monitor { index: monitor }
@@ -355,12 +417,7 @@ pub fn execute_record_tool(arguments: &serde_json::Value) -> ToolCallResult {
             Ok(c) => c,
             Err(e) => {
                 cleanup_temp_file(temp_file_path.as_deref());
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!("Recording frame capture failed: {e}"),
-                    }],
-                    is_error: true,
-                };
+                return capture_error_to_tool_result("Recording frame capture failed", e);
             }
         };
 

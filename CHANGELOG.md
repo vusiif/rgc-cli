@@ -5,6 +5,41 @@ All notable changes to `rgc-cli` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Windows Per-Monitor V2 DPI Awareness & WGC 3s Timeout Elimination**:
+  - Embedded a Windows `PerMonitorV2` DPI awareness manifest via `winres::WindowsResource::set_manifest` in `build.rs` (preserving `#![forbid(unsafe_code)]`), eliminating `xcap` WGC `ROI out of bounds` double-scaling and the resulting 3000 ms frame-arrival channel timeout on High-DPI displays.
+- **Physical vs. Logical Window Coordinate Alignment**:
+  - Introduced `WindowCoordSpace` (`Physical` on Windows/Linux, `Logical` on macOS) in `src/capture/window.rs` and `src/capture/redaction.rs`, fixing double DPI scaling in monitor-crop fallback (`compute_monitor_relative_window_crop`), multi-monitor DPI resolution (`find_best_monitor_scale_factor`), and `--mask-window` redaction bounds.
+- **Cross-Platform Window State Normalization**:
+  - Guarded against `xcap 0.9.10`'s Linux `is_maximized()` bug by normalizing `is_maximized = if is_minimized { false } else { raw }` and computing `WindowState` with `Minimized` taking precedence.
+
+### Features
+- **Explicit Capture Path Transparency & Strict Mode**:
+  - Added `captureMethod` (`direct_window`, `monitor_crop_fallback`, `direct_monitor`, `all_monitors_panorama`) and `warnings` fields across CLI JSON, `--stdio`, and MCP capture responses.
+  - Added `--no-fallback` (CLI) and `noFallback` (MCP / `--stdio`) to fail fast instead of silently falling back to monitor-region cropping.
+- **Deterministic Window Discovery & Selection**:
+  - Enriched `WindowInfo` (`--list-windows` / MCP `list_windows`) with `hwnd` (Windows hex), `pid`, `isMaximized`, `isFocused`, and `state` (`normal`/`minimized`/`maximized`).
+  - Added composable deterministic selectors across CLI, MCP, and `--stdio`: `--hwnd <HEX|DEC>` (and `0x`-prefixed hex support in `-w`), `--pid <PID>`, `--process <NAME>`, `--exact`, `--require-unique`, and `--include-noise`.
+  - Added default OS/shell noise filtering (tiny `<=1x1` non-minimized windows and system IME/shell titles, bypassed on explicit ID/HWND) and scored match ranking (Exact 100 > Prefix 80 > Substring 60, non-minimized and shorter titles first).
+- **Structured Error Contracts & Per-Window Capture Timeout**:
+  - Added `ApiError.details` and dedicated error codes: `AMBIGUOUS_WINDOW_MATCH` (exit code 13, returning `details.candidates`), `CAPTURE_TIMEOUT` (exit code 14), and `WINDOW_MINIMIZED` (exit code 15, returning `details` with `id`, `hwnd`, `title`, `state`).
+  - Added pure-safe `--capture-timeout-ms <100-60000>` / `captureTimeoutMs` with bounded in-flight timeout worker guards for persistent MCP / `--stdio` processes.
+- **PNG Compression Presets**:
+  - Added `--png-compression <fast|balanced|best>` (CLI) and `pngCompression` (MCP / `--stdio`).
+
+### Performance & Testing
+- **Window Enumeration & Persistent Capture Hot Paths**:
+  - Split ID/HWND selection into a Pass-1 fast path avoiding `title()`/`app_name()` calls on unrelated windows; added per-call `pid -> app_name` caching and zero-size early skipping to eliminate redundant Windows `GetFileVersionInfoW` disk I/O.
+  - Added a short-TTL (3s) `WindowHandleCache` in MCP / `--stdio` that borrows `&Window` without clone-and-drop, keeping `xcap`'s `WINDOW_GRAPHICS_CAPTURE_ITEM` warm (~35–41 ms steady-state single-window Base64 capture).
+- **Lossless Opaque PNG Fast-Strip**:
+  - Added opaque RGBA8-to-RGB8 fast-stripping in `src/output.rs` before `PngEncoder`, reducing PNG payload size and scanline encoding overhead without quality loss.
+- **Live Regression Gate & Benchmark Script**:
+  - Added `tests/live_window_capture.rs` (headless CLI contract tests + `#[ignore]` live desktop regression assertions) and `scripts/bench_compare.ps1` for repeatable Windows `rgc-cli` vs `wgccli` benchmarking.
+
+---
+
 ## [2.13.0] - 2026-11-24
 
 ### Security & Hardening

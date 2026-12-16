@@ -2,20 +2,27 @@ use std::time::{Duration, Instant};
 
 use image::DynamicImage;
 
-use crate::capture::types::{CaptureError, CapturedScreen, CapturedWindow};
+use crate::capture::types::{CaptureError, CaptureMethod, CapturedScreen, CapturedWindow};
 use crate::capture::{
-    capture_active_window_with_options, capture_all_monitors_with_details,
-    capture_screen_with_details, capture_window_with_options,
+    capture_active_window_with_opts, capture_all_monitors_with_details,
+    capture_screen_with_details, capture_window_by_selector, WindowCaptureOptions, WindowSelector,
 };
 use crate::cli::{CoordMode, Region};
 
 /// Unified capture target specification for CLI, MCP tools, and recordings.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CaptureTarget<'a> {
+pub enum CaptureTarget {
     AllMonitors,
-    ActiveWindow { client_only: bool },
-    Window { query: &'a str, client_only: bool },
-    Monitor { index: Option<usize> },
+    ActiveWindow {
+        options: WindowCaptureOptions,
+    },
+    Window {
+        selector: WindowSelector,
+        options: WindowCaptureOptions,
+    },
+    Monitor {
+        index: Option<usize>,
+    },
 }
 
 /// Unified raw capture result returning image and spatial calibration metrics.
@@ -25,6 +32,8 @@ pub struct UnifiedCaptured {
     pub scale_factor: f32,
     pub crop_offset: (u32, u32),
     pub origin: (i32, i32),
+    pub capture_method: CaptureMethod,
+    pub warnings: Vec<String>,
 }
 
 impl From<CapturedScreen> for UnifiedCaptured {
@@ -34,6 +43,8 @@ impl From<CapturedScreen> for UnifiedCaptured {
             scale_factor: c.scale_factor,
             crop_offset: c.crop_offset,
             origin: c.monitor_origin,
+            capture_method: c.capture_method,
+            warnings: c.warnings,
         }
     }
 }
@@ -45,13 +56,15 @@ impl From<CapturedWindow> for UnifiedCaptured {
             scale_factor: c.scale_factor,
             crop_offset: c.crop_offset,
             origin: c.window_origin,
+            capture_method: c.capture_method,
+            warnings: c.warnings,
         }
     }
 }
 
 /// Dispatch capture across all monitors, specific window, or single monitor.
 pub fn capture_unified(
-    target: CaptureTarget<'_>,
+    target: CaptureTarget,
     region: Option<&Region>,
     coords: CoordMode,
 ) -> Result<UnifiedCaptured, CaptureError> {
@@ -59,11 +72,16 @@ pub fn capture_unified(
         CaptureTarget::AllMonitors => {
             capture_all_monitors_with_details(region, coords).map(Into::into)
         }
-        CaptureTarget::ActiveWindow { client_only } => {
-            capture_active_window_with_options(region, client_only).map(Into::into)
+        CaptureTarget::ActiveWindow { mut options } => {
+            options.coords = coords;
+            capture_active_window_with_opts(region, options).map(Into::into)
         }
-        CaptureTarget::Window { query, client_only } => {
-            capture_window_with_options(query, region, client_only).map(Into::into)
+        CaptureTarget::Window {
+            selector,
+            mut options,
+        } => {
+            options.coords = coords;
+            capture_window_by_selector(&selector, region, options).map(Into::into)
         }
         CaptureTarget::Monitor { index } => {
             capture_screen_with_details(index, region, coords).map(Into::into)
@@ -79,12 +97,41 @@ pub fn wait_for_window_capture(
     timeout: Duration,
     interval: Duration,
 ) -> Result<UnifiedCaptured, CaptureError> {
-    crate::capture::window::wait_for_window_with_options(
+    wait_for_window_capture_with_opts(
         query,
         region,
-        client_only,
+        WindowCaptureOptions {
+            client_only,
+            coords: CoordMode::Physical,
+            ..Default::default()
+        },
         timeout,
         interval,
+    )
+}
+
+/// Wait until a target window appears and can be captured with explicit options.
+pub fn wait_for_window_capture_with_opts(
+    query: &str,
+    region: Option<&Region>,
+    options: WindowCaptureOptions,
+    timeout: Duration,
+    interval: Duration,
+) -> Result<UnifiedCaptured, CaptureError> {
+    crate::capture::window::wait_for_window_with_opts(query, region, options, timeout, interval)
+        .map(Into::into)
+}
+
+/// Wait until a target window matching `selector` appears and can be captured with explicit options.
+pub fn wait_for_window_selector_capture(
+    selector: &WindowSelector,
+    region: Option<&Region>,
+    options: WindowCaptureOptions,
+    timeout: Duration,
+    interval: Duration,
+) -> Result<UnifiedCaptured, CaptureError> {
+    crate::capture::window::wait_for_window_by_selector(
+        selector, region, options, timeout, interval,
     )
     .map(Into::into)
 }
@@ -189,6 +236,8 @@ mod tests {
                 scale_factor: 1.0,
                 crop_offset: (0, 0),
                 origin: (0, 0),
+                capture_method: CaptureMethod::DirectMonitor,
+                warnings: Vec::new(),
             })
         };
 
@@ -212,6 +261,8 @@ mod tests {
                 scale_factor: 1.0,
                 crop_offset: (0, 0),
                 origin: (0, 0),
+                capture_method: CaptureMethod::DirectMonitor,
+                warnings: Vec::new(),
             })
         };
 
@@ -234,6 +285,8 @@ mod tests {
                 scale_factor: 1.0,
                 crop_offset: (0, 0),
                 origin: (0, 0),
+                capture_method: CaptureMethod::DirectMonitor,
+                warnings: Vec::new(),
             })
         };
 
@@ -267,6 +320,8 @@ mod tests {
                 scale_factor: 1.0,
                 crop_offset: (0, 0),
                 origin: (0, 0),
+                capture_method: CaptureMethod::DirectMonitor,
+                warnings: Vec::new(),
             })
         };
 

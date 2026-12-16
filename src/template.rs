@@ -784,6 +784,8 @@ mod tests {
                 scale_factor: 1.0,
                 crop_offset: (0, 0),
                 origin: (0, 0),
+                capture_method: crate::capture::CaptureMethod::DirectMonitor,
+                warnings: Vec::new(),
             })
         };
 

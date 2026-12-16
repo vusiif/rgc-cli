@@ -7,9 +7,29 @@ use crate::mcp::base64::base64_encode;
 use crate::mcp::types::{ToolCallResult, ToolContent, ToolDefinition};
 pub use crate::mcp::validation::{load_untrusted_image_input, validate_mcp_output_path};
 use crate::mcp::validation::{
-    parse_mcp_privacy_policy, parse_optional_u32_range, parse_optional_u8_range,
+    parse_mcp_capture_timeout_ms, parse_mcp_png_compression, parse_mcp_privacy_policy,
+    parse_mcp_window_selector, parse_optional_u32_range, parse_optional_u8_range,
 };
 use crate::output::{self, OutputDestination};
+
+/// Convert a [`capture::CaptureError`] into an MCP [`ToolCallResult`].
+///
+/// When `ApiError::details` is present (e.g., `AMBIGUOUS_WINDOW_MATCH` candidates,
+/// `WINDOW_MINIMIZED` handle/state, or `CAPTURE_TIMEOUT` duration), emits the full serialized
+/// `ApiError` JSON so MCP agents can inspect machine-readable details directly.
+pub fn capture_error_to_tool_result(prefix: &str, err: capture::CaptureError) -> ToolCallResult {
+    let api_err = crate::api::ApiError::from(err);
+    let text = if api_err.details.is_some() {
+        serde_json::to_string_pretty(&api_err)
+            .unwrap_or_else(|_| format!("{prefix}: {}", api_err.message))
+    } else {
+        format!("{prefix}: {}", api_err.message)
+    };
+    ToolCallResult {
+        content: vec![ToolContent::Text { text }],
+        is_error: true,
+    }
+}
 
 pub fn json_tool_result<T: serde::Serialize>(val: &T) -> ToolCallResult {
     match serde_json::to_string_pretty(val) {
@@ -58,10 +78,15 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "list_windows".to_string(),
-            description: "List all active application windows with window ID, title, application/process name, coordinates, dimensions, and minimized state.".to_string(),
+            description: "List all active application windows with window ID, HWND (Windows), PID, title, application/process name, coordinates, dimensions, focus, and presentation state.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "includeNoise": {
+                        "type": "boolean",
+                        "description": "Optional flag to include OS/shell utility noise windows (e.g. IME, Program Manager, tiny <=1x1 windows). Defaults to false."
+                    }
+                },
                 "additionalProperties": false
             }),
         },
@@ -77,7 +102,30 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "window": {
                         "type": "string",
-                        "description": "Optional window ID (e.g. '1234') or window title/app name to capture a specific application window instead of a monitor."
+                        "description": "Optional window ID (e.g. '1234'), 0x-prefixed hex HWND (e.g. '0x000B0CAC'), or window title/app name to capture a specific application window instead of a monitor."
+                    },
+                    "hwnd": {
+                        "description": "Optional explicit window handle / ID (integer or '0x...'/decimal string). Composable with 'window', 'pid', and 'process'."
+                    },
+                    "pid": {
+                        "type": "integer",
+                        "description": "Optional process ID (PID) filter for window targeting. Composable with 'window', 'hwnd', and 'process'."
+                    },
+                    "process": {
+                        "type": "string",
+                        "description": "Optional process / application name filter (case-insensitive, optional .exe suffix). Composable with 'window', 'hwnd', and 'pid'."
+                    },
+                    "exact": {
+                        "type": "boolean",
+                        "description": "Optional flag requiring exact case-insensitive match on window title / process name instead of prefix/substring."
+                    },
+                    "requireUnique": {
+                        "type": "boolean",
+                        "description": "Optional flag failing with structured AMBIGUOUS_WINDOW_MATCH candidate list JSON if more than one window matches."
+                    },
+                    "includeNoise": {
+                        "type": "boolean",
+                        "description": "Optional flag to include OS/shell utility noise windows during non-ID window matching. Defaults to false."
                     },
                     "activeWindow": {
                         "type": "boolean",
@@ -86,6 +134,19 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
                     "clientOnly": {
                         "type": "boolean",
                         "description": "Optional flag when capturing a window or activeWindow to trim outer drop shadows and titlebars, returning only the application client/working area."
+                    },
+                    "noFallback": {
+                        "type": "boolean",
+                        "description": "Optional flag when capturing a window or activeWindow to fail fast instead of falling back to monitor-region cropping if direct window capture fails."
+                    },
+                    "captureTimeoutMs": {
+                        "type": "integer",
+                        "description": "Optional per-window capture timeout in milliseconds (100-60000, default: 3000)."
+                    },
+                    "pngCompression": {
+                        "type": "string",
+                        "enum": ["fast", "balanced", "best"],
+                        "description": "Optional PNG compression preset ('fast' default, 'balanced', or 'best')."
                     },
                     "aroundCursor": {
                         "type": "integer",
@@ -295,7 +356,38 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "window": {
                         "type": "string",
-                        "description": "Optional window title or ID to search within."
+                        "description": "Optional window title, decimal ID, or 0x-prefixed hex HWND to search within."
+                    },
+                    "hwnd": {
+                        "description": "Optional explicit window handle / ID (integer or hex/decimal string)."
+                    },
+                    "pid": {
+                        "type": "integer",
+                        "description": "Optional owning process ID filter for window targeting."
+                    },
+                    "process": {
+                        "type": "string",
+                        "description": "Optional process / application name filter for window targeting."
+                    },
+                    "exact": {
+                        "type": "boolean",
+                        "description": "Optional flag requiring exact case-insensitive window title / process matching."
+                    },
+                    "requireUnique": {
+                        "type": "boolean",
+                        "description": "Optional flag failing with structured AMBIGUOUS_WINDOW_MATCH candidate list if multiple windows match."
+                    },
+                    "includeNoise": {
+                        "type": "boolean",
+                        "description": "Optional flag to include OS/shell utility noise windows during non-ID window matching."
+                    },
+                    "noFallback": {
+                        "type": "boolean",
+                        "description": "Optional flag to fail fast instead of falling back to monitor-region cropping when direct window capture fails."
+                    },
+                    "captureTimeoutMs": {
+                        "type": "integer",
+                        "description": "Optional per-window capture timeout in milliseconds (100-60000, default: 3000)."
                     },
                     "region": {
                         "type": "string",
@@ -325,15 +417,21 @@ pub fn execute_tool_call(name: &str, arguments: &serde_json::Value) -> ToolCallR
                 is_error: true,
             },
         },
-        "list_windows" => match capture::get_window_infos() {
-            Ok(windows) => json_tool_result(&windows),
-            Err(e) => ToolCallResult {
-                content: vec![ToolContent::Text {
-                    text: format!("Failed to list windows: {e}"),
-                }],
-                is_error: true,
-            },
-        },
+        "list_windows" => {
+            let include_noise = arguments
+                .get("includeNoise")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match capture::get_window_infos_with_options(include_noise) {
+                Ok(windows) => json_tool_result(&windows),
+                Err(e) => ToolCallResult {
+                    content: vec![ToolContent::Text {
+                        text: format!("Failed to list windows: {e}"),
+                    }],
+                    is_error: true,
+                },
+            }
+        }
         "doctor" => {
             let report = doctor::run_doctor();
             json_tool_result(&report)
@@ -450,6 +548,26 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
 
     let quality = match parse_optional_u8_range(arguments, "quality", 1, 100) {
         Ok(q) => q,
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
+
+    let png_compression = match parse_mcp_png_compression(arguments) {
+        Ok(p) => p,
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
+
+    let capture_timeout_ms = match parse_mcp_capture_timeout_ms(arguments) {
+        Ok(ms) => ms,
         Err(e) => {
             return ToolCallResult {
                 content: vec![ToolContent::Text { text: e }],
@@ -642,27 +760,37 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
         .get("clientOnly")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let no_fallback = arguments
+        .get("noFallback")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let window_selector = match parse_mcp_window_selector(arguments) {
+        Ok(sel) => sel,
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
+
+    let win_opts = capture::WindowCaptureOptions {
+        client_only,
+        coords,
+        no_fallback,
+        capture_timeout_ms,
+        use_window_cache: true,
+    };
 
     let target = if active_window {
-        capture::CaptureTarget::ActiveWindow { client_only }
+        capture::CaptureTarget::ActiveWindow { options: win_opts }
     } else if all_monitors {
         capture::CaptureTarget::AllMonitors
-    } else if let Some(win_val) = arguments.get("window") {
-        let win_query = match win_val.as_str() {
-            Some(s) => s,
-            None => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: "Invalid 'window' parameter: expected a string window ID or title"
-                            .to_string(),
-                    }],
-                    is_error: true,
-                };
-            }
-        };
+    } else if let Some(selector) = window_selector {
         capture::CaptureTarget::Window {
-            query: win_query,
-            client_only,
+            selector,
+            options: win_opts,
         }
     } else {
         capture::CaptureTarget::Monitor { index: monitor }
@@ -675,10 +803,7 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
         capture::CaptureTarget::Monitor { .. } => "Capture failed",
     };
 
-    let mut capture_once = || {
-        capture::capture_unified(target.clone(), region.as_ref(), coords)
-            .map_err(|e| format!("{err_prefix}: {e}"))
-    };
+    let mut capture_once = || capture::capture_unified(target.clone(), region.as_ref(), coords);
 
     let wait_stable_ms = arguments
         .get("waitStableMs")
@@ -694,12 +819,7 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
             std::time::Duration::from_millis(wait_interval_ms),
         ) {
             Ok((c, _)) => c,
-            Err(err_msg) => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text { text: err_msg }],
-                    is_error: true,
-                };
-            }
+            Err(err) => return capture_error_to_tool_result(err_prefix, err),
         }
     } else if wait_change {
         match capture::wait_for_visual_change(
@@ -709,22 +829,12 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
             std::time::Duration::from_millis(wait_interval_ms),
         ) {
             Ok((c, _)) => c,
-            Err(err_msg) => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text { text: err_msg }],
-                    is_error: true,
-                };
-            }
+            Err(err) => return capture_error_to_tool_result(err_prefix, err),
         }
     } else {
         match capture_once() {
             Ok(c) => c,
-            Err(err_msg) => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text { text: err_msg }],
-                    is_error: true,
-                };
-            }
+            Err(err) => return capture_error_to_tool_result(err_prefix, err),
         }
     };
 
@@ -732,6 +842,8 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
     let scale_factor = captured.scale_factor;
     let crop_offset = captured.crop_offset;
     let monitor_origin = Some(captured.origin);
+    let capture_method = captured.capture_method;
+    let capture_warnings = captured.warnings;
 
     // Action overlays: click ripples and drag trajectories
     let parsed_clicks =
@@ -784,6 +896,8 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
         drags: parsed_drags,
         global_cursor_override: None,
         around_cursor,
+        capture_method: Some(capture_method),
+        warnings: capture_warnings,
     };
 
     let pipeline_result = match crate::pipeline::execute_image_pipeline(
@@ -807,11 +921,25 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
     let image = pipeline_result.image;
     let cursor_info = pipeline_result.cursor;
     let detected_elements = pipeline_result.elements;
+    let resolved_method = pipeline_result.capture_method.unwrap_or(capture_method);
+    let resolved_warnings = pipeline_result.warnings;
     let diff_summary = pipeline_result
         .diff
         .and_then(|d| serde_json::to_string_pretty(&d).ok());
 
     let mut content = Vec::new();
+
+    if !resolved_warnings.is_empty() {
+        let warnings_json = serde_json::json!({
+            "captureMethod": resolved_method,
+            "warnings": resolved_warnings,
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&warnings_json) {
+            content.push(ToolContent::Text {
+                text: format!("Capture Warnings:\n{text}"),
+            });
+        }
+    }
 
     if let Some(ref diff_json) = diff_summary {
         content.push(ToolContent::Text {
@@ -837,7 +965,13 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
 
     if let Some(ref path) = output_path {
         let destination = OutputDestination::File(path.clone());
-        let saved_path = match output::save_image(&image, &destination, format, quality) {
+        let saved_path = match output::save_image_with_options(
+            &image,
+            &destination,
+            format,
+            quality,
+            png_compression,
+        ) {
             Ok(p) => p,
             Err(e) => {
                 return ToolCallResult {
@@ -849,12 +983,21 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
             }
         };
         content.push(ToolContent::Text {
-            text: format!("Image successfully saved to: {}", saved_path.display()),
+            text: format!(
+                "Image successfully saved to: {} [captureMethod={}]",
+                saved_path.display(),
+                resolved_method
+            ),
         });
     }
 
     if return_base64 {
-        let bytes = match output::encode_image_bytes(&image, format, quality) {
+        let bytes = match output::encode_image_bytes_with_options(
+            &image,
+            format,
+            quality,
+            png_compression,
+        ) {
             Ok(b) => b,
             Err(e) => {
                 return ToolCallResult {
@@ -891,11 +1034,12 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
 
         content.push(ToolContent::Text {
             text: format!(
-                "Captured {}x{} image ({:?}, {} bytes){cursor_desc}{som_desc}",
+                "Captured {}x{} image ({:?}, {} bytes) [captureMethod={}]{cursor_desc}{som_desc}",
                 image.width(),
                 image.height(),
                 format,
-                bytes.len()
+                bytes.len(),
+                resolved_method
             ),
         });
     }
@@ -931,7 +1075,28 @@ pub fn execute_find_template_tool(arguments: &serde_json::Value) -> ToolCallResu
         .get("monitor")
         .and_then(|v| v.as_u64())
         .map(|v| v as usize);
-    let window_query = arguments.get("window").and_then(|v| v.as_str());
+    let window_selector = match parse_mcp_window_selector(arguments) {
+        Ok(sel) => sel,
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
+    let no_fallback = arguments
+        .get("noFallback")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let capture_timeout_ms = match parse_mcp_capture_timeout_ms(arguments) {
+        Ok(ms) => ms,
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
     let wait_timeout_ms = arguments
         .get("waitTimeoutMs")
         .and_then(|v| v.as_u64())
@@ -954,16 +1119,28 @@ pub fn execute_find_template_tool(arguments: &serde_json::Value) -> ToolCallResu
         .and_then(|v| v.as_str())
         .and_then(|s| s.parse::<crate::cli::Region>().ok());
 
-    let capture_and_search = || -> Result<Vec<crate::api::TemplateMatchResult>, String> {
-        let captured = if let Some(win_q) = window_query {
-            match capture::capture_window_with_details(win_q, None) {
+    enum FindTemplateErr {
+        Capture(&'static str, capture::CaptureError),
+        Message(String),
+    }
+
+    let capture_and_search = || -> Result<Vec<crate::api::TemplateMatchResult>, FindTemplateErr> {
+        let captured = if let Some(ref selector) = window_selector {
+            let win_opts = capture::WindowCaptureOptions {
+                client_only: false,
+                coords: CoordMode::Physical,
+                no_fallback,
+                capture_timeout_ms,
+                use_window_cache: true,
+            };
+            match capture::capture_window_by_selector(selector, None, win_opts) {
                 Ok(c) => (c.image, c.scale_factor, c.crop_offset, c.window_origin),
-                Err(e) => return Err(format!("Failed to capture window '{win_q}': {e}")),
+                Err(e) => return Err(FindTemplateErr::Capture("Failed to capture window", e)),
             }
         } else {
             match capture::capture_screen_with_details(monitor, None, CoordMode::Physical) {
                 Ok(c) => (c.image, c.scale_factor, c.crop_offset, c.monitor_origin),
-                Err(e) => return Err(format!("Failed to capture screen: {e}")),
+                Err(e) => return Err(FindTemplateErr::Capture("Failed to capture screen", e)),
             }
         };
 
@@ -986,10 +1163,10 @@ pub fn execute_find_template_tool(arguments: &serde_json::Value) -> ToolCallResu
             &pipeline_opts,
         )
         .map_err(|e| {
-            format!(
+            FindTemplateErr::Message(format!(
                 "Privacy redaction failed during template search: {}",
                 e.message
-            )
+            ))
         })?;
 
         let rgba = sanitized_res.image.into_rgba8();
@@ -1016,6 +1193,14 @@ pub fn execute_find_template_tool(arguments: &serde_json::Value) -> ToolCallResu
         Ok(matches)
     };
 
+    let render_err = |err: FindTemplateErr| match err {
+        FindTemplateErr::Capture(prefix, e) => capture_error_to_tool_result(prefix, e),
+        FindTemplateErr::Message(msg) => ToolCallResult {
+            content: vec![ToolContent::Text { text: msg }],
+            is_error: true,
+        },
+    };
+
     let matches = if wait_timeout_ms > 0 {
         let start_time = std::time::Instant::now();
         let timeout = std::time::Duration::from_millis(wait_timeout_ms);
@@ -1029,10 +1214,7 @@ pub fn execute_find_template_tool(arguments: &serde_json::Value) -> ToolCallResu
                 }
                 Err(e) => {
                     if start_time.elapsed() >= timeout {
-                        return ToolCallResult {
-                            content: vec![ToolContent::Text { text: e }],
-                            is_error: true,
-                        };
+                        return render_err(e);
                     }
                 }
             }
@@ -1041,12 +1223,7 @@ pub fn execute_find_template_tool(arguments: &serde_json::Value) -> ToolCallResu
     } else {
         match capture_and_search() {
             Ok(m) => m,
-            Err(e) => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text { text: e }],
-                    is_error: true,
-                };
-            }
+            Err(e) => return render_err(e),
         }
     };
 

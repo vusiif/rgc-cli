@@ -17,11 +17,13 @@
 
 ## 🌟 核心特性
 
+- **确定性窗口选择与 PerMonitorV2 WGC 直抓**: 内置 Windows `PerMonitorV2` DPI 感知清单，消除高分屏超时与裁偏，支持原生窗口直抓（显式返回 `captureMethod: "direct_window"`），提供 `-w`（十进制 ID / `0x` 十六进制 HWND / 标题）、`--hwnd`、`--pid`、`--process`、`--exact`、`--require-unique` 组合选择器、默认系统噪声过滤（`--include-noise`）、三级打分排序、`--no-fallback` 严格模式与 `--capture-timeout-ms` 超时控制。
+- **持久化 JSONL Stdio 管道模式**: `--stdio` 常驻进程复用内存上一帧差异缓存与短 TTL 窗口句柄缓存，连续单窗口抓图直出 Base64 延迟压进 50 ms 以内。
 - **动态 WebP 录屏与 GIF 编码**: 支持长时录屏（`--record <SECS>`），原生编码为真彩色动态 WebP（`-o rec.webp`）或流式 GIF 动图，极大提升画质与压缩率，内存占用极低。
-- **窗口工作区自动裁剪**: 支持 `--client-only`（配合 `-w, --window`），自动剔除 OS 阴影发光留白与系统标题栏，仅保留应用实际工作画布，并自适应重映射点击坐标。
+- **窗口工作区自动裁剪**: 支持 `--client-only`（配合 `-w`/`--hwnd`/`--pid`/`--process`/`--active-window`），自动剔除 OS 阴影发光留白与系统标题栏，仅保留应用实际工作画布，并自适应重映射点击坐标。
 - **纯正跨平台**: 原生支持 Windows、macOS 以及 Linux (X11 与 Wayland)，采用 100% 内存安全代码（`#![forbid(unsafe_code)]`）。
 - **Model Context Protocol (MCP)**: 内置 `--mcp` stdio 服务端，遵循官方 MCP JSON-RPC 2.0 规范，开箱即用支持 Claude Desktop、Cursor、Cline、Roo Code 等 AI 编程助手。
-- **现代图片格式 (PNG, JPEG, WebP)**: 内置纯 Rust WebP 原生编码，相较传统 PNG 通常节省约 **20%~35%** 文件体积，且兼顾像素级清晰度。
+- **现代图片格式 (PNG, JPEG, WebP)**: 内置纯 Rust WebP 原生编码，以及无损不透明 RGBA8→RGB8 快速剥离与 `--png-compression <fast|balanced|best>` PNG 压缩档位。
 - **结构化 JSON 输出**: `--json` 标志将显示器列表、截图元数据及错误回显为机器可读的 JSON 信封结构，专为脚本自动化与 Agent 设计。
 - **系统自检诊断**: 内置 `--doctor` 标志，快速检测当前操作系统图形显示子系统、DPI 缩放、底层抓屏后端及系统剪贴板就绪状态。
 - **系统剪贴板直写**: 支持 `--clipboard` / `-c` 直接将截图写入系统剪贴板（基于 `arboard` 跨平台支持），无需落盘。
@@ -39,13 +41,13 @@
 
 ## 📦 安装与编译
 
-确保已安装 Rust 工具链（推荐 1.75+）：
+确保已安装 Rust 工具链（MSRV 1.88+）：
 
 ```bash
 cargo build --release
 ```
 
-编译产物位于 `target/release/rgc-cli`（Windows 下为 `rgc-cli.exe`），在 LTO 与符号裁剪（strip）优化下，二进制体积仅约 **2~3 MB**。
+编译产物位于 `target/release/rgc-cli`（Windows 下为 `rgc-cli.exe`），在 LTO 与符号裁剪（strip）优化下，二进制体积约 **~5 MB**。
 
 ---
 
@@ -57,13 +59,22 @@ cargo build --release
 选项:
       --doctor                运行系统诊断环境检查，查看屏幕捕获与剪贴板就绪状态
       --mcp                   启动 Model Context Protocol (MCP) stdio 服务端供 AI 助手对接
+      --stdio                 启动持久化 JSONL stdio 管道模式，提供极低延迟抓图、内存增量 diff 与窗口句柄热缓存
   -l, --list-monitors         列出所有可用显示器并退出
       --list-windows          列出所有活动的应用程序窗口并退出
   -m, --monitor <INDEX>       指定要捕获的显示器索引 (从 0 开始，默认为主显示器)
-  -w, --window <ID|TITLE>     通过窗口 ID 或标题子串捕获特定窗口 (如 -w 1234 或 -w "Code")
+  -w, --window <ID|HWND|TITLE> 通过十进制 ID、0x 十六进制 HWND 或标题/进程子串捕获窗口 (如 -w 1234, -w 0x000B0CAC, -w "Code")
+      --hwnd <HEX|DEC>        显式指定窗口句柄/ID (支持十进制 ID 或 0x 前缀十六进制 HWND)
+      --pid <PID>             按所属进程 ID (PID) 过滤目标窗口；可与 -w / --hwnd / --process 组合使用
+      --process <NAME>        按进程/应用名过滤目标窗口 (忽略大小写，可选 .exe 后缀)；可与 -w / --hwnd / --pid 组合使用
+      --exact                 要求窗口标题或进程名精确匹配 (忽略大小写)，而非前缀或子串匹配
+      --require-unique        命中多个窗口时直接返回 AMBIGUOUS_WINDOW_MATCH (退出码 13) 及候选窗口列表 JSON
+      --include-noise         在 --list-windows 与窗口匹配中包含系统/壳层噪声窗口 (如 IME、Program Manager、<=1x1 工具窗)
       --active-window         自动捕获当前聚焦/活动桌面窗口 (别名: --active)
-      --client-only           仅截取应用程序客户区/工作画布 (自动剔除 OS 透明阴影留白与标题栏，需搭配 -w 或 --active-window)
-  -a, --all-monitors          捕获所有已连接显示器并自动拼接为虚拟桌面全景大图 (与 -m、-w、--active-window 互斥)
+      --client-only           仅截取应用程序客户区/工作画布 (自动剔除 OS 透明阴影留白与标题栏)
+      --no-fallback           窗口原生捕获失败时快速报错，禁止静默降级为整屏区域裁剪
+      --capture-timeout-ms <MS> 单窗口捕获超时毫秒数 (100-60000，默认: 3000)
+  -a, --all-monitors          捕获所有已连接显示器并自动拼接为虚拟桌面全景大图 (与 -m、-w、--hwnd、--pid、--process、--active-window 互斥)
   -r, --region <x,y,w,h>      指定截取矩形区域坐标: 'x,y,w,h' (例如 '100,100,800,600')
       --around-cursor [RAD]   围绕鼠标光标动态裁切正方形微视野区域 (默认半径: 200 像素，有效范围: 10..=4096)
       --coords <MODE>         区域坐标系: 'logical' (默认，按 DPI 缩放) 或 'physical' (原始物理像素)
@@ -80,6 +91,8 @@ cargo build --release
       --scale <FACTOR>        按比例缩放图像 (0.01 到 1.0 之间，例如 0.5 缩小一半)
       --max-dimension <PX>    限制图像最大宽度或高度 (像素)，保持原始纵横比
       --quality <1-100>       JPEG 输出压缩质量 (1-100，默认 85)
+      --png-compression <MODE> PNG 压缩预设: 'fast' (默认，最低延迟)、'balanced' (速度与体积均衡) 或 'best' (最小体积)
+      --base64                在 --json 输出中内联 Base64 编码图像 (`imageBase64` 与 `mimeType`)
       --grid [STEP]           叠加视觉定位网格线与坐标十字锚点 (默认步长: 100 像素)
       --diff-with <PATH>      与指定的历史参考截图比对并计算变动外接矩形
       --diff-threshold <0-255> 像素比对差异容差阈值 (默认 16)
@@ -264,16 +277,22 @@ rgc-cli --completions bash > /etc/bash_completion.d/rgc-cli
 rgc-cli --completions zsh > "${fpath[1]}/_rgc-cli"
 ```
 
-#### 13. 窗口级别精准捕获
+#### 13. 窗口级别精准与确定性捕获
 ```bash
-# 枚举当前所有活动窗口（ID、进程名、标题、尺寸）
+# 枚举当前活动窗口（ID、Windows 十六进制 HWND、PID、状态、坐标与标题；默认过滤系统噪声窗）
 rgc-cli --list-windows
 
-# 通过窗口标题（模糊匹配，忽略大小写）截取窗口
+# 排错时包含系统噪声窗口
+rgc-cli --list-windows --include-noise --json
+
+# 通过标题模糊匹配截取窗口（按精确 > 前缀 > 子串打分，非最小化优先）
 rgc-cli -w "Visual Studio Code" -o vscode.png
 
-# 通过窗口数字 ID 截取窗口并在默认看图工具中打开
-rgc-cli -w 197430 --open
+# 通过 0x 十六进制 HWND 严格直抓窗口（禁止降级整屏裁剪，启用均衡 PNG 压缩）
+rgc-cli --hwnd 0x000B0CAC --no-fallback --png-compression balanced --json -o app.png
+
+# 组合确定性选择器 + 唯一性校验（命中多窗时以退出码 13 返回候选窗口 JSON）
+rgc-cli --pid 824 --process "Antigravity" --exact --require-unique --capture-timeout-ms 2000 --json -o app.png
 
 # 窗口内局部坐标二次裁剪
 rgc-cli -w "Chrome" -r 0,0,800,600 -o browser_top.png
@@ -472,13 +491,14 @@ rgc-cli --verify-click 500,300 --verify-timeout 500 --json -o verified.png
 ### 提供的 MCP 工具列表
 
 1. **`list_monitors`**: 枚举所有屏幕、分辨率与 DPI 缩放系数。
-2. **`list_windows`**: 枚举所有活动应用窗口的标题、ID 及坐标尺寸。
-3. **`capture_screen`**: 捕获指定屏幕、窗口、全景多屏或局部区域，支持直接返回 Base64 编码图片数据（`image/png`, `image/webp`, `image/jpeg`, `image/gif`）或落盘至本地文件。
-   - 参数：`monitor` (整数/字符串), `window` (窗口 ID/标题), `allMonitors` (布尔值，多屏全景拼接), `region` (字符串 `"x,y,w,h"`), `coords` (`"logical"` | `"physical"`), `format` (`"png"` | `"jpeg"` | `"webp"` | `"gif"`), `scale` (浮点数 `0.01..1.0`), `maxDimension` (最大像素 `>0`), `quality` (压缩质量 `1..100`), `grid` (网格步长整数), `diffWith` (历史图像路径或 Base64 字符串), `diffThreshold` (像素容差阈值 0-255), `cropChanged` (布尔值), `highlightDiff` (布尔值), `timestamp` (布尔值), `tag` (字符串), `waitChange` (布尔值), `waitTimeoutMs` (整数), `waitIntervalMs` (整数), `cursor` (布尔值), `highlightCursor` (布尔值), `som` (布尔值), `somThreshold` (整数), `somMaxElements` (整数), `clickAt` (字符串或数组), `drag` (字符串或数组), `redactions` (数组), `maskWindows` (数组), `outputPath` (字符串), `returnBase64` (布尔值)。
-4. **`record_screen`**: 连续录制屏幕、窗口或全景多屏指定秒数，编码为动画 GIF 或连续序列帧。
-   - 参数：`durationSecs` (浮点数，必填), `fps` (整数 1..30，默认 5), `monitor` (整数), `window` (字符串), `allMonitors` (布尔值), `cursor` (布尔值), `highlightCursor` (布尔值), `scale` (浮点数), `maxDimension` (整数), `outputPath` (字符串), `returnBase64` (布尔值)。
+2. **`list_windows`**: 枚举活动应用窗口的 `id`、`hwnd`（Windows 十六进制）、`pid`、`title`、`appName`、坐标尺寸、`state`（`normal`/`minimized`/`maximized`）、`isFocused` 与 `isMaximized`。
+   - 参数：`includeNoise` (布尔值，默认 `false`)。
+3. **`capture_screen`**: 捕获指定屏幕、窗口、全景多屏或局部区域，支持直接返回 Base64 编码图片数据（`image/png`, `image/webp`, `image/jpeg`, `image/gif`）或落盘至本地文件，并返回 `captureMethod`（`direct_window` / `monitor_crop_fallback` / `direct_monitor` / `all_monitors_panorama`）与可选 `warnings`。
+   - 参数：`monitor` (整数/字符串), `window` (窗口 ID / `0x` HWND / 标题), `hwnd` (字符串或整数), `pid` (整数), `process` (字符串), `exact` (布尔值), `requireUnique` (布尔值), `includeNoise` (布尔值), `noFallback` (布尔值), `captureTimeoutMs` (整数 `100..=60000`), `allMonitors` (布尔值，多屏全景拼接), `region` (字符串 `"x,y,w,h"`), `coords` (`"logical"` | `"physical"`), `format` (`"png"` | `"jpeg"` | `"webp"` | `"gif"`), `pngCompression` (`"fast"` | `"balanced"` | `"best"`), `scale` (浮点数 `0.01..1.0`), `maxDimension` (最大像素 `>0`), `quality` (压缩质量 `1..100`), `grid` (网格步长整数), `diffWith` (历史图像路径或 Base64 字符串), `diffThreshold` (像素容差阈值 0-255), `cropChanged` (布尔值), `highlightDiff` (布尔值), `timestamp` (布尔值), `tag` (字符串), `waitChange` (布尔值), `waitTimeoutMs` (整数), `waitIntervalMs` (整数), `cursor` (布尔值), `highlightCursor` (布尔值), `som` (布尔值), `somThreshold` (整数), `somMaxElements` (整数), `clickAt` (字符串或数组), `drag` (字符串或数组), `redactions` (数组), `maskWindows` (数组), `outputPath` (字符串), `returnBase64` (布尔值)。
+4. **`record_screen`**: 连续录制屏幕、窗口或全景多屏指定秒数，编码为动态 WebP、动画 GIF 或连续序列帧。
+   - 参数：`durationSecs` (浮点数，必填), `fps` (整数 1..30，默认 5), `monitor` (整数), `window` (字符串), `hwnd` (字符串或整数), `pid` (整数), `process` (字符串), `exact` (布尔值), `requireUnique` (布尔值), `includeNoise` (布尔值), `noFallback` (布尔值), `captureTimeoutMs` (整数), `allMonitors` (布尔值), `cursor` (布尔值), `highlightCursor` (布尔值), `scale` (浮点数), `maxDimension` (整数), `outputPath` (字符串), `returnBase64` (布尔值)。
 5. **`verify_action`**: 采样交互前后的界面状态，局部校验 (x, y) 半径范围内是否发生真实的界面变动。返回验证结果、变动像素统计、外接矩形以及带点击波纹标注的截图。
-   - 参数：`x` (整数，必填), `y` (整数，必填), `radius` (整数，默认 100), `timeoutMs` (整数，默认 500), `threshold` (整数，默认 10), `monitor` (整数), `window` (字符串), `outputPath` (字符串), `returnBase64` (布尔值)。
+   - 参数：`x` (整数，必填), `y` (整数，必填), `radius` (整数，默认 100), `timeoutMs` (整数，默认 500), `threshold` (整数，默认 10), `monitor` (整数), `window` (字符串), `hwnd` (字符串或整数), `pid` (整数), `process` (字符串), `exact` (布尔值), `requireUnique` (布尔值), `includeNoise` (布尔值), `noFallback` (布尔值), `captureTimeoutMs` (整数), `pngCompression` (`"fast"` | `"balanced"` | `"best"`), `outputPath` (字符串), `returnBase64` (布尔值)。
 6. **`doctor`**: 诊断检查当前图形显示子系统与捕获就绪状态。
 
 ### 提供的 MCP 资源 (Resources) 与变动主动订阅
@@ -526,14 +546,22 @@ rgc-cli --verify-click 500,300 --verify-timeout 500 --json -o verified.png
 | 退出码 | 错误码标识 | 阶段 (stage) | 说明 |
 |:---:|:---|:---|:---|
 | **0** | `SUCCESS` | `complete` | 操作成功执行 |
-| **1** | `GENERIC_ERROR` | `execution` | 未分类的运行时错误 |
-| **2** | `BAD_ARGS` | `cli_parsing` | 命令行参数格式不合法或互斥冲突 |
-| **3** | `NO_MONITOR` / `MONITOR_NOT_FOUND` | `monitor_selection` | 未检测到显示器或指定的显示器索引超出范围 |
-| **4** | `REGION_OUT_OF_BOUNDS` | `region_calculation` | 裁剪区域坐标超出了目标显示器边界 |
-| **5** | `CAPTURE_FAILED` | `capture` | 操作系统捕获后端抓屏失败 |
-| **6** | `FORMAT_MISMATCH` | `format_inference` | 显式 `--format` 格式与文件扩展名冲突 |
-| **7** | `IO_ERROR` / `ENCODE_FAILED` | `output_save` | 磁盘写入失败、权限不足或编码失败 |
-| **8** | `CLIPBOARD_ERROR` | `clipboard_export` | 系统剪贴板不可用或写入失败 |
+| **1** | `BAD_ARGS` | `cli_parsing` | 命令行参数格式不合法、互斥冲突或隐私遮罩校验失败 |
+| **2** | `NO_MONITOR` | `monitor_selection` | 未检测到可用显示器 |
+| **3** | `MONITOR_NOT_FOUND` | `monitor_selection` | 指定的显示器索引超出范围 |
+| **4** | `REGION_OUT_OF_BOUNDS` | `region_calculation` | 裁剪区域坐标超出了目标显示器或窗口边界 |
+| **5** | `PERMISSION_DENIED` | `capture` | 操作系统屏幕/窗口捕获权限不足 |
+| **6** | `CAPTURE_FAILED` | `capture` / `window_capture` | 操作系统捕获后端失败（或启用 `--no-fallback` 时直接抓窗失败） |
+| **7** | `CLIPBOARD_FAILED` | `clipboard_export` | 系统剪贴板不可用或写入失败 |
+| **8** | `ENCODE_FAILED` | `output_save` | 图像或动图编码失败 |
+| **9** | `SAVE_FAILED` | `output_save` | 输出文件写入磁盘失败 |
+| **10** | `FORMAT_MISMATCH` | `format_inference` | 显式 `--format` 格式与文件扩展名冲突 |
+| **11** | `IO_ERROR` | `output_save` | 文件系统或 stdio 读写错误 |
+| **12** | `WINDOW_NOT_FOUND` | `window_selection` | 未找到匹配指定条件的窗口 |
+| **13** | `AMBIGUOUS_WINDOW_MATCH` | `window_selection` | 启用 `--require-unique` 时命中多个窗口（`details.candidates` 返回候选列表） |
+| **14** | `CAPTURE_TIMEOUT` | `window_capture` | 单窗口捕获超过 `--capture-timeout-ms` 超时阈值 |
+| **15** | `WINDOW_MINIMIZED` | `window_capture` | 目标窗口处于最小化状态（`details` 包含 `id`/`hwnd`/`title`/`state`） |
+| **127** | `UNKNOWN` | `execution` | 未分类的内部运行时错误 |
 
 ---
 
@@ -580,7 +608,19 @@ rgc-cli --verify-click 500,300 --verify-timeout 500 --json -o verified.png
 cargo test
 ```
 
-运行依赖真实桌面与剪贴板的硬件测试：
+运行真机窗口捕获回归门禁测试（推荐使用 release 构建校验延迟门槛）：
+
+```bash
+cargo test --release --test live_window_capture -- --ignored --nocapture
+```
+
+运行 Windows 对标基准脚本（若 `PATH` 中已安装 `wgccli` 则自动横向对比，否则输出 `rgc-cli` 单测基线）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bench_compare.ps1 -Runs 5
+```
+
+运行全部依赖真实桌面与剪贴板的硬件测试：
 
 ```bash
 cargo test -- --ignored

@@ -62,6 +62,10 @@ pub struct PipelineOptions {
     pub around_cursor: Option<u32>,
     /// Optional cursor position override (useful for deterministic tests).
     pub global_cursor_override: Option<(i32, i32)>,
+    /// Backend capture path used to acquire the raw frame.
+    pub capture_method: Option<capture::CaptureMethod>,
+    /// Non-fatal warnings emitted during capture (e.g. monitor-crop fallback notice).
+    pub warnings: Vec<String>,
 }
 
 /// Output payload from the unified image processing pipeline.
@@ -78,6 +82,8 @@ pub struct PipelineResult {
     pub drags: Option<Vec<DragMarker>>,
     pub transform: CoordinateTransform,
     pub coordinates: CoordinateSpaceInfo,
+    pub capture_method: Option<capture::CaptureMethod>,
+    pub warnings: Vec<String>,
 }
 
 /// Lightweight configuration for processing individual frames in continuous recordings.
@@ -436,6 +442,8 @@ pub fn execute_image_pipeline(
         drags,
         transform,
         coordinates: coordinates_info,
+        capture_method: options.capture_method,
+        warnings: options.warnings.clone(),
     })
 }
 

@@ -5,7 +5,11 @@ use std::str::FromStr;
 
 use image::DynamicImage;
 
-use crate::cli::{MaskEffect, MaskRegion, MaskWindow, Region};
+use crate::capture::{
+    self, WindowSelector, DEFAULT_CAPTURE_TIMEOUT_MS, MAX_CAPTURE_TIMEOUT_MS,
+    MIN_CAPTURE_TIMEOUT_MS,
+};
+use crate::cli::{MaskEffect, MaskRegion, MaskWindow, PngCompression, Region};
 use crate::config::{get_active_config, PrivacyPolicy};
 use crate::mcp::base64::base64_decode;
 
@@ -303,6 +307,137 @@ pub fn parse_optional_u8_range(
         .filter(|&v| v >= min && v <= max)
         .ok_or_else(|| format!("Invalid {key}: must be between {min} and {max} (got {raw})"))?;
     Ok(Some(parsed))
+}
+
+/// Parse an optional `hwnd` parameter from MCP JSON arguments (accepts decimal integer, decimal string,
+/// or `0x`-prefixed hexadecimal HWND string).
+pub fn parse_mcp_hwnd(arguments: &serde_json::Value) -> Result<Option<u32>, String> {
+    let Some(val) = arguments.get("hwnd") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    if let Some(n) = val.as_u64() {
+        let id = u32::try_from(n)
+            .map_err(|_| format!("Invalid hwnd '{n}': exceeds u32 range"))?;
+        return Ok(Some(id));
+    }
+    if let Some(s) = val.as_str() {
+        return capture::parse_hwnd_arg(s).map(Some);
+    }
+    Err(format!(
+        "Invalid 'hwnd' parameter '{val}': expected integer or hex/decimal string (e.g. '0x000B0CAC')"
+    ))
+}
+
+/// Parse optional `captureTimeoutMs` from MCP JSON arguments (range `100..=60000`, default `3000`).
+pub fn parse_mcp_capture_timeout_ms(arguments: &serde_json::Value) -> Result<u64, String> {
+    let Some(val) = arguments.get("captureTimeoutMs") else {
+        return Ok(DEFAULT_CAPTURE_TIMEOUT_MS);
+    };
+    if val.is_null() {
+        return Ok(DEFAULT_CAPTURE_TIMEOUT_MS);
+    }
+    let raw = val.as_u64().ok_or_else(|| {
+        format!(
+            "Invalid captureTimeoutMs: must be an integer between {MIN_CAPTURE_TIMEOUT_MS} and {MAX_CAPTURE_TIMEOUT_MS} (got {val})"
+        )
+    })?;
+    if !(MIN_CAPTURE_TIMEOUT_MS..=MAX_CAPTURE_TIMEOUT_MS).contains(&raw) {
+        return Err(format!(
+            "Invalid captureTimeoutMs: must be between {MIN_CAPTURE_TIMEOUT_MS} and {MAX_CAPTURE_TIMEOUT_MS} (got {raw})"
+        ));
+    }
+    Ok(raw)
+}
+
+/// Parse optional `pngCompression` from MCP JSON arguments (`fast` | `balanced` | `best`, default `fast`).
+pub fn parse_mcp_png_compression(arguments: &serde_json::Value) -> Result<PngCompression, String> {
+    let Some(val) = arguments.get("pngCompression") else {
+        return Ok(PngCompression::Fast);
+    };
+    if val.is_null() {
+        return Ok(PngCompression::Fast);
+    }
+    let s = val.as_str().ok_or_else(|| {
+        format!("Invalid pngCompression '{val}': expected 'fast', 'balanced', or 'best'")
+    })?;
+    PngCompression::from_str(s)
+}
+
+/// Parse deterministic window selector fields (`window`, `hwnd`, `pid`, `process`, `exact`,
+/// `requireUnique`, `includeNoise`) from MCP JSON arguments.
+///
+/// Returns `Ok(Some(WindowSelector))` when at least one targeting criterion was specified,
+/// `Ok(None)` when none were specified, or `Err(...)` on invalid types or orphaned modifier flags.
+pub fn parse_mcp_window_selector(
+    arguments: &serde_json::Value,
+) -> Result<Option<WindowSelector>, String> {
+    let query = match arguments.get("window") {
+        None => None,
+        Some(v) if v.is_null() => None,
+        Some(v) => match v.as_str() {
+            Some(s) => Some(s.to_string()),
+            None => {
+                return Err(
+                    "Invalid 'window' parameter: expected a string window ID, hex HWND, or title"
+                        .to_string(),
+                );
+            }
+        },
+    };
+
+    let hwnd = parse_mcp_hwnd(arguments)?;
+    let pid = parse_optional_u32_range(arguments, "pid", 1, u32::MAX)?;
+
+    let process = match arguments.get("process") {
+        None => None,
+        Some(v) if v.is_null() => None,
+        Some(v) => match v.as_str() {
+            Some(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Some(_) => {
+                return Err("Invalid 'process' parameter: must be a non-empty string".to_string());
+            }
+            None => {
+                return Err("Invalid 'process' parameter: expected a process name string".to_string());
+            }
+        },
+    };
+
+    let exact = arguments
+        .get("exact")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let require_unique = arguments
+        .get("requireUnique")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let include_noise = arguments
+        .get("includeNoise")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let has_selector = query.is_some() || hwnd.is_some() || pid.is_some() || process.is_some();
+    if !has_selector {
+        if exact || require_unique {
+            return Err(
+                "'exact' and 'requireUnique' require at least one window selector ('window', 'hwnd', 'pid', or 'process')"
+                    .to_string(),
+            );
+        }
+        return Ok(None);
+    }
+
+    Ok(Some(WindowSelector {
+        query,
+        hwnd,
+        pid,
+        process,
+        exact,
+        require_unique,
+        include_noise,
+    }))
 }
 
 /// Parse privacy redaction parameters (`redactions`, `maskWindows`, `excludeWindows`,

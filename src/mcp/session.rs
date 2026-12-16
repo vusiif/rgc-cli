@@ -16,8 +16,11 @@ use crate::capture;
 use crate::cli::CoordMode;
 use crate::coords::CoordinateSpaceInfo;
 use crate::mcp::base64::base64_encode;
-use crate::mcp::tools::validate_mcp_output_path;
+use crate::mcp::tools::{capture_error_to_tool_result, validate_mcp_output_path};
 use crate::mcp::types::{ToolCallResult, ToolContent, ToolDefinition};
+use crate::mcp::validation::{
+    parse_mcp_capture_timeout_ms, parse_mcp_png_compression, parse_mcp_window_selector,
+};
 use crate::output::{self, OutputDestination};
 use crate::pipeline::{execute_image_pipeline, PipelineOptions};
 use crate::transform::DiffBBox;
@@ -165,6 +168,10 @@ pub struct SessionResponseJson {
     pub height: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coordinates: Option<CoordinateSpaceInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_method: Option<capture::CaptureMethod>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warnings: Option<Vec<String>>,
 }
 
 /// Returns the MCP tool definition for `capture_session`.
@@ -197,7 +204,30 @@ pub fn get_session_tool_definition() -> ToolDefinition {
                 },
                 "window": {
                     "type": "string",
-                    "description": "Window title substring or ID to target."
+                    "description": "Window title substring, decimal ID, or 0x-prefixed hex HWND to target."
+                },
+                "hwnd": {
+                    "description": "Optional explicit window handle / ID (integer or hex/decimal string)."
+                },
+                "pid": {
+                    "type": "integer",
+                    "description": "Optional owning process ID filter for window targeting."
+                },
+                "process": {
+                    "type": "string",
+                    "description": "Optional process / application name filter (case-insensitive, optional .exe suffix)."
+                },
+                "exact": {
+                    "type": "boolean",
+                    "description": "Optional flag requiring exact case-insensitive window title / process matching."
+                },
+                "requireUnique": {
+                    "type": "boolean",
+                    "description": "Optional flag failing with structured AMBIGUOUS_WINDOW_MATCH candidate list if multiple windows match."
+                },
+                "includeNoise": {
+                    "type": "boolean",
+                    "description": "Optional flag to include OS/shell utility noise windows during non-ID window matching."
                 },
                 "activeWindow": {
                     "type": "boolean",
@@ -206,6 +236,19 @@ pub fn get_session_tool_definition() -> ToolDefinition {
                 "clientOnly": {
                     "type": "boolean",
                     "description": "Optional flag when capturing a window or activeWindow to trim outer drop shadows and titlebars, returning only the application client/working area."
+                },
+                "noFallback": {
+                    "type": "boolean",
+                    "description": "Optional flag when capturing a window or activeWindow to fail fast instead of falling back to monitor-region cropping if direct window capture fails."
+                },
+                "captureTimeoutMs": {
+                    "type": "integer",
+                    "description": "Optional per-window capture timeout in milliseconds (100-60000, default: 3000)."
+                },
+                "pngCompression": {
+                    "type": "string",
+                    "enum": ["fast", "balanced", "best"],
+                    "description": "Optional PNG compression preset ('fast' default, 'balanced', or 'best')."
                 },
                 "aroundCursor": {
                     "type": "integer",
@@ -332,7 +375,35 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
         .and_then(|v| v.as_u64())
         .map(|v| v as usize);
 
-    let window_query = arguments.get("window").and_then(|v| v.as_str());
+    let window_selector = match parse_mcp_window_selector(arguments) {
+        Ok(sel) => sel,
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
+
+    let capture_timeout_ms = match parse_mcp_capture_timeout_ms(arguments) {
+        Ok(ms) => ms,
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
+
+    let png_compression = match parse_mcp_png_compression(arguments) {
+        Ok(p) => p,
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
 
     let scale = arguments.get("scale").and_then(|v| v.as_f64());
     if let Some(s) = scale {
@@ -420,6 +491,10 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
         .get("clientOnly")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let no_fallback = arguments
+        .get("noFallback")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let around_cursor =
         match crate::mcp::validation::parse_optional_u32_range(arguments, "aroundCursor", 10, 4096)
         {
@@ -432,12 +507,20 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
             }
         };
 
+    let win_opts = capture::WindowCaptureOptions {
+        client_only,
+        coords: CoordMode::Logical,
+        no_fallback,
+        capture_timeout_ms,
+        use_window_cache: true,
+    };
+
     let target = if active_window {
-        capture::CaptureTarget::ActiveWindow { client_only }
-    } else if let Some(win) = window_query {
+        capture::CaptureTarget::ActiveWindow { options: win_opts }
+    } else if let Some(selector) = window_selector {
         capture::CaptureTarget::Window {
-            query: win,
-            client_only,
+            selector,
+            options: win_opts,
         }
     } else {
         capture::CaptureTarget::Monitor { index: monitor }
@@ -452,10 +535,7 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
         .and_then(|v| v.as_u64())
         .unwrap_or(5000);
 
-    let mut capture_once = || {
-        capture::capture_unified(target.clone(), None, CoordMode::Logical)
-            .map_err(|e| format!("Session capture failed: {e}"))
-    };
+    let mut capture_once = || capture::capture_unified(target.clone(), None, CoordMode::Logical);
 
     let c = if let Some(stable_ms) = wait_stable_ms {
         match capture::wait_for_visual_stability(
@@ -466,22 +546,12 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
             std::time::Duration::from_millis(100),
         ) {
             Ok((c, _)) => c,
-            Err(err_msg) => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text { text: err_msg }],
-                    is_error: true,
-                };
-            }
+            Err(err) => return capture_error_to_tool_result("Session capture failed", err),
         }
     } else {
         match capture_once() {
             Ok(c) => c,
-            Err(err_msg) => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text { text: err_msg }],
-                    is_error: true,
-                };
-            }
+            Err(err) => return capture_error_to_tool_result("Session capture failed", err),
         }
     };
 
@@ -489,6 +559,8 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
     let scale_factor = c.scale_factor;
     let crop_offset = c.crop_offset;
     let monitor_origin = Some(c.origin);
+    let capture_method = c.capture_method;
+    let capture_warnings = c.warnings;
 
     // Step 2: Execute base image pipeline (scale, cursor, privacy masks)
     let pipeline_opts = PipelineOptions {
@@ -669,6 +741,12 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
         width: output_img.width(),
         height: output_img.height(),
         coordinates: Some(final_transform.to_info()),
+        capture_method: Some(capture_method),
+        warnings: if capture_warnings.is_empty() {
+            None
+        } else {
+            Some(capture_warnings)
+        },
     };
 
     if let Ok(json_text) = serde_json::to_string_pretty(&response_json) {
@@ -737,7 +815,9 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
     // Save to disk if requested
     if let Some(ref path) = output_path {
         let destination = OutputDestination::File(path.clone());
-        if let Err(e) = output::save_image(&output_img, &destination, format, None) {
+        if let Err(e) =
+            output::save_image_with_options(&output_img, &destination, format, None, png_compression)
+        {
             return ToolCallResult {
                 content: vec![ToolContent::Text {
                     text: format!("Failed to save session image: {e}"),
@@ -749,7 +829,7 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
 
     // Attach base64 image: on first frame, or on visual changes, or when diffOnly is false
     if is_first_frame || changed || !diff_only {
-        match output::encode_image_bytes(&output_img, format, None) {
+        match output::encode_image_bytes_with_options(&output_img, format, None, png_compression) {
             Ok(bytes) => {
                 let b64 = base64_encode(&bytes);
                 let mime_type = match format {

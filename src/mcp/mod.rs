@@ -1048,6 +1048,7 @@ mod tests {
 
         assert!(resp.contains("activeWindow"));
         assert!(resp.contains("aroundCursor"));
+        assert!(resp.contains("noFallback"));
     }
 
     #[test]
@@ -1063,5 +1064,73 @@ mod tests {
         let resp_range = handle_mcp_message(req_range).expect("response expected");
         assert!(resp_range.contains(r#""isError":true"#));
         assert!(resp_range.contains("Invalid aroundCursor"));
+    }
+
+    #[test]
+    fn test_mcp_phase2_selector_schema_and_structured_error_payloads() {
+        let req = r#"{"jsonrpc":"2.0","id":95,"method":"tools/list"}"#;
+        let resp = handle_mcp_message(req).expect("response expected");
+        for prop in [
+            "hwnd",
+            "pid",
+            "process",
+            "exact",
+            "requireUnique",
+            "includeNoise",
+            "captureTimeoutMs",
+            "pngCompression",
+        ] {
+            assert!(resp.contains(prop), "tools/list missing property '{prop}'");
+        }
+
+        // Orphaned requireUnique without selector returns error
+        let req_bad = r#"{"jsonrpc":"2.0","id":96,"method":"tools/call","params":{"name":"capture_screen","arguments":{"requireUnique":true}}}"#;
+        let resp_bad = handle_mcp_message(req_bad).expect("response expected");
+        assert!(resp_bad.contains(r#""isError":true"#));
+
+        // Structured error JSON emitted when ApiError.details is present (AmbiguousWindowMatch / WindowMinimized)
+        let ambig_res = crate::mcp::tools::capture_error_to_tool_result(
+            "Window capture failed",
+            crate::capture::CaptureError::AmbiguousWindowMatch {
+                query: "Code".to_string(),
+                candidates: vec![crate::capture::WindowInfo {
+                    id: 0x000B_0CAC,
+                    hwnd: crate::capture::format_hwnd(0x000B_0CAC),
+                    pid: 4242,
+                    title: "Code - A".to_string(),
+                    app_name: "Code".to_string(),
+                    x: 0,
+                    y: 0,
+                    width: 1200,
+                    height: 800,
+                    is_minimized: false,
+                    is_maximized: false,
+                    is_focused: true,
+                    state: crate::capture::WindowState::Normal,
+                }],
+            },
+        );
+        assert!(ambig_res.is_error);
+        let ToolContent::Text { text } = &ambig_res.content[0] else {
+            panic!("expected text tool content");
+        };
+        let parsed: serde_json::Value = serde_json::from_str(text).expect("must be JSON ApiError");
+        assert_eq!(parsed["errorCode"], "AMBIGUOUS_WINDOW_MATCH");
+        assert_eq!(parsed["exitCode"], 13);
+        assert_eq!(parsed["details"]["candidates"][0]["pid"], 4242);
+
+        let min_res = crate::mcp::tools::capture_error_to_tool_result(
+            "Window capture failed",
+            crate::capture::CaptureError::WindowMinimized(1234, "Hidden".to_string()),
+        );
+        assert!(min_res.is_error);
+        let ToolContent::Text { text: min_text } = &min_res.content[0] else {
+            panic!("expected text tool content");
+        };
+        let min_parsed: serde_json::Value =
+            serde_json::from_str(min_text).expect("must be JSON ApiError");
+        assert_eq!(min_parsed["errorCode"], "WINDOW_MINIMIZED");
+        assert_eq!(min_parsed["exitCode"], 15);
+        assert_eq!(min_parsed["details"]["state"], "minimized");
     }
 }

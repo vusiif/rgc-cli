@@ -76,17 +76,25 @@ fn main() -> ExitCode {
     }
 }
 
-fn capture_target(args: &Cli) -> Result<capture::UnifiedCaptured, ApiError> {
+fn capture_target_with_cache(
+    args: &Cli,
+    use_window_cache: bool,
+) -> Result<capture::UnifiedCaptured, ApiError> {
+    let win_opts = capture::WindowCaptureOptions {
+        client_only: args.client_only,
+        coords: args.coords,
+        no_fallback: args.no_fallback,
+        capture_timeout_ms: args.capture_timeout_ms,
+        use_window_cache,
+    };
     let target = if args.active_window {
-        capture::CaptureTarget::ActiveWindow {
-            client_only: args.client_only,
-        }
+        capture::CaptureTarget::ActiveWindow { options: win_opts }
     } else if args.all_monitors {
         capture::CaptureTarget::AllMonitors
-    } else if let Some(win_query) = args.window.as_deref().or(args.wait_window.as_deref()) {
+    } else if args.has_window_selector() {
         capture::CaptureTarget::Window {
-            query: win_query,
-            client_only: args.client_only,
+            selector: args.build_window_selector(),
+            options: win_opts,
         }
     } else {
         capture::CaptureTarget::Monitor {
@@ -95,6 +103,10 @@ fn capture_target(args: &Cli) -> Result<capture::UnifiedCaptured, ApiError> {
     };
 
     capture::capture_unified(target, args.region.as_ref(), args.coords).map_err(Into::into)
+}
+
+fn capture_target(args: &Cli) -> Result<capture::UnifiedCaptured, ApiError> {
+    capture_target_with_cache(args, false)
 }
 
 fn run(mut args: Cli) -> Result<(), ApiError> {
@@ -203,7 +215,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
 
     // 2.1 Handle window listing if requested
     if args.list_windows {
-        let windows = capture::get_window_infos()?;
+        let windows = capture::get_window_infos_with_options(args.include_noise)?;
 
         if args.json {
             return print_json_success(windows);
@@ -217,22 +229,26 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
         println!("Available Windows (total: {}):", windows.len());
         println!("{:-<75}", "");
         for w in windows {
-            let status = if w.is_minimized {
-                "Minimized"
-            } else {
-                "Visible"
-            };
             let app = if w.app_name.is_empty() {
                 "Unknown"
             } else {
                 &w.app_name
             };
-            println!("[ID: {}] {} ({})", w.id, w.title, app);
+            let hwnd_part = w
+                .hwnd
+                .as_deref()
+                .map(|h| format!(" | HWND: {h}"))
+                .unwrap_or_default();
+            let focused_tag = if w.is_focused { " [Focused]" } else { "" };
+            println!(
+                "[ID: {}{} | PID: {}] {} ({})",
+                w.id, hwnd_part, w.pid, w.title, app
+            );
             println!(
                 "    Position:     {}, {} ({} x {})",
                 w.x, w.y, w.width, w.height
             );
-            println!("    State:        {}", status);
+            println!("    State:        {}{}", w.state, focused_tag);
             println!("{:-<75}", "");
         }
         return Ok(());
@@ -385,10 +401,17 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
             }
         }
 
-        let captured = capture::wait_for_window_capture(
-            win_query,
+        let selector = args.build_window_selector();
+        let captured = capture::wait_for_window_selector_capture(
+            &selector,
             args.region.as_ref(),
-            args.client_only,
+            capture::WindowCaptureOptions {
+                client_only: args.client_only,
+                coords: args.coords,
+                no_fallback: args.no_fallback,
+                capture_timeout_ms: args.capture_timeout_ms,
+                use_window_cache: false,
+            },
             timeout,
             interval,
         )
@@ -632,6 +655,8 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
         drags,
         global_cursor_override: None,
         around_cursor: args.around_cursor,
+        capture_method: Some(raw_captured.capture_method),
+        warnings: raw_captured.warnings,
     };
 
     let pipeline_result = pipeline::execute_image_pipeline(
@@ -650,6 +675,14 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
     let clicks = pipeline_result.clicks.unwrap_or_default();
     let drags = pipeline_result.drags.unwrap_or_default();
     let coordinates_info = Some(pipeline_result.coordinates);
+    let capture_method = pipeline_result.capture_method;
+    let capture_warnings = pipeline_result.warnings;
+
+    if !args.quiet && !args.json {
+        for warning in &capture_warnings {
+            eprintln!("Warning: {warning}");
+        }
+    }
 
     let tile_diff_result = if args.tile_diff {
         diff_ref_for_tiles.as_ref().map(|ref_image| {
@@ -684,9 +717,20 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
     let mut file_size_bytes = None;
 
     if is_stdout {
-        output::write_to_stdout(&dynamic_image, format, args.quality)?;
+        output::write_to_stdout_with_options(
+            &dynamic_image,
+            format,
+            args.quality,
+            args.png_compression,
+        )?;
     } else if destination != OutputDestination::Auto || (!args.clipboard && !args.base64) {
-        let saved_path = output::save_image(&dynamic_image, &destination, format, args.quality)?;
+        let saved_path = output::save_image_with_options(
+            &dynamic_image,
+            &destination,
+            format,
+            args.quality,
+            args.png_compression,
+        )?;
 
         if let Ok(meta) = fs::metadata(&saved_path) {
             file_size_bytes = Some(meta.len());
@@ -761,8 +805,12 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
     // 7. Handle JSON output mode
     if args.json {
         let (image_base64, mime_type) = if args.base64 {
-            let (b64, mime, encoded_len) =
-                output::encode_image_base64(&dynamic_image, format, args.quality)?;
+            let (b64, mime, encoded_len) = output::encode_image_base64_with_options(
+                &dynamic_image,
+                format,
+                args.quality,
+                args.png_compression,
+            )?;
             if file_size_bytes.is_none() {
                 file_size_bytes = Some(encoded_len);
             }
@@ -794,6 +842,12 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
             tiles: tile_diff_result.map(|t| t.tiles),
             image_base64,
             mime_type,
+            capture_method,
+            warnings: if capture_warnings.is_empty() {
+                None
+            } else {
+                Some(capture_warnings)
+            },
         };
         print_json_success(result_payload)?;
     }
@@ -931,7 +985,7 @@ fn run_recording(
 
     while start_time.elapsed() < total_duration {
         let frame_start = Instant::now();
-        let raw = capture_target(args)?;
+        let raw = capture_target_with_cache(args, true)?;
 
         let mut rgba = raw.image.into_rgba8();
         let frame_img = pipeline::process_recording_frame(
@@ -958,11 +1012,12 @@ fn run_recording(
             RecordTarget::Directory(ref dir) => {
                 let filename = format!("frame_{:04}.png", frame_count);
                 let frame_path = dir.join(filename);
-                output::save_image(
+                output::save_image_with_options(
                     &DynamicImage::ImageRgba8(rgba),
                     &OutputDestination::File(frame_path),
                     ImageFormat::Png,
                     None,
+                    args.png_compression,
                 )?;
             }
         }
@@ -1113,7 +1168,7 @@ pub struct WatchEventJson {
 }
 
 fn capture_and_sanitize_target(args: &Cli) -> Result<image::DynamicImage, ApiError> {
-    let captured = capture_target(args)?;
+    let captured = capture_target_with_cache(args, true)?;
 
     let pipeline_options = pipeline::PipelineOptions {
         cursor: args.cursor,
@@ -1191,11 +1246,23 @@ fn run_watch_mode(
                     );
                     let out_path = dir.join(filename);
                     let dest = OutputDestination::File(out_path.clone());
-                    output::save_image(&current, &dest, format, args.quality)?;
+                    output::save_image_with_options(
+                        &current,
+                        &dest,
+                        format,
+                        args.quality,
+                        args.png_compression,
+                    )?;
                     Some(out_path.display().to_string())
                 }
                 OutputDestination::File(p) => {
-                    output::save_image(&current, &destination, format, args.quality)?;
+                    output::save_image_with_options(
+                        &current,
+                        &destination,
+                        format,
+                        args.quality,
+                        args.png_compression,
+                    )?;
                     Some(p.display().to_string())
                 }
                 _ => None,

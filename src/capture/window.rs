@@ -1,43 +1,413 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use image::DynamicImage;
 use log::{debug, warn};
 use xcap::Window;
 
+use crate::capture::crop::resolve_crop_region;
 use crate::capture::screen::get_monitors;
-use crate::capture::types::{CaptureError, CapturedWindow, WindowInfo};
-use crate::cli::Region;
+use crate::capture::types::{
+    format_hwnd, normalize_window_state, CaptureError, CaptureMethod, CapturedWindow, WindowInfo,
+};
+use crate::cli::{CoordMode, Region};
 
-/// Retrieve all open desktop windows from the system.
-pub fn get_windows() -> Result<Vec<Window>, CaptureError> {
-    Window::all().map_err(CaptureError::ListWindowsFailed)
+/// Default per-window capture timeout in milliseconds (matches xcap WGC default).
+pub const DEFAULT_CAPTURE_TIMEOUT_MS: u64 = 3000;
+/// Minimum allowed capture timeout in milliseconds.
+pub const MIN_CAPTURE_TIMEOUT_MS: u64 = 100;
+/// Maximum allowed capture timeout in milliseconds.
+pub const MAX_CAPTURE_TIMEOUT_MS: u64 = 60_000;
+
+/// Maximum concurrent in-flight timed-out capture worker threads allowed across persistent sessions.
+const MAX_TIMED_OUT_CAPTURE_WORKERS: usize = 2;
+
+/// Number of detached capture timeout worker threads currently alive.
+static IN_FLIGHT_CAPTURE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Short TTL for warm persistent window handle cache (keeps xcap's WGC GraphicsCaptureItem alive).
+const WINDOW_CACHE_TTL: Duration = Duration::from_secs(3);
+/// Maximum cached window handles retained concurrently in persistent sessions.
+const MAX_CACHED_WINDOWS: usize = 32;
+
+/// Coordinate unit space reported by OS window and monitor geometry APIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCoordSpace {
+    /// Window and monitor coordinates are already in physical pixels (e.g. Windows xcap DWM/DEVMODEW).
+    Physical,
+    /// Window coordinates are in logical points that scale by `scale_factor` into physical pixels (e.g. macOS).
+    Logical,
 }
 
-/// Retrieve friendly display information for all visible, non-empty desktop windows.
-pub fn get_window_infos() -> Result<Vec<WindowInfo>, CaptureError> {
-    let windows = get_windows()?;
+/// Returns the native xcap window/monitor bounds coordinate unit for the current target platform.
+pub const fn platform_window_coord_space() -> WindowCoordSpace {
+    #[cfg(target_os = "macos")]
+    {
+        WindowCoordSpace::Logical
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        WindowCoordSpace::Physical
+    }
+}
+
+/// Options controlling single-window capture behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowCaptureOptions {
+    pub client_only: bool,
+    pub coords: CoordMode,
+    pub no_fallback: bool,
+    pub capture_timeout_ms: u64,
+    pub use_window_cache: bool,
+}
+
+impl Default for WindowCaptureOptions {
+    fn default() -> Self {
+        Self {
+            client_only: false,
+            coords: CoordMode::Logical,
+            no_fallback: false,
+            capture_timeout_ms: DEFAULT_CAPTURE_TIMEOUT_MS,
+            use_window_cache: false,
+        }
+    }
+}
+
+/// Deterministic selector criteria for locating a desktop window.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct WindowSelector {
+    /// Generic query: decimal ID, `0x`-prefixed hex HWND, window title, or app/process name.
+    pub query: Option<String>,
+    /// Explicit numeric window ID / HWND (`--hwnd`).
+    pub hwnd: Option<u32>,
+    /// Process ID filter (`--pid`).
+    pub pid: Option<u32>,
+    /// Application / process name filter (`--process`).
+    pub process: Option<String>,
+    /// Require exact case-insensitive equality instead of prefix/substring matching (`--exact`).
+    pub exact: bool,
+    /// Fail with `AmbiguousWindowMatch` when more than one candidate window matches (`--require-unique`).
+    pub require_unique: bool,
+    /// Include system noise / tiny utility windows instead of filtering them out (`--include-noise`).
+    pub include_noise: bool,
+}
+
+impl WindowSelector {
+    /// Construct a selector from a single legacy query string (ID, hex HWND, title, or app name).
+    pub fn from_query(query: impl Into<String>) -> Self {
+        Self {
+            query: Some(query.into()),
+            ..Default::default()
+        }
+    }
+
+    /// Returns true if no targeting criteria (`query`, `hwnd`, `pid`, `process`) were provided.
+    pub fn is_empty(&self) -> bool {
+        self.hwnd.is_none()
+            && self.pid.is_none()
+            && self
+                .query
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            && self
+                .process
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+    }
+
+    /// Human-readable description of the selector criteria for diagnostics and error messages.
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(hwnd) = self.hwnd {
+            parts.push(format!("hwnd=0x{:08X}", hwnd));
+        }
+        if let Some(pid) = self.pid {
+            parts.push(format!("pid={pid}"));
+        }
+        if let Some(proc_name) = self
+            .process
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("process={proc_name}"));
+        }
+        if let Some(query) = self
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if parts.is_empty() {
+                return query.to_string();
+            }
+            parts.push(format!("query={query}"));
+        }
+        if parts.is_empty() {
+            "<empty selector>".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
+
+    /// Returns an explicit target window ID if this selector identifies a single ID/HWND directly.
+    fn direct_target_id(&self) -> Option<u32> {
+        if let Some(id) = self.hwnd {
+            return Some(id);
+        }
+        if self.pid.is_none()
+            && self
+                .process
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+        {
+            return self.query.as_deref().and_then(parse_window_id);
+        }
+        None
+    }
+}
+
+/// Parse a window identifier from either a decimal `u32` (e.g. `"724140"`) or a `0x`/`0X`-prefixed
+/// hexadecimal HWND (e.g. `"0x000B0CAC"`).
+pub fn parse_window_id(s: &str) -> Option<u32> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        if hex.is_empty() {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u32>().ok()
+    }
+}
+
+/// Clap value parser for `--hwnd <HEX|DEC>`.
+pub fn parse_hwnd_arg(s: &str) -> Result<u32, String> {
+    parse_window_id(s).ok_or_else(|| {
+        format!(
+            "Invalid window handle '{s}': expected decimal ID or 0x-prefixed hex HWND (e.g. 0x000B0CAC or 724140)"
+        )
+    })
+}
+
+/// Known OS/desktop shell noise window titles filtered out by default (case-insensitive exact match).
+const NOISE_WINDOW_TITLES: &[&str] = &[
+    "microsoft text input application",
+    "program manager",
+    "default ime",
+    "hidden window",
+    "msctfime ui",
+    "windows input experience",
+];
+
+/// Returns true if a window title matches a known OS utility/shell noise window.
+pub fn is_noise_window_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    NOISE_WINDOW_TITLES
+        .iter()
+        .any(|noise| trimmed.eq_ignore_ascii_case(noise))
+}
+
+/// Returns true if a window should be treated as system/utility noise (tiny <=1x1 non-minimized
+/// utility windows or known shell/IME noise titles).
+pub fn is_noise_window(title: &str, width: u32, height: u32, is_minimized: bool) -> bool {
+    (!is_minimized && (width <= 1 || height <= 1)) || is_noise_window_title(title)
+}
+
+fn normalize_process_name(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+}
+
+/// Score a case-insensitive text match:
+/// - Exact equality: 100
+/// - Prefix (`starts_with`): 80
+/// - Substring (`contains`): 60
+fn score_text_match(candidate_lower: &str, needle_lower: &str, exact_only: bool) -> Option<u32> {
+    if candidate_lower == needle_lower {
+        Some(100)
+    } else if exact_only {
+        None
+    } else if candidate_lower.starts_with(needle_lower) {
+        Some(80)
+    } else if candidate_lower.contains(needle_lower) {
+        Some(60)
+    } else {
+        None
+    }
+}
+
+/// Internal abstraction over `xcap::Window` so window enumeration and deterministic selection
+/// logic can be exhaustively unit-tested (including syscall call-count assertions) headlessly.
+trait WindowCandidate {
+    fn cand_id(&self) -> Option<u32>;
+    fn cand_pid(&self) -> u32;
+    fn cand_title(&self) -> String;
+    fn cand_app_name(&self) -> String;
+    fn cand_x(&self) -> i32;
+    fn cand_y(&self) -> i32;
+    fn cand_width(&self) -> u32;
+    fn cand_height(&self) -> u32;
+    fn cand_is_minimized(&self) -> bool;
+    fn cand_is_maximized(&self) -> bool;
+    fn cand_is_focused(&self) -> bool;
+}
+
+impl WindowCandidate for Window {
+    fn cand_id(&self) -> Option<u32> {
+        self.id().ok()
+    }
+
+    fn cand_pid(&self) -> u32 {
+        self.pid().unwrap_or(0)
+    }
+
+    fn cand_title(&self) -> String {
+        self.title().unwrap_or_default()
+    }
+
+    fn cand_app_name(&self) -> String {
+        self.app_name().unwrap_or_default()
+    }
+
+    fn cand_x(&self) -> i32 {
+        self.x().unwrap_or(0)
+    }
+
+    fn cand_y(&self) -> i32 {
+        self.y().unwrap_or(0)
+    }
+
+    fn cand_width(&self) -> u32 {
+        self.width().unwrap_or(0)
+    }
+
+    fn cand_height(&self) -> u32 {
+        self.height().unwrap_or(0)
+    }
+
+    fn cand_is_minimized(&self) -> bool {
+        self.is_minimized().unwrap_or(false)
+    }
+
+    fn cand_is_maximized(&self) -> bool {
+        self.is_maximized().unwrap_or(false)
+    }
+
+    fn cand_is_focused(&self) -> bool {
+        self.is_focused().unwrap_or(false)
+    }
+}
+
+fn cached_app_name<W: WindowCandidate>(w: &W, pid: u32, cache: &mut HashMap<u32, String>) -> String {
+    if pid != 0 {
+        if let Some(existing) = cache.get(&pid) {
+            return existing.clone();
+        }
+        let app_name = w.cand_app_name();
+        cache.insert(pid, app_name.clone());
+        app_name
+    } else {
+        w.cand_app_name()
+    }
+}
+
+fn candidate_to_window_info<W: WindowCandidate>(
+    w: &W,
+    pid_app_cache: &mut HashMap<u32, String>,
+) -> WindowInfo {
+    let id = w.cand_id().unwrap_or(0);
+    let pid = w.cand_pid();
+    let title = w.cand_title();
+    let app_name = cached_app_name(w, pid, pid_app_cache);
+    let x = w.cand_x();
+    let y = w.cand_y();
+    let width = w.cand_width();
+    let height = w.cand_height();
+    let is_minimized = w.cand_is_minimized();
+    let raw_is_maximized = w.cand_is_maximized();
+    let (is_maximized, state) = normalize_window_state(is_minimized, raw_is_maximized);
+    let is_focused = w.cand_is_focused();
+
+    WindowInfo {
+        id,
+        hwnd: format_hwnd(id),
+        pid,
+        title,
+        app_name,
+        x,
+        y,
+        width,
+        height,
+        is_minimized,
+        is_maximized,
+        is_focused,
+        state,
+    }
+}
+
+fn collect_window_infos_generic<W: WindowCandidate>(
+    windows: &[W],
+    include_noise: bool,
+) -> Vec<WindowInfo> {
     let mut infos = Vec::with_capacity(windows.len());
+    let mut pid_app_cache: HashMap<u32, String> = HashMap::new();
 
     for w in windows {
-        let id = match w.id() {
-            Ok(id) => id,
-            Err(_) => continue,
+        let Some(id) = w.cand_id() else {
+            continue;
         };
-        let title = w.title().unwrap_or_default();
-        let app_name = w.app_name().unwrap_or_default();
-        let width = w.width().unwrap_or(0);
-        let height = w.height().unwrap_or(0);
-        let x = w.x().unwrap_or(0);
-        let y = w.y().unwrap_or(0);
-        let is_minimized = w.is_minimized().unwrap_or(false);
-
-        // Filter out zero-sized invisible utility windows or empty system background handles
-        if width == 0 || height == 0 || (title.is_empty() && app_name.is_empty()) {
+        // Check zero-sized utility windows BEFORE calling expensive `app_name()` (GetFileVersionInfoW).
+        let width = w.cand_width();
+        let height = w.cand_height();
+        if width == 0 || height == 0 {
             continue;
         }
 
+        let is_minimized = w.cand_is_minimized();
+        if !include_noise && !is_minimized && (width <= 1 || height <= 1) {
+            continue;
+        }
+
+        let title = w.cand_title();
+        if !include_noise && is_noise_window_title(&title) {
+            continue;
+        }
+
+        let pid = w.cand_pid();
+        let app_name = cached_app_name(w, pid, &mut pid_app_cache);
+
+        if title.is_empty() && app_name.is_empty() {
+            continue;
+        }
+
+        let x = w.cand_x();
+        let y = w.cand_y();
+        let raw_is_maximized = w.cand_is_maximized();
+        let (is_maximized, state) = normalize_window_state(is_minimized, raw_is_maximized);
+        let is_focused = w.cand_is_focused();
+
         infos.push(WindowInfo {
             id,
+            hwnd: format_hwnd(id),
+            pid,
             title,
             app_name,
             x,
@@ -45,72 +415,345 @@ pub fn get_window_infos() -> Result<Vec<WindowInfo>, CaptureError> {
             width,
             height,
             is_minimized,
+            is_maximized,
+            is_focused,
+            state,
         });
     }
 
-    Ok(infos)
+    infos
 }
 
-/// Find a window matching the query string:
-/// 1. If query is numeric, attempts exact match against window ID.
-/// 2. Exact case-insensitive match on window title or application name.
-/// 3. Substring case-insensitive match on window title or application name (prioritizing non-minimized windows).
-///
-/// Single-pass implementation caches titles/app names to minimize Win32 IPC system calls.
-pub fn find_window<'a>(windows: &'a [Window], query: &str) -> Result<&'a Window, CaptureError> {
-    let query_trimmed = query.trim();
-    let numeric_target_id = query_trimmed.parse::<u32>().ok();
-    let query_lower = query_trimmed.to_lowercase();
+/// Retrieve all open desktop windows from the system.
+pub fn get_windows() -> Result<Vec<Window>, CaptureError> {
+    Window::all().map_err(CaptureError::ListWindowsFailed)
+}
 
-    let mut exact_match = None;
-    let mut matching_windows = Vec::new();
+/// Retrieve friendly display information for desktop windows, optionally including noise/utility windows.
+pub fn get_window_infos_with_options(include_noise: bool) -> Result<Vec<WindowInfo>, CaptureError> {
+    let windows = get_windows()?;
+    Ok(collect_window_infos_generic(&windows, include_noise))
+}
 
-    for w in windows {
-        // Fast numeric ID match if query was an integer
-        if let Some(target_id) = numeric_target_id {
-            if let Ok(id) = w.id() {
-                if id == target_id {
-                    return Ok(w);
+/// Retrieve friendly display information for all visible, non-empty desktop windows (filtering OS noise).
+pub fn get_window_infos() -> Result<Vec<WindowInfo>, CaptureError> {
+    get_window_infos_with_options(false)
+}
+
+struct RankedMatch {
+    idx: usize,
+    score: u32,
+    is_minimized: bool,
+    title_len: usize,
+}
+
+fn finalize_ranked_matches<W: WindowCandidate>(
+    windows: &[W],
+    mut matches: Vec<RankedMatch>,
+    selector: &WindowSelector,
+    pid_app_cache: &mut HashMap<u32, String>,
+) -> Result<usize, CaptureError> {
+    if matches.is_empty() {
+        return Err(CaptureError::WindowNotFound(selector.describe()));
+    }
+
+    // Exact matches (score == 100) take precedence over prefix/substring matches when non-empty.
+    if matches.iter().any(|m| m.score == 100) {
+        matches.retain(|m| m.score == 100);
+    }
+
+    // Rank by score DESC (100 > 80 > 60), non-minimized first, shorter title length first.
+    matches.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.is_minimized.cmp(&b.is_minimized))
+            .then_with(|| a.title_len.cmp(&b.title_len))
+    });
+
+    if matches.len() > 1 && selector.require_unique {
+        let candidates = matches
+            .iter()
+            .map(|m| candidate_to_window_info(&windows[m.idx], pid_app_cache))
+            .collect();
+        return Err(CaptureError::AmbiguousWindowMatch {
+            query: selector.describe(),
+            candidates,
+        });
+    }
+
+    Ok(matches[0].idx)
+}
+
+fn select_window_index_generic<W: WindowCandidate>(
+    windows: &[W],
+    selector: &WindowSelector,
+) -> Result<usize, CaptureError> {
+    let query_trimmed = selector
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let proc_trimmed = selector
+        .process
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if selector.hwnd.is_none()
+        && selector.pid.is_none()
+        && proc_trimmed.is_none()
+        && query_trimmed.is_none()
+    {
+        return Err(CaptureError::WindowNotFound(selector.describe()));
+    }
+
+    let mut pid_app_cache: HashMap<u32, String> = HashMap::new();
+    let proc_norm = proc_trimmed.map(normalize_process_name);
+    let query_lower = query_trimmed.map(|q| q.to_lowercase());
+
+    // Pass 1 (Fast-Path): Explicit `--hwnd` or numeric/hex ID in `query`.
+    // Checks ONLY `cand_id()` across windows before touching `title()` or `app_name()`.
+    // Never applies noise filtering so explicit ID/HWND lookups always succeed.
+    let explicit_id = selector
+        .hwnd
+        .or_else(|| query_trimmed.and_then(parse_window_id));
+
+    if let Some(target_id) = explicit_id {
+        let mut id_matches = Vec::new();
+        for (idx, w) in windows.iter().enumerate() {
+            if w.cand_id() != Some(target_id) {
+                continue;
+            }
+            if let Some(target_pid) = selector.pid {
+                if w.cand_pid() != target_pid {
+                    continue;
                 }
+            }
+            if let Some(ref p_norm) = proc_norm {
+                let pid = w.cand_pid();
+                let app = cached_app_name(w, pid, &mut pid_app_cache);
+                let app_norm = normalize_process_name(&app);
+                if score_text_match(&app_norm, p_norm, selector.exact).is_none() {
+                    continue;
+                }
+            }
+            // If `--hwnd` was combined with a non-ID text `query`, verify the text constraint too.
+            if selector.hwnd.is_some() {
+                if let (Some(q_raw), Some(ref q_low)) = (query_trimmed, &query_lower) {
+                    if parse_window_id(q_raw) != Some(target_id) {
+                        let title_low = w.cand_title().to_lowercase();
+                        let title_ok = score_text_match(&title_low, q_low, selector.exact).is_some();
+                        if !title_ok {
+                            let pid = w.cand_pid();
+                            let app_low = cached_app_name(w, pid, &mut pid_app_cache).to_lowercase();
+                            if score_text_match(&app_low, q_low, selector.exact).is_none() {
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            id_matches.push(RankedMatch {
+                idx,
+                score: 100,
+                is_minimized: false,
+                title_len: 0,
+            });
+        }
+
+        if !id_matches.is_empty() {
+            if id_matches.len() == 1 {
+                return Ok(id_matches[0].idx);
+            }
+            for m in &mut id_matches {
+                m.is_minimized = windows[m.idx].cand_is_minimized();
+                m.title_len = windows[m.idx].cand_title().chars().count();
+            }
+            return finalize_ranked_matches(windows, id_matches, selector, &mut pid_app_cache);
+        }
+
+        // If `--hwnd` was explicitly supplied and no window matched that handle, fail immediately.
+        if selector.hwnd.is_some() {
+            return Err(CaptureError::WindowNotFound(selector.describe()));
+        }
+    }
+
+    // Pass 2: Filter by `--pid` (fast syscall), then `--process` (cached by PID), then `query`
+    // (checking `title` before `app_name` to avoid unnecessary `GetFileVersionInfoW` calls).
+    let mut ranked = Vec::new();
+    for (idx, w) in windows.iter().enumerate() {
+        // 1. Fast PID filter before touching title/app_name.
+        if let Some(target_pid) = selector.pid {
+            if w.cand_pid() != target_pid {
+                continue;
             }
         }
 
-        // Cache title and app_name in single pass to avoid redundant Win32 GetWindowTextW IPC calls
-        let title = w.title().unwrap_or_default().to_lowercase();
-        let app = w.app_name().unwrap_or_default().to_lowercase();
+        // 2. Process name filter (cached per PID).
+        let mut cached_app_for_window: Option<String> = None;
+        let proc_score = if let Some(ref p_norm) = proc_norm {
+            let pid = w.cand_pid();
+            let app = cached_app_name(w, pid, &mut pid_app_cache);
+            let app_norm = normalize_process_name(&app);
+            let Some(s) = score_text_match(&app_norm, p_norm, selector.exact) else {
+                continue;
+            };
+            cached_app_for_window = Some(app);
+            Some(s)
+        } else {
+            None
+        };
 
-        if exact_match.is_none() && (title == query_lower || app == query_lower) {
-            exact_match = Some(w);
-            continue;
+        // 3. Query text filter: check `title` before `app_name`.
+        let (title_for_check, final_score) = if let Some(ref q_low) = query_lower {
+            let title = w.cand_title();
+            if !selector.include_noise && is_noise_window_title(&title) {
+                continue;
+            }
+            let title_low = title.to_lowercase();
+            let title_score = score_text_match(&title_low, q_low, selector.exact);
+
+            let query_score = if let Some(ts) = title_score {
+                // Title already satisfies the match; only check app_name if already fetched.
+                if let Some(ref app) = cached_app_for_window {
+                    let app_low = app.to_lowercase();
+                    let app_s = score_text_match(&app_low, q_low, selector.exact).unwrap_or(0);
+                    ts.max(app_s)
+                } else {
+                    ts
+                }
+            } else {
+                let app = match cached_app_for_window {
+                    Some(a) => a,
+                    None => {
+                        let pid = w.cand_pid();
+                        cached_app_name(w, pid, &mut pid_app_cache)
+                    }
+                };
+                let app_low = app.to_lowercase();
+                match score_text_match(&app_low, q_low, selector.exact) {
+                    Some(s) => s,
+                    None => continue,
+                }
+            };
+
+            let combined = match proc_score {
+                Some(ps) => query_score.min(ps),
+                None => query_score,
+            };
+            (title, combined)
+        } else {
+            let title = w.cand_title();
+            if !selector.include_noise && is_noise_window_title(&title) {
+                continue;
+            }
+            (title, proc_score.unwrap_or(100))
+        };
+
+        let is_minimized = w.cand_is_minimized();
+        if !selector.include_noise {
+            let width = w.cand_width();
+            let height = w.cand_height();
+            if is_noise_window(&title_for_check, width, height, is_minimized) {
+                continue;
+            }
         }
 
-        if title.contains(&query_lower) || app.contains(&query_lower) {
-            matching_windows.push(w);
-        }
+        ranked.push(RankedMatch {
+            idx,
+            score: final_score,
+            is_minimized,
+            title_len: title_for_check.chars().count(),
+        });
     }
 
-    if let Some(exact) = exact_match {
-        return Ok(exact);
-    }
-
-    // Prioritize non-minimized window if multiple matched
-    if let Some(&first_active) = matching_windows
-        .iter()
-        .find(|w| !w.is_minimized().unwrap_or(false))
-    {
-        return Ok(first_active);
-    }
-
-    if let Some(&first) = matching_windows.first() {
-        return Ok(first);
-    }
-
-    Err(CaptureError::WindowNotFound(query.to_string()))
+    finalize_ranked_matches(windows, ranked, selector, &mut pid_app_cache)
 }
 
-/// Compute physical monitor-relative crop bounds `(x, y, width, height)` for a window.
+/// Select a window matching deterministic `WindowSelector` criteria (HWND/ID, PID, process, title/app,
+/// `--exact`, `--require-unique`, noise filtering, and scored tie-breaking).
+pub fn select_window<'a>(
+    windows: &'a [Window],
+    selector: &WindowSelector,
+) -> Result<&'a Window, CaptureError> {
+    let idx = select_window_index_generic(windows, selector)?;
+    Ok(&windows[idx])
+}
+
+/// Find a window matching the query string:
+/// 1. Pass 1 fast-path: if query parses as decimal ID or `0x`-prefixed hex HWND, matches `w.id()` only.
+/// 2. Pass 2: scored case-insensitive match on window title or application name (exact 100 > prefix 80 >
+///    substring 60; tie-broken by non-minimized first, then shorter title).
+pub fn find_window<'a>(windows: &'a [Window], query: &str) -> Result<&'a Window, CaptureError> {
+    select_window(windows, &WindowSelector::from_query(query))
+}
+
+/// Compute monitor-relative crop bounds `(x, y, width, height)` for a window in an explicit coordinate space.
+///
+/// - In [`WindowCoordSpace::Physical`] (Windows), window and monitor bounds are already in physical pixels,
+///   so `scale_factor` is NOT applied again (preventing DPI double-scaling).
+/// - In [`WindowCoordSpace::Logical`] (macOS), logical window coordinates are scaled by `scale_factor`
+///   into physical monitor pixel bounds.
 ///
 /// Returns `None` if the window has zero area or does not overlap the monitor.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_monitor_relative_window_crop_in_space(
+    win_x: i32,
+    win_y: i32,
+    win_w: u32,
+    win_h: u32,
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: u32,
+    mon_h: u32,
+    scale_factor: f32,
+    coord_space: WindowCoordSpace,
+) -> Option<(u32, u32, u32, u32)> {
+    if win_w == 0 || win_h == 0 || mon_w == 0 || mon_h == 0 {
+        return None;
+    }
+
+    let dx = (win_x as i64) - (mon_x as i64);
+    let dy = (win_y as i64) - (mon_y as i64);
+
+    let (rel_x, rel_y, crop_w, crop_h) = match coord_space {
+        WindowCoordSpace::Physical => (dx, dy, win_w as i64, win_h as i64),
+        WindowCoordSpace::Logical => {
+            let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+                scale_factor as f64
+            } else {
+                1.0
+            };
+            (
+                (dx as f64 * scale).round() as i64,
+                (dy as f64 * scale).round() as i64,
+                (win_w as f64 * scale).round() as i64,
+                (win_h as f64 * scale).round() as i64,
+            )
+        }
+    };
+
+    let max_w = mon_w as i64;
+    let max_h = mon_h as i64;
+
+    let x0 = rel_x.clamp(0, max_w);
+    let y0 = rel_y.clamp(0, max_h);
+    let x1 = (rel_x + crop_w).clamp(0, max_w);
+    let y1 = (rel_y + crop_h).clamp(0, max_h);
+
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+
+    Some((x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
+}
+
+/// Compute monitor-relative crop bounds `(x, y, width, height)` for a window using the platform's
+/// native xcap coordinate space.
+///
+/// Returns `None` if the window has zero area or does not overlap the monitor.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_monitor_relative_window_crop(
     win_x: i32,
     win_y: i32,
@@ -122,37 +765,23 @@ pub fn compute_monitor_relative_window_crop(
     mon_h: u32,
     scale_factor: f32,
 ) -> Option<(u32, u32, u32, u32)> {
-    if win_w == 0 || win_h == 0 || mon_w == 0 || mon_h == 0 {
-        return None;
-    }
-
-    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-        scale_factor as f64
-    } else {
-        1.0
-    };
-
-    let rel_x = ((win_x - mon_x) as f64 * scale).round() as i64;
-    let rel_y = ((win_y - mon_y) as f64 * scale).round() as i64;
-    let phys_w = (win_w as f64 * scale).round() as i64;
-    let phys_h = (win_h as f64 * scale).round() as i64;
-
-    let max_w = mon_w as i64;
-    let max_h = mon_h as i64;
-
-    let x0 = rel_x.clamp(0, max_w);
-    let y0 = rel_y.clamp(0, max_h);
-    let x1 = (rel_x + phys_w).clamp(0, max_w);
-    let y1 = (rel_y + phys_h).clamp(0, max_h);
-
-    if x1 <= x0 || y1 <= y0 {
-        return None;
-    }
-
-    Some((x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
+    compute_monitor_relative_window_crop_in_space(
+        win_x,
+        win_y,
+        win_w,
+        win_h,
+        mon_x,
+        mon_y,
+        mon_w,
+        mon_h,
+        scale_factor,
+        platform_window_coord_space(),
+    )
 }
 
-fn capture_window_via_monitor_crop(target: &Window) -> Result<image::RgbaImage, String> {
+fn capture_window_via_monitor_crop(
+    target: &Window,
+) -> Result<(image::RgbaImage, (u32, u32)), String> {
     let win_x = target.x().map_err(|e| format!("window.x(): {e}"))?;
     let win_y = target.y().map_err(|e| format!("window.y(): {e}"))?;
     let win_w = target.width().map_err(|e| format!("window.width(): {e}"))?;
@@ -167,7 +796,9 @@ fn capture_window_via_monitor_crop(target: &Window) -> Result<image::RgbaImage, 
     let mon_h = monitor.height().map_err(|e| format!("monitor.height(): {e}"))?;
     let scale_factor = monitor.scale_factor().unwrap_or(1.0);
 
-    let (crop_x, crop_y, crop_w, crop_h) = compute_monitor_relative_window_crop(
+    // xcap::Monitor::capture_region expects coordinates in the same unit as monitor.width()/height()
+    // and window.x()/y()/width()/height() (physical pixels on Windows; logical points on macOS).
+    let (crop_x, crop_y, crop_w, crop_h) = compute_monitor_relative_window_crop_in_space(
         win_x,
         win_y,
         win_w,
@@ -177,6 +808,7 @@ fn capture_window_via_monitor_crop(target: &Window) -> Result<image::RgbaImage, 
         mon_w,
         mon_h,
         scale_factor,
+        WindowCoordSpace::Physical,
     )
     .ok_or_else(|| {
         format!(
@@ -185,23 +817,258 @@ fn capture_window_via_monitor_crop(target: &Window) -> Result<image::RgbaImage, 
     })?;
 
     debug!(
-        "Fallback monitor-region crop: x={}, y={}, w={}, h={} (scale={})",
-        crop_x, crop_y, crop_w, crop_h, scale_factor
+        "Fallback monitor-region crop: x={}, y={}, w={}, h={} (scale={}, win=({}, {}) {}x{}, mon=({}, {}) {}x{})",
+        crop_x, crop_y, crop_w, crop_h, scale_factor, win_x, win_y, win_w, win_h, mon_x, mon_y, mon_w, mon_h
     );
-    monitor
+    let raw = monitor
         .capture_region(crop_x, crop_y, crop_w, crop_h)
-        .map_err(|e| format!("monitor.capture_region(): {e}"))
+        .map_err(|e| format!("monitor.capture_region(): {e}"))?;
+
+    // Track left/top clipping offset if the window extended past the monitor's origin edge.
+    let clip_scale = match platform_window_coord_space() {
+        WindowCoordSpace::Physical => 1.0,
+        WindowCoordSpace::Logical => {
+            if scale_factor.is_finite() && scale_factor > 0.0 {
+                scale_factor as f64
+            } else {
+                1.0
+            }
+        }
+    };
+    let clipped_left = (((mon_x as i64) - (win_x as i64)).max(0) as f64 * clip_scale).round() as u32;
+    let clipped_top = (((mon_y as i64) - (win_y as i64)).max(0) as f64 * clip_scale).round() as u32;
+
+    Ok((raw, (clipped_left, clipped_top)))
 }
 
-fn capture_target_image(target: &Window) -> Result<DynamicImage, CaptureError> {
-    match target.capture_image() {
-        Ok(raw) => Ok(DynamicImage::ImageRgba8(raw)),
-        Err(err) => {
+struct RawWindowCapture {
+    image: DynamicImage,
+    capture_method: CaptureMethod,
+    warnings: Vec<String>,
+    fallback_crop_offset: (u32, u32),
+}
+
+enum DirectCaptureOutcome {
+    Ok(image::RgbaImage),
+    TimedOut { timeout_ms: u64 },
+    Failed(xcap::XCapError),
+}
+
+fn is_xcap_timeout_error(err: &xcap::XCapError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("timed out") || msg.contains("timeout")
+}
+
+/// RAII guard ensuring `IN_FLIGHT_CAPTURE_WORKERS` is decremented when a spawned worker exits.
+struct CaptureWorkerGuard;
+
+impl Drop for CaptureWorkerGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_CAPTURE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Reserve a worker slot up to `MAX_TIMED_OUT_CAPTURE_WORKERS` lock-free.
+fn try_acquire_capture_worker_slot() -> bool {
+    let mut current = IN_FLIGHT_CAPTURE_WORKERS.load(Ordering::Acquire);
+    loop {
+        if current >= MAX_TIMED_OUT_CAPTURE_WORKERS {
+            return false;
+        }
+        match IN_FLIGHT_CAPTURE_WORKERS.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// Pure-safe bounded-timeout capture attempt using `std::thread::spawn` + `mpsc::sync_channel(1)`
+/// + `rx.recv_timeout(timeout)` with an `AtomicUsize` cap on in-flight workers.
+fn capture_image_spawned_with_timeout(
+    target: &Window,
+    timeout: Duration,
+    reported_timeout_ms: u64,
+) -> DirectCaptureOutcome {
+    if !try_acquire_capture_worker_slot() {
+        warn!(
+            "Skipping capture worker spawn because {} timed-out capture workers are still in-flight",
+            MAX_TIMED_OUT_CAPTURE_WORKERS
+        );
+        return DirectCaptureOutcome::TimedOut {
+            timeout_ms: reported_timeout_ms,
+        };
+    }
+
+    let cloned_target = target.clone();
+    let (tx, rx) = mpsc::sync_channel(1);
+
+    let spawn_res = std::thread::Builder::new()
+        .name("rgc-window-capture".to_string())
+        .spawn(move || {
+            let _guard = CaptureWorkerGuard;
+            let res = cloned_target.capture_image();
+            let _ = tx.send(res);
+        });
+
+    if let Err(err) = spawn_res {
+        IN_FLIGHT_CAPTURE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        warn!("Failed to spawn capture timeout worker thread: {err}; falling back to direct call");
+        return match target.capture_image() {
+            Ok(img) => DirectCaptureOutcome::Ok(img),
+            Err(e) if is_xcap_timeout_error(&e) => DirectCaptureOutcome::TimedOut {
+                timeout_ms: reported_timeout_ms,
+            },
+            Err(e) => DirectCaptureOutcome::Failed(e),
+        };
+    }
+
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(img)) => DirectCaptureOutcome::Ok(img),
+        Ok(Err(e)) if is_xcap_timeout_error(&e) => DirectCaptureOutcome::TimedOut {
+            timeout_ms: reported_timeout_ms,
+        },
+        Ok(Err(e)) => DirectCaptureOutcome::Failed(e),
+        Err(mpsc::RecvTimeoutError::Timeout) => DirectCaptureOutcome::TimedOut {
+            timeout_ms: reported_timeout_ms,
+        },
+        Err(mpsc::RecvTimeoutError::Disconnected) => DirectCaptureOutcome::TimedOut {
+            timeout_ms: reported_timeout_ms,
+        },
+    }
+}
+
+/// Capture raw RGBA image from `target` respecting `timeout_ms`.
+///
+/// - When `timeout_ms == DEFAULT_CAPTURE_TIMEOUT_MS` (3000ms), borrows `&Window` directly with
+///   zero `.clone()` or thread spawn so xcap's `WINDOW_GRAPHICS_CAPTURE_ITEM` cache stays warm.
+/// - When `timeout_ms < 3000ms`, enforces the shorter deadline via bounded worker thread.
+/// - When `timeout_ms > 3000ms`, retries on xcap timeout errors while deadline remains.
+fn capture_image_with_timeout(target: &Window, timeout_ms: u64) -> DirectCaptureOutcome {
+    let clamped_ms = timeout_ms.clamp(MIN_CAPTURE_TIMEOUT_MS, MAX_CAPTURE_TIMEOUT_MS);
+
+    if clamped_ms == DEFAULT_CAPTURE_TIMEOUT_MS {
+        return match target.capture_image() {
+            Ok(img) => DirectCaptureOutcome::Ok(img),
+            Err(e) if is_xcap_timeout_error(&e) => DirectCaptureOutcome::TimedOut {
+                timeout_ms: clamped_ms,
+            },
+            Err(e) => DirectCaptureOutcome::Failed(e),
+        };
+    }
+
+    if clamped_ms < DEFAULT_CAPTURE_TIMEOUT_MS {
+        return capture_image_spawned_with_timeout(
+            target,
+            Duration::from_millis(clamped_ms),
+            clamped_ms,
+        );
+    }
+
+    // timeout_ms > 3000ms: retry direct capture while time budget remains.
+    let start = Instant::now();
+    let deadline = Duration::from_millis(clamped_ms);
+    loop {
+        let elapsed = start.elapsed();
+        if elapsed >= deadline {
+            return DirectCaptureOutcome::TimedOut {
+                timeout_ms: clamped_ms,
+            };
+        }
+        let remaining = deadline.saturating_sub(elapsed);
+
+        let attempt = if remaining >= Duration::from_millis(DEFAULT_CAPTURE_TIMEOUT_MS) {
+            match target.capture_image() {
+                Ok(img) => DirectCaptureOutcome::Ok(img),
+                Err(e) if is_xcap_timeout_error(&e) => DirectCaptureOutcome::TimedOut {
+                    timeout_ms: clamped_ms,
+                },
+                Err(e) => DirectCaptureOutcome::Failed(e),
+            }
+        } else {
+            capture_image_spawned_with_timeout(target, remaining, clamped_ms)
+        };
+
+        match attempt {
+            DirectCaptureOutcome::Ok(img) => return DirectCaptureOutcome::Ok(img),
+            DirectCaptureOutcome::Failed(e) => return DirectCaptureOutcome::Failed(e),
+            DirectCaptureOutcome::TimedOut { .. } => {
+                if start.elapsed() >= deadline {
+                    return DirectCaptureOutcome::TimedOut {
+                        timeout_ms: clamped_ms,
+                    };
+                }
+            }
+        }
+    }
+}
+
+fn capture_target_image(
+    target: &Window,
+    no_fallback: bool,
+    capture_timeout_ms: u64,
+) -> Result<RawWindowCapture, CaptureError> {
+    match capture_image_with_timeout(target, capture_timeout_ms) {
+        DirectCaptureOutcome::Ok(raw) => Ok(RawWindowCapture {
+            image: DynamicImage::ImageRgba8(raw),
+            capture_method: CaptureMethod::DirectWindow,
+            warnings: Vec::new(),
+            fallback_crop_offset: (0, 0),
+        }),
+        DirectCaptureOutcome::TimedOut { timeout_ms } => {
+            if no_fallback {
+                warn!(
+                    "Direct window capture timed out after {timeout_ms} ms; fallback disabled by --no-fallback"
+                );
+                return Err(CaptureError::CaptureTimeout { timeout_ms });
+            }
+            warn!(
+                "Direct window capture timed out after {timeout_ms} ms; falling back to monitor-region crop"
+            );
+            match capture_window_via_monitor_crop(target) {
+                Ok((raw, clip_offset)) => {
+                    let warning = format!(
+                        "Direct window capture timed out after {timeout_ms} ms; fell back to monitor-region crop. Captured image may include occluding windows or overlays."
+                    );
+                    Ok(RawWindowCapture {
+                        image: DynamicImage::ImageRgba8(raw),
+                        capture_method: CaptureMethod::MonitorCropFallback,
+                        warnings: vec![warning],
+                        fallback_crop_offset: clip_offset,
+                    })
+                }
+                Err(fallback_err) => {
+                    warn!("Monitor-region crop fallback also failed after timeout: {fallback_err}");
+                    Err(CaptureError::CaptureTimeout { timeout_ms })
+                }
+            }
+        }
+        DirectCaptureOutcome::Failed(err) => {
+            if no_fallback {
+                warn!(
+                    "Direct window capture failed ({err}); fallback disabled by --no-fallback"
+                );
+                return Err(CaptureError::WindowCaptureFailedNoFallback(err));
+            }
             warn!(
                 "Direct window capture failed ({err}); falling back to monitor-region crop"
             );
             match capture_window_via_monitor_crop(target) {
-                Ok(raw) => Ok(DynamicImage::ImageRgba8(raw)),
+                Ok((raw, clip_offset)) => {
+                    let warning = format!(
+                        "Direct window capture failed ({err}); fell back to monitor-region crop. Captured image may include occluding windows or overlays."
+                    );
+                    Ok(RawWindowCapture {
+                        image: DynamicImage::ImageRgba8(raw),
+                        capture_method: CaptureMethod::MonitorCropFallback,
+                        warnings: vec![warning],
+                        fallback_crop_offset: clip_offset,
+                    })
+                }
                 Err(fallback_err) => {
                     warn!("Monitor-region crop fallback also failed: {fallback_err}");
                     Err(CaptureError::WindowCaptureFailed(err))
@@ -209,6 +1076,68 @@ fn capture_target_image(target: &Window) -> Result<DynamicImage, CaptureError> {
             }
         }
     }
+}
+
+/// Persistent short-TTL cache holding live `xcap::Window` handles by window ID so xcap's internal
+/// `WINDOW_GRAPHICS_CAPTURE_ITEM` cache stays warm across consecutive MCP / `--stdio` calls.
+///
+/// Handles are ALWAYS borrowed as `&Window` under lock and NEVER cloned+dropped on hot hits.
+#[derive(Default)]
+struct WindowHandleCache {
+    windows: HashMap<u32, (Window, Instant)>,
+    selector_to_id: HashMap<WindowSelector, (u32, Instant)>,
+}
+
+impl WindowHandleCache {
+    fn prune_expired(&mut self, now: Instant) {
+        self.windows
+            .retain(|_, (_, ts)| now.saturating_duration_since(*ts) < WINDOW_CACHE_TTL);
+        self.selector_to_id
+            .retain(|_, (_, ts)| now.saturating_duration_since(*ts) < WINDOW_CACHE_TTL);
+    }
+
+    fn evict_capacity_if_needed(&mut self) {
+        while self.windows.len() >= MAX_CACHED_WINDOWS {
+            if let Some(oldest_id) = self
+                .windows
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(id, _)| *id)
+            {
+                self.windows.remove(&oldest_id);
+                self.selector_to_id.retain(|_, (id, _)| *id != oldest_id);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn resolve_cached_id(&mut self, selector: &WindowSelector, now: Instant) -> Option<u32> {
+        self.prune_expired(now);
+        if let Some(id) = selector.direct_target_id() {
+            if self.windows.contains_key(&id) {
+                return Some(id);
+            }
+        }
+        if let Some(&(id, _)) = self.selector_to_id.get(selector) {
+            if self.windows.contains_key(&id) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn evict(&mut self, id: u32, selector: &WindowSelector) {
+        self.windows.remove(&id);
+        self.selector_to_id.remove(selector);
+        self.selector_to_id.retain(|_, (mapped, _)| *mapped != id);
+    }
+}
+
+static GLOBAL_WINDOW_CACHE: OnceLock<Mutex<WindowHandleCache>> = OnceLock::new();
+
+fn window_handle_cache() -> &'static Mutex<WindowHandleCache> {
+    GLOBAL_WINDOW_CACHE.get_or_init(|| Mutex::new(WindowHandleCache::default()))
 }
 
 /// Capture screenshot of an application window identified by ID or title substring.
@@ -225,7 +1154,7 @@ pub fn capture_window(query: &str) -> Result<DynamicImage, CaptureError> {
     }
 
     debug!("Capturing window id={}, title={:?}", id, title);
-    capture_target_image(target)
+    capture_target_image(target, false, DEFAULT_CAPTURE_TIMEOUT_MS).map(|raw| raw.image)
 }
 
 /// Compute non-transparent bounding box and client area inset to trim system drop shadows and titlebars.
@@ -326,50 +1255,57 @@ pub struct MonitorBounds {
     pub is_primary: bool,
 }
 
-/// Determine the most appropriate monitor DPI scale factor for a window given its geometry.
+/// Determine the most appropriate monitor DPI scale factor for a window in an explicit coordinate space.
 ///
-/// In heterogeneous multi-monitor setups with mixed DPI (e.g. 1.0x 1080p and 2.0x 4K displays),
-/// a window may reside entirely or primarily on a secondary monitor.
-/// This algorithm:
-/// 1. Converts each monitor's physical bounds to desktop virtual coordinates using its DPI scale.
-/// 2. Calculates the 2D intersection area (overlap) between the window rectangle and each monitor.
-/// 3. If overlapping, selects the monitor with the largest intersection area.
-/// 4. If no monitor overlaps (e.g. 0-dimension window or offscreen coordinate), falls back to
-///    checking point containment of the window center.
-/// 5. If all geometric checks fail, falls back to the primary monitor, and finally to 1.0.
-pub fn find_best_monitor_scale_factor(
+/// - In [`WindowCoordSpace::Physical`] (Windows), both window and monitor bounds are in physical pixels
+///   and overlap is computed directly without dividing `m.width` / `m.height` by `scale_factor`.
+/// - In [`WindowCoordSpace::Logical`] (macOS), monitor physical dimensions are divided by `scale_factor`
+///   to obtain logical desktop extents before intersecting with logical window coordinates.
+pub fn find_best_monitor_scale_factor_in_space(
     monitors: &[MonitorBounds],
     win_x: i32,
     win_y: i32,
     win_w: u32,
     win_h: u32,
+    coord_space: WindowCoordSpace,
 ) -> f32 {
     if monitors.is_empty() {
         return 1.0;
     }
 
+    let monitor_extent = |m: &MonitorBounds| -> (i64, i64) {
+        match coord_space {
+            WindowCoordSpace::Physical => (m.width as i64, m.height as i64),
+            WindowCoordSpace::Logical => {
+                let scale = if m.scale_factor.is_finite() && m.scale_factor > 0.0 {
+                    m.scale_factor as f64
+                } else {
+                    1.0
+                };
+                let log_w = (m.width as f64 / scale).round().max(1.0) as i64;
+                let log_h = (m.height as f64 / scale).round().max(1.0) as i64;
+                (log_w, log_h)
+            }
+        }
+    };
+
     let mut best_overlap_area: u64 = 0;
     let mut best_overlap_scale = None;
 
-    let win_r = win_x.saturating_add(win_w as i32);
-    let win_b = win_y.saturating_add(win_h as i32);
+    let win_x64 = win_x as i64;
+    let win_y64 = win_y as i64;
+    let win_r = win_x64 + (win_w as i64);
+    let win_b = win_y64 + (win_h as i64);
 
     for m in monitors {
-        let scale = if m.scale_factor.is_finite() && m.scale_factor > 0.0 {
-            m.scale_factor as f64
-        } else {
-            1.0
-        };
+        let (ext_w, ext_h) = monitor_extent(m);
+        let mon_x = m.x as i64;
+        let mon_y = m.y as i64;
+        let mon_r = mon_x + ext_w;
+        let mon_b = mon_y + ext_h;
 
-        // Convert monitor physical resolution to virtual desktop logical size
-        let log_w = (m.width as f64 / scale).round().max(1.0) as i32;
-        let log_h = (m.height as f64 / scale).round().max(1.0) as i32;
-
-        let mon_r = m.x.saturating_add(log_w);
-        let mon_b = m.y.saturating_add(log_h);
-
-        let overlap_x0 = m.x.max(win_x);
-        let overlap_y0 = m.y.max(win_y);
+        let overlap_x0 = mon_x.max(win_x64);
+        let overlap_y0 = mon_y.max(win_y64);
         let overlap_x1 = mon_r.min(win_r);
         let overlap_y1 = mon_b.min(win_b);
 
@@ -391,19 +1327,19 @@ pub fn find_best_monitor_scale_factor(
     }
 
     // Fallback 1: Test point containment of window center
-    let center_x = win_x + (win_w as i32) / 2;
-    let center_y = win_y + (win_h as i32) / 2;
+    let center_x = win_x64 + (win_w as i64) / 2;
+    let center_y = win_y64 + (win_h as i64) / 2;
 
     for m in monitors {
-        let scale = if m.scale_factor.is_finite() && m.scale_factor > 0.0 {
-            m.scale_factor as f64
-        } else {
-            1.0
-        };
-        let log_w = (m.width as f64 / scale).round().max(1.0) as i32;
-        let log_h = (m.height as f64 / scale).round().max(1.0) as i32;
+        let (ext_w, ext_h) = monitor_extent(m);
+        let mon_x = m.x as i64;
+        let mon_y = m.y as i64;
 
-        if center_x >= m.x && center_x < m.x + log_w && center_y >= m.y && center_y < m.y + log_h {
+        if center_x >= mon_x
+            && center_x < mon_x + ext_w
+            && center_y >= mon_y
+            && center_y < mon_y + ext_h
+        {
             return if m.scale_factor.is_finite() && m.scale_factor > 0.0 {
                 m.scale_factor
             } else {
@@ -432,11 +1368,30 @@ pub fn find_best_monitor_scale_factor(
         .unwrap_or(1.0)
 }
 
-/// Capture screenshot of an application window instance with optional region crop and client-only area trimming.
-pub fn capture_window_instance(
+/// Determine the most appropriate monitor DPI scale factor for a window given its geometry
+/// using the current platform's native coordinate space.
+pub fn find_best_monitor_scale_factor(
+    monitors: &[MonitorBounds],
+    win_x: i32,
+    win_y: i32,
+    win_w: u32,
+    win_h: u32,
+) -> f32 {
+    find_best_monitor_scale_factor_in_space(
+        monitors,
+        win_x,
+        win_y,
+        win_w,
+        win_h,
+        platform_window_coord_space(),
+    )
+}
+
+/// Capture screenshot of an application window instance with explicit options.
+pub fn capture_window_instance_with_options(
     target: &Window,
     region: Option<&Region>,
-    client_only: bool,
+    options: WindowCaptureOptions,
 ) -> Result<CapturedWindow, CaptureError> {
     let is_minimized = target.is_minimized().unwrap_or(false);
     let title = target.title().unwrap_or_else(|_| "Untitled".to_string());
@@ -452,33 +1407,45 @@ pub fn capture_window_instance(
     let win_h = target.height().unwrap_or(0);
 
     debug!(
-        "Capturing window id={}, title={:?}, bounds=({}, {}) {}x{}",
-        id, title, win_x, win_y, win_w, win_h
+        "Capturing window id={}, title={:?}, bounds=({}, {}) {}x{}, no_fallback={}, timeout_ms={}",
+        id, title, win_x, win_y, win_w, win_h, options.no_fallback, options.capture_timeout_ms
     );
-    let mut img = capture_target_image(target)?;
+    let raw_capture = capture_target_image(target, options.no_fallback, options.capture_timeout_ms)?;
+    let mut img = raw_capture.image;
+    let capture_method = raw_capture.capture_method;
+    let warnings = raw_capture.warnings;
+    let fallback_crop_offset = raw_capture.fallback_crop_offset;
 
-    let scale_factor = get_monitors()
+    // Fast path: query the window's containing monitor directly (avoids full monitor enumeration).
+    let scale_factor = target
+        .current_monitor()
         .ok()
-        .map(|monitors| {
-            let bounds: Vec<MonitorBounds> = monitors
-                .iter()
-                .map(|m| MonitorBounds {
-                    x: m.x().unwrap_or(0),
-                    y: m.y().unwrap_or(0),
-                    width: m.width().unwrap_or(0),
-                    height: m.height().unwrap_or(0),
-                    scale_factor: m.scale_factor().unwrap_or(1.0),
-                    is_primary: m.is_primary().unwrap_or(false),
+        .and_then(|m| m.scale_factor().ok())
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or_else(|| {
+            get_monitors()
+                .ok()
+                .map(|monitors| {
+                    let bounds: Vec<MonitorBounds> = monitors
+                        .iter()
+                        .map(|m| MonitorBounds {
+                            x: m.x().unwrap_or(0),
+                            y: m.y().unwrap_or(0),
+                            width: m.width().unwrap_or(0),
+                            height: m.height().unwrap_or(0),
+                            scale_factor: m.scale_factor().unwrap_or(1.0),
+                            is_primary: m.is_primary().unwrap_or(false),
+                        })
+                        .collect();
+                    find_best_monitor_scale_factor(&bounds, win_x, win_y, win_w, win_h)
                 })
-                .collect();
-            find_best_monitor_scale_factor(&bounds, win_x, win_y, win_w, win_h)
-        })
-        .unwrap_or(1.0);
+                .unwrap_or(1.0)
+        });
 
-    let mut base_crop_offset = (0u32, 0u32);
+    let mut base_crop_offset = fallback_crop_offset;
 
     // Apply client-only trimming if requested
-    if client_only {
+    if options.client_only {
         let rgba = img.to_rgba8();
         let (cx, cy, cw, ch) = calculate_client_area_bounds(&rgba, scale_factor, true);
         if (cx, cy, cw, ch) != (0, 0, rgba.width(), rgba.height()) {
@@ -488,41 +1455,27 @@ pub fn capture_window_instance(
             );
             let cropped = image::imageops::crop_imm(&img, cx, cy, cw, ch).to_image();
             img = DynamicImage::ImageRgba8(cropped);
-            base_crop_offset = (cx, cy);
+            base_crop_offset = (base_crop_offset.0 + cx, base_crop_offset.1 + cy);
         }
     }
 
     if let Some(r) = region {
         let actual_w = img.width();
         let actual_h = img.height();
-        let out_of_bounds = r.x < 0
-            || r.y < 0
-            || (r.x as u32) >= actual_w
-            || (r.y as u32) >= actual_h
-            || r.width > actual_w - (r.x as u32)
-            || r.height > actual_h - (r.y as u32);
-        if out_of_bounds {
-            return Err(CaptureError::RegionOutOfBounds {
-                x: r.x,
-                y: r.y,
-                width: r.width,
-                height: r.height,
-                monitor_w: actual_w,
-                monitor_h: actual_h,
-            });
-        }
-        let rx = r.x as u32;
-        let ry = r.y as u32;
+        let (rx, ry, rw, rh) =
+            resolve_crop_region(r, options.coords, scale_factor, actual_w, actual_h)?;
         debug!(
-            "Cropping window image to region: x={}, y={}, w={}, h={}",
-            rx, ry, r.width, r.height
+            "Cropping window image to region: x={}, y={}, w={}, h={} (coords={:?}, scale={})",
+            rx, ry, rw, rh, options.coords, scale_factor
         );
-        let cropped = image::imageops::crop_imm(&img, rx, ry, r.width, r.height).to_image();
+        let cropped = image::imageops::crop_imm(&img, rx, ry, rw, rh).to_image();
         Ok(CapturedWindow {
             image: DynamicImage::ImageRgba8(cropped),
             scale_factor,
             crop_offset: (base_crop_offset.0 + rx, base_crop_offset.1 + ry),
             window_origin: (win_x, win_y),
+            capture_method,
+            warnings,
         })
     } else {
         Ok(CapturedWindow {
@@ -530,8 +1483,27 @@ pub fn capture_window_instance(
             scale_factor,
             crop_offset: base_crop_offset,
             window_origin: (win_x, win_y),
+            capture_method,
+            warnings,
         })
     }
+}
+
+/// Capture screenshot of an application window instance with optional region crop and client-only area trimming.
+pub fn capture_window_instance(
+    target: &Window,
+    region: Option<&Region>,
+    client_only: bool,
+) -> Result<CapturedWindow, CaptureError> {
+    capture_window_instance_with_options(
+        target,
+        region,
+        WindowCaptureOptions {
+            client_only,
+            coords: CoordMode::Physical,
+            ..Default::default()
+        },
+    )
 }
 
 /// Find the currently focused/active desktop window.
@@ -549,14 +1521,119 @@ pub fn find_active_window(windows: &[Window]) -> Result<&Window, CaptureError> {
     Err(CaptureError::ActiveWindowNotFound)
 }
 
+/// Capture screenshot of the currently active/focused window with explicit options.
+pub fn capture_active_window_with_opts(
+    region: Option<&Region>,
+    options: WindowCaptureOptions,
+) -> Result<CapturedWindow, CaptureError> {
+    let windows = get_windows()?;
+    let target = find_active_window(&windows)?;
+    capture_window_instance_with_options(target, region, options)
+}
+
 /// Capture screenshot of the currently active/focused window with optional region crop and client-only area trimming.
 pub fn capture_active_window_with_options(
     region: Option<&Region>,
     client_only: bool,
 ) -> Result<CapturedWindow, CaptureError> {
+    capture_active_window_with_opts(
+        region,
+        WindowCaptureOptions {
+            client_only,
+            coords: CoordMode::Physical,
+            ..Default::default()
+        },
+    )
+}
+
+/// Capture screenshot of an application window resolved by a deterministic [`WindowSelector`].
+///
+/// When `options.use_window_cache` is true (e.g. MCP / `--stdio` persistent sessions) and
+/// `!selector.require_unique`, reuses a short-TTL (`3s`) handle cache borrowing `&Window` without
+/// cloning/dropping so xcap's WGC `GraphicsCaptureItem` stays warm across consecutive captures.
+pub fn capture_window_by_selector(
+    selector: &WindowSelector,
+    region: Option<&Region>,
+    options: WindowCaptureOptions,
+) -> Result<CapturedWindow, CaptureError> {
+    let allow_cache = options.use_window_cache && !selector.require_unique;
+
+    if allow_cache {
+        let now = Instant::now();
+        if let Ok(mut guard) = window_handle_cache().lock() {
+            if let Some(cached_id) = guard.resolve_cached_id(selector, now) {
+                let capture_res = if let Some((cached_win, _)) = guard.windows.get(&cached_id) {
+                    Some(capture_window_instance_with_options(
+                        cached_win, region, options,
+                    ))
+                } else {
+                    None
+                };
+                match capture_res {
+                    Some(Ok(captured)) => {
+                        let refreshed = Instant::now();
+                        if let Some((_, ts)) = guard.windows.get_mut(&cached_id) {
+                            *ts = refreshed;
+                        }
+                        if let Some((_, ts)) = guard.selector_to_id.get_mut(selector) {
+                            *ts = refreshed;
+                        }
+                        return Ok(captured);
+                    }
+                    Some(Err(CaptureError::WindowMinimized(id, title))) => {
+                        return Err(CaptureError::WindowMinimized(id, title));
+                    }
+                    Some(Err(_)) | None => {
+                        debug!(
+                            "Cached window handle id={} failed or went stale; evicting and refreshing",
+                            cached_id
+                        );
+                        guard.evict(cached_id, selector);
+                    }
+                }
+            }
+        }
+
+        let mut windows = get_windows()?;
+        let selected_idx = select_window_index_generic(&windows, selector)?;
+        let target = windows.swap_remove(selected_idx);
+        let id = target.id().unwrap_or(0);
+        drop(windows);
+
+        if id != 0 {
+            if let Ok(mut guard) = window_handle_cache().lock() {
+                let now = Instant::now();
+                guard.prune_expired(now);
+                guard.evict_capacity_if_needed();
+                guard.windows.insert(id, (target, now));
+                guard.selector_to_id.insert(selector.clone(), (id, now));
+
+                if let Some((cached_win, _)) = guard.windows.get(&id) {
+                    let res = capture_window_instance_with_options(cached_win, region, options);
+                    if res.is_err() && !matches!(res, Err(CaptureError::WindowMinimized(_, _))) {
+                        guard.evict(id, selector);
+                    }
+                    return res;
+                }
+            }
+            return Err(CaptureError::WindowNotFound(selector.describe()));
+        }
+
+        return capture_window_instance_with_options(&target, region, options);
+    }
+
     let windows = get_windows()?;
-    let target = find_active_window(&windows)?;
-    capture_window_instance(target, region, client_only)
+    let target = select_window(&windows, selector)?;
+    capture_window_instance_with_options(target, region, options)
+}
+
+/// Capture screenshot of an application window with explicit options.
+pub fn capture_window_with_opts(
+    query: &str,
+    region: Option<&Region>,
+    options: WindowCaptureOptions,
+) -> Result<CapturedWindow, CaptureError> {
+    capture_window_by_selector(&WindowSelector::from_query(query), region, options)
 }
 
 /// Capture screenshot of an application window with optional region crop and client-only area trimming.
@@ -565,9 +1642,15 @@ pub fn capture_window_with_options(
     region: Option<&Region>,
     client_only: bool,
 ) -> Result<CapturedWindow, CaptureError> {
-    let windows = get_windows()?;
-    let target = find_window(&windows, query)?;
-    capture_window_instance(target, region, client_only)
+    capture_window_with_opts(
+        query,
+        region,
+        WindowCaptureOptions {
+            client_only,
+            coords: CoordMode::Physical,
+            ..Default::default()
+        },
+    )
 }
 
 /// Capture screenshot of an application window along with display metrics and crop offsets.
@@ -576,6 +1659,50 @@ pub fn capture_window_with_details(
     region: Option<&Region>,
 ) -> Result<CapturedWindow, CaptureError> {
     capture_window_with_options(query, region, false)
+}
+
+/// Wait until an application window matching `selector` appears, is not minimized, and can be captured,
+/// or until `timeout` expires, with explicit capture options.
+pub fn wait_for_window_by_selector(
+    selector: &WindowSelector,
+    region: Option<&Region>,
+    options: WindowCaptureOptions,
+    timeout: Duration,
+    interval: Duration,
+) -> Result<CapturedWindow, CaptureError> {
+    let start_time = Instant::now();
+    let poll_interval = interval.max(Duration::from_millis(50));
+
+    loop {
+        match capture_window_by_selector(selector, region, options) {
+            Ok(captured) => return Ok(captured),
+            Err(e) => {
+                if start_time.elapsed() >= timeout {
+                    return Err(e);
+                }
+            }
+        }
+
+        std::thread::sleep(poll_interval);
+    }
+}
+
+/// Wait until an application window matching `query` appears, is not minimized, and can be captured,
+/// or until `timeout` expires, with explicit capture options.
+pub fn wait_for_window_with_opts(
+    query: &str,
+    region: Option<&Region>,
+    options: WindowCaptureOptions,
+    timeout: Duration,
+    interval: Duration,
+) -> Result<CapturedWindow, CaptureError> {
+    wait_for_window_by_selector(
+        &WindowSelector::from_query(query),
+        region,
+        options,
+        timeout,
+        interval,
+    )
 }
 
 /// Wait until an application window matching `query` appears, is not minimized, and can be captured,
@@ -587,21 +1714,17 @@ pub fn wait_for_window_with_options(
     timeout: Duration,
     interval: Duration,
 ) -> Result<CapturedWindow, CaptureError> {
-    let start_time = Instant::now();
-    let poll_interval = interval.max(Duration::from_millis(50));
-
-    loop {
-        match capture_window_with_options(query, region, client_only) {
-            Ok(captured) => return Ok(captured),
-            Err(e) => {
-                if start_time.elapsed() >= timeout {
-                    return Err(e);
-                }
-            }
-        }
-
-        std::thread::sleep(poll_interval);
-    }
+    wait_for_window_with_opts(
+        query,
+        region,
+        WindowCaptureOptions {
+            client_only,
+            coords: CoordMode::Physical,
+            ..Default::default()
+        },
+        timeout,
+        interval,
+    )
 }
 
 /// Capture screenshot of a window and optionally crop to a specified sub-region.
@@ -731,35 +1854,579 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_monitor_relative_window_crop() {
+    fn test_compute_monitor_relative_window_crop_physical_windows_no_double_scaling() {
         // 1. Standard 1.0x DPI window inside primary monitor
         assert_eq!(
-            compute_monitor_relative_window_crop(100, 200, 800, 600, 0, 0, 1920, 1080, 1.0),
+            compute_monitor_relative_window_crop_in_space(
+                100,
+                200,
+                800,
+                600,
+                0,
+                0,
+                1920,
+                1080,
+                1.0,
+                WindowCoordSpace::Physical
+            ),
             Some((100, 200, 800, 600))
         );
 
-        // 2. Fractional 150% DPI (1.4997071) maximized window: 1707x960 logical -> clamped to 2560x1440 physical
+        // 2. Regression test for Windows 150% DPI double-scaling bug:
+        // Electron window at physical (261, 10, 2228x1417) on 2560x1440 @ 1.5x MUST NOT be multiplied by 1.5 again
         assert_eq!(
-            compute_monitor_relative_window_crop(
-                0, 0, 1708, 961, 0, 0, 2560, 1440, 1.499_707_1
+            compute_monitor_relative_window_crop_in_space(
+                261,
+                10,
+                2228,
+                1417,
+                0,
+                0,
+                2560,
+                1440,
+                1.5,
+                WindowCoordSpace::Physical
+            ),
+            Some((261, 10, 2228, 1417))
+        );
+
+        // Window extending slightly past bottom edge at (261, 47, 2228x1417) on 2560x1440 @ 1.5x:
+        // Clamps bottom to 1440 (height = 1393), NOT shifted to (391, 70) / 2169x1370!
+        assert_eq!(
+            compute_monitor_relative_window_crop_in_space(
+                261,
+                47,
+                2228,
+                1417,
+                0,
+                0,
+                2560,
+                1440,
+                1.5,
+                WindowCoordSpace::Physical
+            ),
+            Some((261, 47, 2228, 1393))
+        );
+
+        // 3. Secondary monitor at (2560, 0) @ 125% DPI and left negative monitor at (-1920, 0) @ 200% DPI
+        assert_eq!(
+            compute_monitor_relative_window_crop_in_space(
+                2660,
+                120,
+                1200,
+                800,
+                2560,
+                0,
+                1920,
+                1080,
+                1.25,
+                WindowCoordSpace::Physical
+            ),
+            Some((100, 120, 1200, 800))
+        );
+        assert_eq!(
+            compute_monitor_relative_window_crop_in_space(
+                -1820,
+                50,
+                1000,
+                700,
+                -1920,
+                0,
+                1920,
+                1080,
+                2.0,
+                WindowCoordSpace::Physical
+            ),
+            Some((100, 50, 1000, 700))
+        );
+
+        // 4. Partially off-screen window on left/top edge gets clamped cleanly
+        assert_eq!(
+            compute_monitor_relative_window_crop_in_space(
+                -10,
+                -20,
+                200,
+                100,
+                0,
+                0,
+                1920,
+                1080,
+                1.5,
+                WindowCoordSpace::Physical
+            ),
+            Some((0, 0, 190, 80))
+        );
+
+        // 5. Completely off-screen or zero-size window returns None
+        assert_eq!(
+            compute_monitor_relative_window_crop_in_space(
+                3000,
+                0,
+                400,
+                300,
+                0,
+                0,
+                1920,
+                1080,
+                1.5,
+                WindowCoordSpace::Physical
+            ),
+            None
+        );
+        assert_eq!(
+            compute_monitor_relative_window_crop_in_space(
+                100,
+                100,
+                0,
+                300,
+                0,
+                0,
+                1920,
+                1080,
+                1.5,
+                WindowCoordSpace::Physical
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_compute_monitor_relative_window_crop_logical_macos_scaling() {
+        // 1. macOS 2.0x Retina logical window -> physical monitor pixels
+        assert_eq!(
+            compute_monitor_relative_window_crop_in_space(
+                100,
+                50,
+                800,
+                600,
+                0,
+                0,
+                2880,
+                1800,
+                2.0,
+                WindowCoordSpace::Logical
+            ),
+            Some((200, 100, 1600, 1200))
+        );
+
+        // 2. Fractional 150% DPI (1.4997071) logical maximized window -> clamped to 2560x1440 physical
+        assert_eq!(
+            compute_monitor_relative_window_crop_in_space(
+                0,
+                0,
+                1708,
+                961,
+                0,
+                0,
+                2560,
+                1440,
+                1.499_707_1,
+                WindowCoordSpace::Logical
             ),
             Some((0, 0, 2560, 1440))
         );
 
-        // 3. Partially off-screen window on left/top edge gets clamped cleanly
+        // 3. Partially off-screen logical window clamped cleanly
         assert_eq!(
-            compute_monitor_relative_window_crop(-10, -20, 200, 100, 0, 0, 1920, 1080, 1.0),
-            Some((0, 0, 190, 80))
+            compute_monitor_relative_window_crop_in_space(
+                -10,
+                -20,
+                200,
+                100,
+                0,
+                0,
+                1920,
+                1080,
+                2.0,
+                WindowCoordSpace::Logical
+            ),
+            Some((0, 0, 380, 160))
+        );
+    }
+
+    #[test]
+    fn test_find_best_monitor_scale_factor_physical_windows_heterogeneous_dpi() {
+        // Windows heterogeneous multi-monitor (physical coordinates):
+        // Monitor 1: Primary 2560x1440 @ 1.5x at (0, 0) -> physical span 0..2560
+        // Monitor 2: Secondary 1920x1080 @ 1.0x at (2560, 0) -> physical span 2560..4480
+        // Monitor 3: Secondary 4K 3840x2160 @ 2.0x at (4480, 0) -> physical span 4480..8320
+        let monitors = vec![
+            MonitorBounds {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                scale_factor: 1.5,
+                is_primary: true,
+            },
+            MonitorBounds {
+                x: 2560,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+            MonitorBounds {
+                x: 4480,
+                y: 0,
+                width: 3840,
+                height: 2160,
+                scale_factor: 2.0,
+                is_primary: false,
+            },
+        ];
+
+        // Window in the right portion of Monitor 1 (1800..2500) — previously fell into dead zone (> 2560/1.5 = 1707)
+        assert_eq!(
+            find_best_monitor_scale_factor_in_space(
+                &monitors,
+                1800,
+                100,
+                700,
+                600,
+                WindowCoordSpace::Physical
+            ),
+            1.5
         );
 
-        // 4. Completely off-screen or zero-size window returns None
+        // Window on Monitor 2 (2700..3500)
         assert_eq!(
-            compute_monitor_relative_window_crop(3000, 0, 400, 300, 0, 0, 1920, 1080, 1.0),
-            None
+            find_best_monitor_scale_factor_in_space(
+                &monitors,
+                2700,
+                100,
+                800,
+                600,
+                WindowCoordSpace::Physical
+            ),
+            1.0
         );
+
+        // Window in far-right half of 4K Monitor 3 (6800..7800) — previously missed Monitor 3 when width was divided by 2.0
         assert_eq!(
-            compute_monitor_relative_window_crop(100, 100, 0, 300, 0, 0, 1920, 1080, 1.0),
-            None
+            find_best_monitor_scale_factor_in_space(
+                &monitors,
+                6800,
+                200,
+                1000,
+                800,
+                WindowCoordSpace::Physical
+            ),
+            2.0
         );
+    }
+
+    #[test]
+    fn test_compute_monitor_relative_window_crop_platform_default() {
+        // Platform default helper works cleanly at 1.0x on all OSes
+        assert_eq!(
+            compute_monitor_relative_window_crop(100, 200, 800, 600, 0, 0, 1920, 1080, 1.0),
+            Some((100, 200, 800, 600))
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            compute_monitor_relative_window_crop(261, 10, 2228, 1417, 0, 0, 2560, 1440, 1.5),
+            Some((261, 10, 2228, 1417))
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            compute_monitor_relative_window_crop(100, 50, 800, 600, 0, 0, 2880, 1800, 2.0),
+            Some((200, 100, 1600, 1200))
+        );
+    }
+
+    struct MockWindow {
+        id: u32,
+        pid: u32,
+        title: String,
+        app_name: String,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        is_minimized: bool,
+        is_maximized: bool,
+        is_focused: bool,
+        title_calls: std::cell::Cell<usize>,
+        app_name_calls: std::cell::Cell<usize>,
+    }
+
+    impl MockWindow {
+        fn new(id: u32, pid: u32, title: &str, app_name: &str) -> Self {
+            Self {
+                id,
+                pid,
+                title: title.to_string(),
+                app_name: app_name.to_string(),
+                x: 100,
+                y: 100,
+                width: 1200,
+                height: 800,
+                is_minimized: false,
+                is_maximized: false,
+                is_focused: false,
+                title_calls: std::cell::Cell::new(0),
+                app_name_calls: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl WindowCandidate for MockWindow {
+        fn cand_id(&self) -> Option<u32> {
+            Some(self.id)
+        }
+        fn cand_pid(&self) -> u32 {
+            self.pid
+        }
+        fn cand_title(&self) -> String {
+            self.title_calls.set(self.title_calls.get() + 1);
+            self.title.clone()
+        }
+        fn cand_app_name(&self) -> String {
+            self.app_name_calls.set(self.app_name_calls.get() + 1);
+            self.app_name.clone()
+        }
+        fn cand_x(&self) -> i32 {
+            self.x
+        }
+        fn cand_y(&self) -> i32 {
+            self.y
+        }
+        fn cand_width(&self) -> u32 {
+            self.width
+        }
+        fn cand_height(&self) -> u32 {
+            self.height
+        }
+        fn cand_is_minimized(&self) -> bool {
+            self.is_minimized
+        }
+        fn cand_is_maximized(&self) -> bool {
+            self.is_maximized
+        }
+        fn cand_is_focused(&self) -> bool {
+            self.is_focused
+        }
+    }
+
+    #[test]
+    fn test_parse_window_id_and_hwnd() {
+        assert_eq!(parse_window_id("724140"), Some(724_140));
+        assert_eq!(parse_window_id(" 0x000B0CAC "), Some(0x000B_0CAC));
+        assert_eq!(parse_window_id("0X000b0cac"), Some(0x000B_0CAC));
+        assert_eq!(parse_window_id("0x0"), Some(0));
+        assert_eq!(parse_window_id(""), None);
+        assert_eq!(parse_window_id("0x"), None);
+        assert_eq!(parse_window_id("0xZZZ"), None);
+        assert_eq!(parse_window_id("Code"), None);
+        assert!(parse_hwnd_arg("0x000B0CAC").is_ok());
+        assert!(parse_hwnd_arg("not-a-handle").is_err());
+    }
+
+    #[test]
+    fn test_window_info_state_normalization_and_serde_compat() {
+        use crate::capture::types::WindowState;
+
+        // Linux xcap 0.9.10 bug guard: minimized takes precedence and forces is_maximized=false.
+        assert_eq!(normalize_window_state(true, true), (false, WindowState::Minimized));
+        assert_eq!(normalize_window_state(true, false), (false, WindowState::Minimized));
+        assert_eq!(normalize_window_state(false, true), (true, WindowState::Maximized));
+        assert_eq!(normalize_window_state(false, false), (false, WindowState::Normal));
+
+        // Backward-compatible deserialization from legacy JSON without new fields
+        let legacy_json = r#"{
+            "id": 100,
+            "title": "Legacy",
+            "appName": "App",
+            "x": 0,
+            "y": 0,
+            "width": 800,
+            "height": 600,
+            "isMinimized": false
+        }"#;
+        let parsed: WindowInfo = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.id, 100);
+        assert_eq!(parsed.pid, 0);
+        assert_eq!(parsed.hwnd, None);
+        assert!(!parsed.is_maximized);
+        assert!(!parsed.is_focused);
+        assert_eq!(parsed.state, WindowState::Normal);
+    }
+
+    #[test]
+    fn test_collect_window_infos_caches_app_name_by_pid_and_filters_noise() {
+        let mut zero_win = MockWindow::new(1, 100, "Zero", "ZeroApp");
+        zero_win.width = 0;
+        zero_win.height = 0;
+
+        let mut tiny_win = MockWindow::new(2, 101, "Tiny", "TinyApp");
+        tiny_win.width = 1;
+        tiny_win.height = 1;
+
+        let noise_win = MockWindow::new(3, 102, "Program Manager", "Explorer");
+        let ime_win = MockWindow::new(4, 103, "Default IME", "Explorer");
+
+        let mut code_a = MockWindow::new(10, 5000, "main.rs - VS Code", "Code");
+        code_a.is_focused = true;
+        code_a.is_maximized = true;
+        let code_b = MockWindow::new(11, 5000, "lib.rs - VS Code", "Code");
+
+        let windows = vec![zero_win, tiny_win, noise_win, ime_win, code_a, code_b];
+        let infos = collect_window_infos_generic(&windows, false);
+
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[0].id, 10);
+        assert_eq!(infos[0].pid, 5000);
+        assert!(infos[0].is_focused);
+        assert!(infos[0].is_maximized);
+        assert_eq!(infos[0].state, crate::capture::types::WindowState::Maximized);
+        assert_eq!(infos[1].id, 11);
+        assert_eq!(infos[1].app_name, "Code");
+
+        // Zero-sized, 1x1, and noise windows MUST NOT trigger expensive app_name() calls.
+        assert_eq!(windows[0].app_name_calls.get(), 0);
+        assert_eq!(windows[1].app_name_calls.get(), 0);
+        assert_eq!(windows[2].app_name_calls.get(), 0);
+        assert_eq!(windows[3].app_name_calls.get(), 0);
+        // Shared PID 5000 invokes app_name() only ONCE across both windows!
+        assert_eq!(
+            windows[4].app_name_calls.get() + windows[5].app_name_calls.get(),
+            1
+        );
+
+        // With include_noise = true, 1x1 + noise titles are returned (zero-sized still omitted).
+        let infos_all = collect_window_infos_generic(&windows, true);
+        assert_eq!(infos_all.len(), 5);
+    }
+
+    #[test]
+    fn test_select_window_fast_path_id_and_hex_hwnd_zero_text_calls() {
+        let windows = vec![
+            MockWindow::new(100, 10, "Program Manager", "Explorer"),
+            MockWindow::new(0x000B_0CAC, 20, "Antigravity", "Electron"),
+            MockWindow::new(200, 30, "Terminal", "WindowsTerminal"),
+        ];
+
+        // Hex HWND via `-w 0x000B0CAC` hits Pass 1 with ZERO title/app_name calls!
+        let idx = select_window_index_generic(&windows, &WindowSelector::from_query("0x000B0CAC"))
+            .expect("should resolve hex HWND");
+        assert_eq!(idx, 1);
+        for w in &windows {
+            assert_eq!(w.title_calls.get(), 0);
+            assert_eq!(w.app_name_calls.get(), 0);
+        }
+
+        // Explicit ID/HWND bypasses noise filtering (even for "Program Manager").
+        let sel_hwnd = WindowSelector {
+            hwnd: Some(100),
+            ..Default::default()
+        };
+        let idx_noise =
+            select_window_index_generic(&windows, &sel_hwnd).expect("explicit hwnd bypasses noise");
+        assert_eq!(idx_noise, 0);
+    }
+
+    #[test]
+    fn test_select_window_pid_process_exact_and_short_circuits() {
+        let windows = vec![
+            MockWindow::new(1, 1000, "Docs - Chrome", "Google Chrome"),
+            MockWindow::new(2, 2000, "Code", "Code.exe"),
+            MockWindow::new(3, 2000, "Code Workspace", "Code.exe"),
+        ];
+
+        // --pid skips title()/app_name() on non-matching PID 1000
+        let sel_pid_exact = WindowSelector {
+            pid: Some(2000),
+            query: Some("code".to_string()),
+            exact: true,
+            ..Default::default()
+        };
+        let idx = select_window_index_generic(&windows, &sel_pid_exact).unwrap();
+        assert_eq!(idx, 1);
+        assert_eq!(windows[0].title_calls.get(), 0);
+        assert_eq!(windows[0].app_name_calls.get(), 0);
+        // Window 2 matched exact title "Code", so app_name() was never needed!
+        assert_eq!(windows[1].app_name_calls.get(), 0);
+
+        // --process normalizes optional `.exe` suffix and caches app_name per PID
+        let sel_proc = WindowSelector {
+            process: Some("code".to_string()),
+            require_unique: true,
+            ..Default::default()
+        };
+        let err = select_window_index_generic(&windows, &sel_proc).unwrap_err();
+        match err {
+            CaptureError::AmbiguousWindowMatch { candidates, .. } => {
+                assert_eq!(candidates.len(), 2);
+                // Shorter title ("Code") ranked before longer ("Code Workspace")
+                assert_eq!(candidates[0].id, 2);
+                assert_eq!(candidates[1].id, 3);
+            }
+            other => panic!("Expected AmbiguousWindowMatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_select_window_scored_tie_breaking_and_require_unique_api_error() {
+        let mut minimized_prefix = MockWindow::new(1, 10, "Term Min", "AppA");
+        minimized_prefix.is_minimized = true;
+        let visible_sub = MockWindow::new(2, 11, "My Term Window", "AppB");
+        let visible_prefix_long = MockWindow::new(3, 12, "Term Longer Title", "AppC");
+        let visible_prefix_short = MockWindow::new(4, 13, "Term Short", "AppD");
+
+        let windows = vec![
+            minimized_prefix,
+            visible_sub,
+            visible_prefix_long,
+            visible_prefix_short,
+        ];
+
+        // Non-unique: prefix (80) beats substring (60), non-minimized beats minimized, shorter title beats longer
+        let idx = select_window_index_generic(&windows, &WindowSelector::from_query("term"))
+            .expect("should pick highest-ranked match");
+        assert_eq!(windows[idx].id, 4);
+
+        // Require unique: fails with structured AmbiguousWindowMatch (exit 13) and ranked candidates
+        let sel_unique = WindowSelector {
+            query: Some("term".to_string()),
+            require_unique: true,
+            ..Default::default()
+        };
+        let err = select_window_index_generic(&windows, &sel_unique).unwrap_err();
+        let api_err = crate::api::ApiError::from(err);
+        assert_eq!(api_err.error_code, crate::api::ErrorCode::AmbiguousWindowMatch);
+        assert_eq!(api_err.exit_code, 13);
+        assert_eq!(api_err.stage.as_deref(), Some("window_selection"));
+        let details = api_err.details.expect("details must include candidates");
+        let candidates = details["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 4);
+        assert_eq!(candidates[0]["id"], 4); // prefix 80, visible, shorter
+        assert_eq!(candidates[1]["id"], 3); // prefix 80, visible, longer
+        assert_eq!(candidates[2]["id"], 1); // prefix 80, minimized
+        assert_eq!(candidates[3]["id"], 2); // substring 60
+    }
+
+    #[test]
+    fn test_window_minimized_and_timeout_error_contracts() {
+        let min_err = crate::api::ApiError::from(CaptureError::WindowMinimized(
+            0x000B_0CAC,
+            "Notepad".to_string(),
+        ));
+        assert_eq!(min_err.error_code, crate::api::ErrorCode::WindowMinimized);
+        assert_eq!(min_err.exit_code, 15);
+        assert_eq!(min_err.stage.as_deref(), Some("window_capture"));
+        let min_details = min_err.details.expect("WindowMinimized must include details");
+        assert_eq!(min_details["id"], 0x000B_0CAC);
+        assert_eq!(min_details["title"], "Notepad");
+        assert_eq!(min_details["state"], "minimized");
+        #[cfg(target_os = "windows")]
+        assert_eq!(min_details["hwnd"], "0x000B0CAC");
+
+        let timeout_err =
+            crate::api::ApiError::from(CaptureError::CaptureTimeout { timeout_ms: 1500 });
+        assert_eq!(timeout_err.error_code, crate::api::ErrorCode::CaptureTimeout);
+        assert_eq!(timeout_err.exit_code, 14);
+        assert_eq!(timeout_err.details.unwrap()["timeoutMs"], 1500);
     }
 }

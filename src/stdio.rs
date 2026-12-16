@@ -18,8 +18,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::action;
 use crate::api::{ApiError, CaptureResultJson, ErrorCode};
-use crate::capture::{self, CaptureTarget, MonitorInfo, UnifiedCaptured, WindowInfo};
-use crate::cli::{CoordMode, ImageFormat, MaskEffect, MaskRegion, MaskWindow, Region};
+use crate::capture::{
+    self, CaptureTarget, MonitorInfo, UnifiedCaptured, WindowCaptureOptions, WindowInfo,
+    WindowSelector,
+};
+use crate::cli::{
+    CoordMode, ImageFormat, MaskEffect, MaskRegion, MaskWindow, PngCompression, Region,
+};
 use crate::config::{get_active_config, PrivacyPolicy};
 use crate::doctor::{self, DoctorReport};
 use crate::mcp::read_bounded_line;
@@ -36,22 +41,22 @@ const MAX_STDIO_CACHE_BYTES: usize = 256 * 1024 * 1024;
 pub trait StdioBackend {
     fn capture_target(
         &mut self,
-        target: CaptureTarget<'_>,
+        target: CaptureTarget,
         region: Option<&Region>,
         coords: CoordMode,
     ) -> Result<UnifiedCaptured, ApiError>;
 
     fn wait_for_window(
         &mut self,
-        query: &str,
+        selector: &WindowSelector,
         region: Option<&Region>,
-        client_only: bool,
+        options: WindowCaptureOptions,
         timeout: Duration,
         interval: Duration,
     ) -> Result<UnifiedCaptured, ApiError>;
 
     fn list_monitors(&mut self) -> Result<Vec<MonitorInfo>, ApiError>;
-    fn list_windows(&mut self) -> Result<Vec<WindowInfo>, ApiError>;
+    fn list_windows(&mut self, include_noise: bool) -> Result<Vec<WindowInfo>, ApiError>;
     fn doctor(&mut self) -> DoctorReport;
 }
 
@@ -62,7 +67,7 @@ pub struct SystemStdioBackend;
 impl StdioBackend for SystemStdioBackend {
     fn capture_target(
         &mut self,
-        target: CaptureTarget<'_>,
+        target: CaptureTarget,
         region: Option<&Region>,
         coords: CoordMode,
     ) -> Result<UnifiedCaptured, ApiError> {
@@ -71,13 +76,13 @@ impl StdioBackend for SystemStdioBackend {
 
     fn wait_for_window(
         &mut self,
-        query: &str,
+        selector: &WindowSelector,
         region: Option<&Region>,
-        client_only: bool,
+        options: WindowCaptureOptions,
         timeout: Duration,
         interval: Duration,
     ) -> Result<UnifiedCaptured, ApiError> {
-        capture::wait_for_window_capture(query, region, client_only, timeout, interval)
+        capture::wait_for_window_selector_capture(selector, region, options, timeout, interval)
             .map_err(Into::into)
     }
 
@@ -85,8 +90,8 @@ impl StdioBackend for SystemStdioBackend {
         capture::get_monitor_infos().map_err(Into::into)
     }
 
-    fn list_windows(&mut self) -> Result<Vec<WindowInfo>, ApiError> {
-        capture::get_window_infos().map_err(Into::into)
+    fn list_windows(&mut self, include_noise: bool) -> Result<Vec<WindowInfo>, ApiError> {
+        capture::get_window_infos_with_options(include_noise).map_err(Into::into)
     }
 
     fn doctor(&mut self) -> DoctorReport {
@@ -395,6 +400,22 @@ impl MaskWindowInput {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum HwndInput {
+    Int(u32),
+    Str(String),
+}
+
+impl HwndInput {
+    fn into_u32(self) -> Result<u32, ApiError> {
+        match self {
+            HwndInput::Int(v) => Ok(v),
+            HwndInput::Str(s) => capture::parse_hwnd_arg(&s).map_err(bad_args),
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct StdioCaptureParams {
     #[serde(default)]
@@ -403,6 +424,18 @@ struct StdioCaptureParams {
     monitor: Option<usize>,
     #[serde(default)]
     window: Option<String>,
+    #[serde(default)]
+    hwnd: Option<HwndInput>,
+    #[serde(default)]
+    pid: Option<u32>,
+    #[serde(default)]
+    process: Option<String>,
+    #[serde(default)]
+    exact: bool,
+    #[serde(default, alias = "requireUnique")]
+    require_unique: bool,
+    #[serde(default, alias = "includeNoise")]
+    include_noise: bool,
     #[serde(default, alias = "waitWindow")]
     wait_window: Option<String>,
     #[serde(default, alias = "activeWindow")]
@@ -411,6 +444,10 @@ struct StdioCaptureParams {
     all_monitors: bool,
     #[serde(default, alias = "clientOnly")]
     client_only: bool,
+    #[serde(default, alias = "noFallback")]
+    no_fallback: bool,
+    #[serde(default, alias = "captureTimeoutMs")]
+    capture_timeout_ms: Option<u64>,
     #[serde(default)]
     region: Option<RegionInput>,
     #[serde(default, alias = "aroundCursor")]
@@ -421,6 +458,8 @@ struct StdioCaptureParams {
     format: Option<String>,
     #[serde(default)]
     quality: Option<u8>,
+    #[serde(default, alias = "pngCompression")]
+    png_compression: Option<String>,
     #[serde(default)]
     scale: Option<f64>,
     #[serde(default, alias = "maxDimension")]
@@ -531,6 +570,12 @@ struct StdioResetParams {
     session_id: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct StdioListWindowsParams {
+    #[serde(default, alias = "includeNoise")]
+    include_noise: bool,
+}
+
 fn parse_coords(raw: Option<&str>) -> Result<CoordMode, ApiError> {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         None | Some("logical") => Ok(CoordMode::Logical),
@@ -562,45 +607,64 @@ fn bad_args(msg: impl Into<String>) -> ApiError {
     ApiError::new(ErrorCode::BadArgs, msg).with_stage("stdio_args")
 }
 
-#[derive(Debug, Clone)]
-enum OwnedTarget {
-    AllMonitors,
-    ActiveWindow { client_only: bool },
-    Window { query: String, client_only: bool },
-    Monitor { index: Option<usize> },
-}
-
-impl OwnedTarget {
-    fn as_capture_target(&self) -> CaptureTarget<'_> {
-        match self {
-            OwnedTarget::AllMonitors => CaptureTarget::AllMonitors,
-            OwnedTarget::ActiveWindow { client_only } => CaptureTarget::ActiveWindow {
-                client_only: *client_only,
-            },
-            OwnedTarget::Window { query, client_only } => CaptureTarget::Window {
-                query: query.as_str(),
-                client_only: *client_only,
-            },
-            OwnedTarget::Monitor { index } => CaptureTarget::Monitor { index: *index },
-        }
-    }
-}
-
-fn resolve_target(params: &StdioCaptureParams, region_present: bool) -> Result<OwnedTarget, ApiError> {
+fn resolve_target(
+    params: &StdioCaptureParams,
+    hwnd: Option<u32>,
+    capture_timeout_ms: u64,
+    coords: CoordMode,
+    region_present: bool,
+) -> Result<CaptureTarget, ApiError> {
     let normalized_target = params
         .target
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase());
 
+    let query = params
+        .window
+        .as_deref()
+        .or(params.wait_window.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let process = params
+        .process
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let has_window_selector =
+        query.is_some() || hwnd.is_some() || params.pid.is_some() || process.is_some();
+
+    if (params.exact || params.require_unique) && !has_window_selector {
+        return Err(bad_args(
+            "'exact' and 'require_unique' require at least one window selector ('window', 'hwnd', 'pid', 'process', or 'wait_window')",
+        ));
+    }
+
+    let win_opts = WindowCaptureOptions {
+        client_only: params.client_only,
+        coords,
+        no_fallback: params.no_fallback,
+        capture_timeout_ms,
+        use_window_cache: true,
+    };
+
+    let build_selector = || WindowSelector {
+        query: query.clone(),
+        hwnd,
+        pid: params.pid,
+        process: process.clone(),
+        exact: params.exact,
+        require_unique: params.require_unique,
+        include_noise: params.include_noise,
+    };
+
     match normalized_target.as_deref() {
         Some("all") | Some("all_monitors") => {
-            if params.window.is_some()
-                || params.monitor.is_some()
-                || params.active_window
-                || params.wait_window.is_some()
-            {
+            if has_window_selector || params.monitor.is_some() || params.active_window {
                 return Err(bad_args(
-                    "Target 'all' cannot be combined with 'window', 'monitor', 'wait_window', or 'active_window'",
+                    "Target 'all' cannot be combined with window selectors, 'monitor', or 'active_window'",
                 ));
             }
             if params.client_only {
@@ -608,21 +672,15 @@ fn resolve_target(params: &StdioCaptureParams, region_present: bool) -> Result<O
                     "'client_only' requires targeting a window or active_window",
                 ));
             }
-            Ok(OwnedTarget::AllMonitors)
+            Ok(CaptureTarget::AllMonitors)
         }
         Some("active_window") | Some("active") => {
-            if params.window.is_some()
-                || params.monitor.is_some()
-                || params.all_monitors
-                || params.wait_window.is_some()
-            {
+            if has_window_selector || params.monitor.is_some() || params.all_monitors {
                 return Err(bad_args(
-                    "Target 'active_window' cannot be combined with 'window', 'monitor', 'wait_window', or 'all_monitors'",
+                    "Target 'active_window' cannot be combined with window selectors, 'monitor', or 'all_monitors'",
                 ));
             }
-            Ok(OwnedTarget::ActiveWindow {
-                client_only: params.client_only,
-            })
+            Ok(CaptureTarget::ActiveWindow { options: win_opts })
         }
         Some("window") => {
             if params.monitor.is_some() || params.all_monitors || params.active_window {
@@ -630,26 +688,23 @@ fn resolve_target(params: &StdioCaptureParams, region_present: bool) -> Result<O
                     "Target 'window' cannot be combined with 'monitor', 'all_monitors', or 'active_window'",
                 ));
             }
-            let query = params
-                .window
-                .as_deref()
-                .or(params.wait_window.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| bad_args("Target 'window' requires a non-empty 'window' parameter"))?
-                .to_string();
-            Ok(OwnedTarget::Window {
-                query,
-                client_only: params.client_only,
+            if !has_window_selector {
+                return Err(bad_args(
+                    "Target 'window' requires at least one of 'window', 'hwnd', 'pid', or 'process'",
+                ));
+            }
+            Ok(CaptureTarget::Window {
+                selector: build_selector(),
+                options: win_opts,
             })
         }
         Some("region") => {
             if !region_present {
                 return Err(bad_args("Target 'region' requires a 'region' parameter"));
             }
-            if params.window.is_some() || params.all_monitors || params.active_window {
+            if has_window_selector || params.all_monitors || params.active_window {
                 return Err(bad_args(
-                    "Target 'region' cannot be combined with 'window', 'all_monitors', or 'active_window'",
+                    "Target 'region' cannot be combined with window selectors, 'all_monitors', or 'active_window'",
                 ));
             }
             if params.client_only {
@@ -657,42 +712,34 @@ fn resolve_target(params: &StdioCaptureParams, region_present: bool) -> Result<O
                     "'client_only' requires targeting a window or active_window",
                 ));
             }
-            Ok(OwnedTarget::Monitor {
+            Ok(CaptureTarget::Monitor {
                 index: params.monitor,
             })
         }
         Some("primary") | Some("monitor") | None => {
             let mode_count = usize::from(params.active_window)
                 + usize::from(params.all_monitors)
-                + usize::from(params.window.is_some() || params.wait_window.is_some())
+                + usize::from(has_window_selector)
                 + usize::from(params.monitor.is_some());
             if mode_count > 1 {
                 return Err(bad_args(
-                    "Specify at most one target among 'monitor', 'window', 'active_window', and 'all_monitors'",
+                    "Specify at most one target among 'monitor', window selectors ('window'/'hwnd'/'pid'/'process'), 'active_window', and 'all_monitors'",
                 ));
             }
 
             if params.active_window {
-                Ok(OwnedTarget::ActiveWindow {
-                    client_only: params.client_only,
-                })
+                Ok(CaptureTarget::ActiveWindow { options: win_opts })
             } else if params.all_monitors {
                 if params.client_only {
                     return Err(bad_args(
                         "'client_only' requires targeting a window or active_window",
                     ));
                 }
-                Ok(OwnedTarget::AllMonitors)
-            } else if let Some(win_query) = params
-                .window
-                .as_deref()
-                .or(params.wait_window.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Ok(OwnedTarget::Window {
-                    query: win_query.to_string(),
-                    client_only: params.client_only,
+                Ok(CaptureTarget::AllMonitors)
+            } else if has_window_selector {
+                Ok(CaptureTarget::Window {
+                    selector: build_selector(),
+                    options: win_opts,
                 })
             } else {
                 if params.client_only {
@@ -700,7 +747,7 @@ fn resolve_target(params: &StdioCaptureParams, region_present: bool) -> Result<O
                         "'client_only' requires targeting a window or active_window",
                     ));
                 }
-                Ok(OwnedTarget::Monitor {
+                Ok(CaptureTarget::Monitor {
                     index: params.monitor,
                 })
             }
@@ -766,11 +813,29 @@ fn execute_stdio_capture<B: StdioBackend>(
         return Err(bad_args("'highlight_template' requires 'find_template'"));
     }
 
+    let capture_timeout_ms = match params.capture_timeout_ms {
+        Some(ms) => {
+            if !(capture::MIN_CAPTURE_TIMEOUT_MS..=capture::MAX_CAPTURE_TIMEOUT_MS).contains(&ms) {
+                return Err(bad_args(format!(
+                    "Invalid capture_timeout_ms '{ms}': must be between {} and {}",
+                    capture::MIN_CAPTURE_TIMEOUT_MS,
+                    capture::MAX_CAPTURE_TIMEOUT_MS
+                )));
+            }
+            ms
+        }
+        None => capture::DEFAULT_CAPTURE_TIMEOUT_MS,
+    };
+    let png_compression = match params.png_compression.as_deref() {
+        Some(raw) => PngCompression::from_str(raw).map_err(bad_args)?,
+        None => PngCompression::Fast,
+    };
+    let parsed_hwnd = params.hwnd.take().map(HwndInput::into_u32).transpose()?;
     let region = params.region.take().map(RegionInput::into_region).transpose()?;
     let coords = parse_coords(params.coords.as_deref())?;
     let explicit_format = parse_image_format(params.format.as_deref())?;
     let grid = params.grid.take().map(GridInput::resolve).transpose()?.flatten();
-    let target = resolve_target(&params, region.is_some())?;
+    let target = resolve_target(&params, parsed_hwnd, capture_timeout_ms, coords, region.is_some())?;
 
     let validated_output_path = match params.output_path.as_deref() {
         Some(raw_path) => {
@@ -864,18 +929,28 @@ fn execute_stdio_capture<B: StdioBackend>(
     let wait_timeout = Duration::from_millis(params.wait_timeout.unwrap_or(5000));
     let wait_interval = Duration::from_millis(params.wait_interval.unwrap_or(100).max(10));
 
-    let raw_captured = if let Some(ref win_query) = params.wait_window {
+    let raw_captured = if params.wait_window.is_some() {
+        let selector = match &target {
+            CaptureTarget::Window { selector, .. } => selector.clone(),
+            _ => WindowSelector::from_query(params.wait_window.as_deref().unwrap_or_default()),
+        };
         backend.wait_for_window(
-            win_query,
+            &selector,
             region.as_ref(),
-            params.client_only,
+            WindowCaptureOptions {
+                client_only: params.client_only,
+                coords,
+                no_fallback: params.no_fallback,
+                capture_timeout_ms,
+                use_window_cache: true,
+            },
             wait_timeout,
             wait_interval,
         )?
     } else if let Some(ref tpl_str) = params.wait_template {
         let tpl_img = load_untrusted_image_input(tpl_str, "wait_template").map_err(bad_args)?;
         let (captured, matches) = template::wait_for_template_matches(
-            || backend.capture_target(target.as_capture_target(), region.as_ref(), coords),
+            || backend.capture_target(target.clone(), region.as_ref(), coords),
             &tpl_img,
             params.template_threshold.unwrap_or(0.85),
             params.template_max_matches.unwrap_or(1),
@@ -889,7 +964,7 @@ fn execute_stdio_capture<B: StdioBackend>(
         captured
     } else if let Some(stable_ms) = params.wait_stable {
         let (captured, _) = capture::wait_for_visual_stability(
-            || backend.capture_target(target.as_capture_target(), region.as_ref(), coords),
+            || backend.capture_target(target.clone(), region.as_ref(), coords),
             diff_threshold,
             Duration::from_millis(stable_ms),
             wait_timeout,
@@ -898,14 +973,14 @@ fn execute_stdio_capture<B: StdioBackend>(
         captured
     } else if params.wait_change {
         let (captured, _) = capture::wait_for_visual_change(
-            || backend.capture_target(target.as_capture_target(), region.as_ref(), coords),
+            || backend.capture_target(target.clone(), region.as_ref(), coords),
             diff_threshold,
             wait_timeout,
             wait_interval,
         )?;
         captured
     } else {
-        backend.capture_target(target.as_capture_target(), region.as_ref(), coords)?
+        backend.capture_target(target, region.as_ref(), coords)?
     };
 
     let session_key = params
@@ -959,6 +1034,8 @@ fn execute_stdio_capture<B: StdioBackend>(
         drags,
         around_cursor: params.around_cursor,
         global_cursor_override: None,
+        capture_method: Some(raw_captured.capture_method),
+        warnings: raw_captured.warnings,
     };
 
     let pipeline_result = pipeline::execute_image_pipeline(
@@ -986,11 +1063,12 @@ fn execute_stdio_capture<B: StdioBackend>(
     let mut saved_path_str = None;
     let mut size_bytes = None;
     if let Some(ref path) = validated_output_path {
-        let saved_path = output::save_image(
+        let saved_path = output::save_image_with_options(
             &final_image_arc,
             &OutputDestination::File(path.clone()),
             format,
             params.quality,
+            png_compression,
         )?;
         if let Ok(meta) = std::fs::metadata(&saved_path) {
             size_bytes = Some(meta.len());
@@ -999,8 +1077,12 @@ fn execute_stdio_capture<B: StdioBackend>(
     }
 
     let (image_base64, mime_type) = if include_image {
-        let (b64, mime, encoded_len) =
-            output::encode_image_base64(&final_image_arc, format, params.quality)?;
+        let (b64, mime, encoded_len) = output::encode_image_base64_with_options(
+            &final_image_arc,
+            format,
+            params.quality,
+            png_compression,
+        )?;
         if size_bytes.is_none() {
             size_bytes = Some(encoded_len);
         }
@@ -1014,6 +1096,11 @@ fn execute_stdio_capture<B: StdioBackend>(
 
     let clicks_out = pipeline_result.clicks.filter(|c| !c.is_empty());
     let drags_out = pipeline_result.drags.filter(|d| !d.is_empty());
+    let warnings_out = if pipeline_result.warnings.is_empty() {
+        None
+    } else {
+        Some(pipeline_result.warnings)
+    };
 
     Ok(CaptureResultJson {
         status: "success".to_string(),
@@ -1034,6 +1121,8 @@ fn execute_stdio_capture<B: StdioBackend>(
         tiles: tile_diff_result.map(|t| t.tiles),
         image_base64,
         mime_type,
+        capture_method: pipeline_result.capture_method,
+        warnings: warnings_out,
     })
 }
 
@@ -1098,13 +1187,17 @@ pub fn handle_stdio_line<B: StdioBackend>(
                 false,
             ),
         },
-        "list_windows" | "listwindows" => match backend.list_windows() {
-            Ok(windows) => (serde_json::to_string(&StdioResponse::success(id, windows)), false),
-            Err(e) => (
-                serde_json::to_string(&StdioResponse::<()>::failure(id, e)),
-                false,
-            ),
-        },
+        "list_windows" | "listwindows" => {
+            let lw_params: StdioListWindowsParams =
+                serde_json::from_value(req.payload).unwrap_or_default();
+            match backend.list_windows(lw_params.include_noise) {
+                Ok(windows) => (serde_json::to_string(&StdioResponse::success(id, windows)), false),
+                Err(e) => (
+                    serde_json::to_string(&StdioResponse::<()>::failure(id, e)),
+                    false,
+                ),
+            }
+        }
         "doctor" => {
             let report = backend.doctor();
             (
@@ -1253,7 +1346,7 @@ mod tests {
     impl StdioBackend for MockBackend {
         fn capture_target(
             &mut self,
-            _target: CaptureTarget<'_>,
+            _target: CaptureTarget,
             region: Option<&Region>,
             coords: CoordMode,
         ) -> Result<UnifiedCaptured, ApiError> {
@@ -1271,14 +1364,16 @@ mod tests {
                 scale_factor: 1.0,
                 crop_offset,
                 origin: (100, 200),
+                capture_method: capture::CaptureMethod::DirectMonitor,
+                warnings: Vec::new(),
             })
         }
 
         fn wait_for_window(
             &mut self,
-            _query: &str,
+            _selector: &WindowSelector,
             region: Option<&Region>,
-            _client_only: bool,
+            _options: WindowCaptureOptions,
             _timeout: Duration,
             _interval: Duration,
         ) -> Result<UnifiedCaptured, ApiError> {
@@ -1302,9 +1397,11 @@ mod tests {
             }])
         }
 
-        fn list_windows(&mut self) -> Result<Vec<WindowInfo>, ApiError> {
+        fn list_windows(&mut self, _include_noise: bool) -> Result<Vec<WindowInfo>, ApiError> {
             Ok(vec![WindowInfo {
                 id: 42,
+                hwnd: capture::format_hwnd(42),
+                pid: 1234,
                 title: "MockWindow".to_string(),
                 app_name: "MockApp".to_string(),
                 x: 10,
@@ -1312,6 +1409,9 @@ mod tests {
                 width: 800,
                 height: 600,
                 is_minimized: false,
+                is_maximized: false,
+                is_focused: true,
+                state: capture::WindowState::Normal,
             }])
         }
 
@@ -1554,5 +1654,48 @@ mod tests {
         assert_eq!(tiles[0]["x"], 64);
         assert_eq!(tiles[0]["y"], 64);
         assert_eq!(tiles[0]["changedPixels"], 1024);
+    }
+
+    #[test]
+    fn test_stdio_deterministic_selectors_timeout_and_png_compression() {
+        let mut backend = MockBackend::new(vec![solid_rgba(32, 32, [10, 20, 30, 255])]);
+        let mut cache = StdioFrameCache::new();
+
+        // Valid composed window selector with hex HWND + pid + process + exact + requireUnique + timeout + pngCompression
+        let (ok_str, _) = handle_stdio_line(
+            r#"{"id":10,"op":"capture","hwnd":"0x000B0CAC","pid":1234,"process":"Code","exact":true,"requireUnique":true,"captureTimeoutMs":1500,"pngCompression":"balanced"}"#,
+            &mut cache,
+            &mut backend,
+        );
+        let ok_v: serde_json::Value = serde_json::from_str(&ok_str).unwrap();
+        assert_eq!(ok_v["ok"], true, "unexpected error: {ok_v}");
+        assert_eq!(ok_v["data"]["width"], 32);
+
+        // Orphaned requireUnique without any window selector must fail with BAD_ARGS
+        let (err1_str, _) = handle_stdio_line(
+            r#"{"id":11,"op":"capture","requireUnique":true}"#,
+            &mut cache,
+            &mut backend,
+        );
+        let err1: serde_json::Value = serde_json::from_str(&err1_str).unwrap();
+        assert_eq!(err1["ok"], false);
+        assert_eq!(err1["error"]["errorCode"], "BAD_ARGS");
+
+        // Invalid captureTimeoutMs and invalid pngCompression rejected
+        let (err2_str, _) = handle_stdio_line(
+            r#"{"id":12,"op":"capture","captureTimeoutMs":50}"#,
+            &mut cache,
+            &mut backend,
+        );
+        let err2: serde_json::Value = serde_json::from_str(&err2_str).unwrap();
+        assert_eq!(err2["ok"], false);
+
+        let (err3_str, _) = handle_stdio_line(
+            r#"{"id":13,"op":"capture","pngCompression":"ultra"}"#,
+            &mut cache,
+            &mut backend,
+        );
+        let err3: serde_json::Value = serde_json::from_str(&err3_str).unwrap();
+        assert_eq!(err3["ok"], false);
     }
 }
