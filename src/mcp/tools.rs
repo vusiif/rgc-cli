@@ -895,6 +895,8 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
         clicks: parsed_clicks,
         drags: parsed_drags,
         global_cursor_override: None,
+        screen_coord_space_override: None,
+        target_window_id: captured.window_id,
         around_cursor,
         capture_method: Some(capture_method),
         warnings: capture_warnings,
@@ -1134,17 +1136,23 @@ pub fn execute_find_template_tool(arguments: &serde_json::Value) -> ToolCallResu
                 use_window_cache: true,
             };
             match capture::capture_window_by_selector(selector, None, win_opts) {
-                Ok(c) => (c.image, c.scale_factor, c.crop_offset, c.window_origin),
+                Ok(c) => (
+                    c.image,
+                    c.scale_factor,
+                    c.crop_offset,
+                    c.window_origin,
+                    (c.window_id != 0).then_some(c.window_id),
+                ),
                 Err(e) => return Err(FindTemplateErr::Capture("Failed to capture window", e)),
             }
         } else {
             match capture::capture_screen_with_details(monitor, None, CoordMode::Physical) {
-                Ok(c) => (c.image, c.scale_factor, c.crop_offset, c.monitor_origin),
+                Ok(c) => (c.image, c.scale_factor, c.crop_offset, c.monitor_origin, None),
                 Err(e) => return Err(FindTemplateErr::Capture("Failed to capture screen", e)),
             }
         };
 
-        let (image, scale_factor, crop_offset, origin) = captured;
+        let (image, scale_factor, crop_offset, origin, target_window_id) = captured;
         let cfg = crate::config::get_active_config();
         let privacy_policy = crate::config::PrivacyPolicy::from_config(&cfg.privacy);
         let pipeline_opts = crate::pipeline::PipelineOptions {
@@ -1153,6 +1161,7 @@ pub fn execute_find_template_tool(arguments: &serde_json::Value) -> ToolCallResu
             exclude_windows: privacy_policy.exclude_windows,
             allow_missing_mask: privacy_policy.allow_missing_mask,
             coords_mode: CoordMode::Physical,
+            target_window_id,
             ..Default::default()
         };
         let sanitized_res = crate::pipeline::execute_image_pipeline(
@@ -1169,9 +1178,8 @@ pub fn execute_find_template_tool(arguments: &serde_json::Value) -> ToolCallResu
             ))
         })?;
 
+        let transform = sanitized_res.transform;
         let rgba = sanitized_res.image.into_rgba8();
-        let img_w = rgba.width();
-        let img_h = rgba.height();
 
         let mut matches = crate::template::find_template_matches_in_roi(
             &rgba,
@@ -1179,15 +1187,6 @@ pub fn execute_find_template_tool(arguments: &serde_json::Value) -> ToolCallResu
             roi.as_ref(),
             threshold,
             max_matches,
-        );
-        let transform = crate::coords::CoordinateTransform::new(
-            origin,
-            scale_factor,
-            crop_offset,
-            1.0,
-            (0, 0),
-            (img_w, img_h),
-            (img_w, img_h),
         );
         crate::template::enrich_matches_with_coordinates(&mut matches, &transform);
         Ok(matches)

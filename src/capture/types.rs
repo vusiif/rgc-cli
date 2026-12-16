@@ -378,6 +378,7 @@ pub struct CapturedScreen {
 /// Window capture output along with display metrics and crop offsets for downstream processing.
 #[derive(Debug)]
 pub struct CapturedWindow {
+    pub window_id: u32,
     pub image: DynamicImage,
     pub scale_factor: f32,
     pub crop_offset: (u32, u32),

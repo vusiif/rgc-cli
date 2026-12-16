@@ -34,6 +34,8 @@ pub struct UnifiedCaptured {
     pub origin: (i32, i32),
     pub capture_method: CaptureMethod,
     pub warnings: Vec<String>,
+    /// Platform window ID / HWND when capturing a specific window, or `None` for monitor/panorama captures.
+    pub window_id: Option<u32>,
 }
 
 impl From<CapturedScreen> for UnifiedCaptured {
@@ -45,6 +47,7 @@ impl From<CapturedScreen> for UnifiedCaptured {
             origin: c.monitor_origin,
             capture_method: c.capture_method,
             warnings: c.warnings,
+            window_id: None,
         }
     }
 }
@@ -58,6 +61,7 @@ impl From<CapturedWindow> for UnifiedCaptured {
             origin: c.window_origin,
             capture_method: c.capture_method,
             warnings: c.warnings,
+            window_id: (c.window_id != 0).then_some(c.window_id),
         }
     }
 }
@@ -238,6 +242,7 @@ mod tests {
                 origin: (0, 0),
                 capture_method: CaptureMethod::DirectMonitor,
                 warnings: Vec::new(),
+                window_id: None,
             })
         };
 
@@ -263,6 +268,7 @@ mod tests {
                 origin: (0, 0),
                 capture_method: CaptureMethod::DirectMonitor,
                 warnings: Vec::new(),
+                window_id: None,
             })
         };
 
@@ -287,6 +293,7 @@ mod tests {
                 origin: (0, 0),
                 capture_method: CaptureMethod::DirectMonitor,
                 warnings: Vec::new(),
+                window_id: None,
             })
         };
 
@@ -322,6 +329,7 @@ mod tests {
                 origin: (0, 0),
                 capture_method: CaptureMethod::DirectMonitor,
                 warnings: Vec::new(),
+                window_id: None,
             })
         };
 

@@ -1470,6 +1470,7 @@ pub fn capture_window_instance_with_options(
         );
         let cropped = image::imageops::crop_imm(&img, rx, ry, rw, rh).to_image();
         Ok(CapturedWindow {
+            window_id: id,
             image: DynamicImage::ImageRgba8(cropped),
             scale_factor,
             crop_offset: (base_crop_offset.0 + rx, base_crop_offset.1 + ry),
@@ -1479,6 +1480,7 @@ pub fn capture_window_instance_with_options(
         })
     } else {
         Ok(CapturedWindow {
+            window_id: id,
             image: img,
             scale_factor,
             crop_offset: base_crop_offset,

@@ -28,6 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added pure-safe `--capture-timeout-ms <100-60000>` / `captureTimeoutMs` with bounded in-flight timeout worker guards for persistent MCP / `--stdio` processes.
 - **PNG Compression Presets**:
   - Added `--png-compression <fast|balanced|best>` (CLI) and `pngCompression` (MCP / `--stdio`).
+- **Windows UI Automation (UIA) Real Accessibility Tree (`--som --a11y`)**:
+  - Integrated pure-safe `uiautomation 0.25` (sharing existing `windows 0.62` with zero duplicate `windows` crate builds and preserving `#![forbid(unsafe_code)]`) in `src/accessibility/windows_uia.rs`.
+  - Runs UIA traversal inside a dedicated short-lived COM apartment thread guarded by a 250 ms timeout, `UICacheRequest` prefetching (`Name`, `ControlType`, `BoundingRectangle`, `IsEnabled`, `IsOffscreen`), and strict traversal budgets (`max_depth=12`, `max_nodes=500`, `150ms`), querying target windows directly via `element_from_handle` when `target_window_id` is present.
+- **End-to-End Physical vs. Logical Coordinate Calibration**:
+  - Added `ScreenCoordSpace` (`physical` on Windows/Linux under `PerMonitorV2`, `logical` on macOS) to `CoordinateTransform` and `CoordinateSpaceInfo` (`screenCoordSpace`), decoupling display DPI metadata (`screenScaleFactor`) from screen-to-canvas coordinate scaling.
+  - Fixed 1.5x double-scaling drift for `cursor` projection and `--som --a11y` bounding boxes on High-DPI Windows across `--client-only`, `--scale`, `--max-dimension`, and `--crop-changed` pipelines.
 
 ### Performance & Testing
 - **Window Enumeration & Persistent Capture Hot Paths**:

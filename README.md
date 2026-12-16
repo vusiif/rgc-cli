@@ -572,6 +572,7 @@ In `--json` mode or standard CLI usage, exit codes adhere strictly to the follow
 - **Origin `(0, 0)`**: Strictly defined as the top-left corner of the selected monitor (or primary monitor by default).
 - **`--coords logical` (Default)**: User-provided values are treated as logical screen coordinates and multiplied by the display's DPI `scale_factor` (e.g. 1.25x, 1.5x, 2.0x) using overflow-safe rounded arithmetic.
 - **`--coords physical`**: User-provided values represent raw display buffer pixels directly, 1:1 without scaling.
+- **End-to-End `screenCoordSpace` Calibration**: Exported `coordinates` metadata reports both `screenScaleFactor` (display DPI) and `screenCoordSpace` (`"physical"` on Windows PerMonitorV2 / Linux, `"logical"` on macOS), ensuring cursor coordinates and Windows UIA `--som --a11y` element click anchors map back to desktop coordinates with 0 px DPI drift.
 - **Safety**: Both modes strictly validate coordinate boundaries, non-zero positive dimensions, and verify against the actual captured frame buffer dimensions.
 
 ---

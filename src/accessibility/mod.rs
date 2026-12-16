@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::api::UiElement;
 use crate::coords::CoordinateTransform;
 
+#[cfg(target_os = "windows")]
+mod windows_uia;
+
 /// Normalized accessibility node representing an OS desktop UI element.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,6 +90,10 @@ impl AccessibilityNode {
                 | "tabitem"
                 | "splitbutton"
                 | "slider"
+                | "spinner"
+                | "listitem"
+                | "treeitem"
+                | "dataitem"
                 | "toggle"
         )
     }
@@ -299,44 +306,49 @@ pub fn fuse_accessibility_and_vision(
     fused_count
 }
 
-/// Retrieve system accessibility nodes intersecting with the target screen capture area.
+/// Fallback accessibility enumeration using `xcap` top-level windows.
 ///
-/// On Windows, queries active desktop window hierarchy to extract top-level UI controls.
-/// Safely falls back to an empty list on platforms or environments without active accessibility providers.
-pub fn query_system_accessibility_nodes(
+/// Used on non-Windows platforms and on Windows only when UIA initialization fails,
+/// times out, or yields zero nodes after an error.
+pub(crate) fn query_xcap_fallback_nodes(
     screen_bounds: Option<(i32, i32, u32, u32)>,
+    target_window_id: Option<u32>,
 ) -> Vec<AccessibilityNode> {
     let mut nodes = Vec::new();
 
-    // Query window list from xcap to extract basic window-level accessibility semantics
     if let Ok(windows) = crate::capture::window::get_windows() {
         for w in windows {
-            let title = w.title().unwrap_or_default();
-            let app_name = w.app_name().unwrap_or_default();
-            let x = w.x().unwrap_or(0);
-            let y = w.y().unwrap_or(0);
+            if let Some(target_id) = target_window_id {
+                if w.id().ok() != Some(target_id) {
+                    continue;
+                }
+            }
+
+            let is_minimized = w.is_minimized().unwrap_or(false);
             let width = w.width().unwrap_or(0);
             let height = w.height().unwrap_or(0);
-            let is_minimized = w.is_minimized().unwrap_or(false);
-
-            if is_minimized
-                || width == 0
-                || height == 0
-                || (title.is_empty() && app_name.is_empty())
-            {
+            if is_minimized || width == 0 || height == 0 {
                 continue;
             }
 
-            // Filter by screen capture area if bounded
+            let x = w.x().unwrap_or(0);
+            let y = w.y().unwrap_or(0);
+
+            // Filter by screen capture area if bounded before reading title/app metadata
             if let Some((sx, sy, sw, sh)) = screen_bounds {
                 if calculate_rect_iou((x, y, width, height), (sx, sy, sw, sh)) <= 0.0 {
                     continue;
                 }
             }
 
+            let title = w.title().unwrap_or_default();
             let label = if !title.is_empty() {
                 Some(title)
             } else {
+                let app_name = w.app_name().unwrap_or_default();
+                if app_name.is_empty() {
+                    continue;
+                }
                 Some(app_name)
             };
 
@@ -347,6 +359,35 @@ pub fn query_system_accessibility_nodes(
     }
 
     nodes
+}
+
+/// Retrieve system accessibility nodes intersecting with the target screen capture area,
+/// optionally scoped to a specific target window handle/ID.
+///
+/// On Windows, traverses the real Windows UI Automation (UIA) control tree with bounded
+/// depth, node count, and time budget, falling back to `xcap` top-level window enumeration
+/// only on UIA error/timeout. On other platforms, uses `xcap` top-level window enumeration.
+pub fn query_system_accessibility_nodes_for_window(
+    screen_bounds: Option<(i32, i32, u32, u32)>,
+    target_window_id: Option<u32>,
+) -> Vec<AccessibilityNode> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_uia::query_windows_uia_nodes(screen_bounds, target_window_id)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        query_xcap_fallback_nodes(screen_bounds, target_window_id)
+    }
+}
+
+/// Retrieve system accessibility nodes intersecting with the target screen capture area.
+///
+/// Delegates to [`query_system_accessibility_nodes_for_window`] with `target_window_id = None`.
+pub fn query_system_accessibility_nodes(
+    screen_bounds: Option<(i32, i32, u32, u32)>,
+) -> Vec<AccessibilityNode> {
+    query_system_accessibility_nodes_for_window(screen_bounds, None)
 }
 
 #[cfg(test)]
@@ -443,5 +484,276 @@ mod tests {
         assert_eq!(elements[2].role.as_deref(), Some("Button"));
         assert_eq!(elements[2].label.as_deref(), Some("Cancel"));
         assert_eq!(elements[2].source.as_deref(), Some("accessibility"));
+    }
+
+    #[test]
+    fn test_is_interactive_roles() {
+        let interactive_roles = [
+            "Button",
+            "button",
+            "Edit",
+            "TextBox",
+            "ComboBox",
+            "CheckBox",
+            "RadioButton",
+            "MenuItem",
+            "Hyperlink",
+            "Link",
+            "TabItem",
+            "SplitButton",
+            "Slider",
+            "Spinner",
+            "ListItem",
+            "TreeItem",
+            "DataItem",
+            "Toggle",
+        ];
+        for role in interactive_roles {
+            let node = AccessibilityNode::new(0, 0, 40, 20, role, None, true);
+            assert!(
+                node.is_interactive(),
+                "expected role '{role}' to be interactive"
+            );
+        }
+
+        let non_interactive_roles = [
+            "Window",
+            "Pane",
+            "Group",
+            "Text",
+            "Image",
+            "ToolBar",
+            "MenuBar",
+            "StatusBar",
+            "TitleBar",
+            "ScrollBar",
+            "Separator",
+            "Custom",
+        ];
+        for role in non_interactive_roles {
+            let node = AccessibilityNode::new(0, 0, 100, 40, role, None, true);
+            assert!(
+                !node.is_interactive(),
+                "expected role '{role}' to be non-interactive"
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_windows_uia_control_type_mapping() {
+        use uiautomation::types::ControlType;
+
+        let interactive_types = [
+            (ControlType::Button, "Button"),
+            (ControlType::Edit, "Edit"),
+            (ControlType::ComboBox, "ComboBox"),
+            (ControlType::CheckBox, "CheckBox"),
+            (ControlType::RadioButton, "RadioButton"),
+            (ControlType::MenuItem, "MenuItem"),
+            (ControlType::Hyperlink, "Hyperlink"),
+            (ControlType::TabItem, "TabItem"),
+            (ControlType::SplitButton, "SplitButton"),
+            (ControlType::Slider, "Slider"),
+            (ControlType::Spinner, "Spinner"),
+            (ControlType::ListItem, "ListItem"),
+            (ControlType::TreeItem, "TreeItem"),
+            (ControlType::DataItem, "DataItem"),
+        ];
+
+        for (control_type, expected_role) in interactive_types {
+            let mapped = windows_uia::map_control_type_to_role(control_type);
+            assert_eq!(mapped, expected_role);
+            let node = AccessibilityNode::new(0, 0, 20, 20, mapped, None, true);
+            assert!(
+                node.is_interactive(),
+                "mapped role '{mapped}' for {control_type:?} should be interactive"
+            );
+        }
+
+        assert_eq!(
+            windows_uia::map_control_type_to_role(ControlType::Window),
+            "Window"
+        );
+        assert_eq!(
+            windows_uia::map_control_type_to_role(ControlType::Pane),
+            "Pane"
+        );
+        assert_eq!(
+            windows_uia::map_control_type_to_role(ControlType::Text),
+            "Text"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_windows_uia_rect_conversion_and_pruning() {
+        // Exact half-open Win32 rect math (no +1 inflation)
+        assert_eq!(
+            windows_uia::rect_edges_to_bounds(10, 20, 110, 70),
+            Some((10, 20, 100, 50))
+        );
+        // Multi-monitor negative coordinates
+        assert_eq!(
+            windows_uia::rect_edges_to_bounds(-1920, -100, -1820, 0),
+            Some((-1920, -100, 100, 100))
+        );
+        // Empty and inverted rects rejected
+        assert_eq!(windows_uia::rect_edges_to_bounds(10, 20, 10, 70), None);
+        assert_eq!(windows_uia::rect_edges_to_bounds(10, 20, 110, 20), None);
+        assert_eq!(windows_uia::rect_edges_to_bounds(50, 20, 10, 70), None);
+
+        // Rect intersection
+        let screen = (0, 0, 1920, 1080);
+        assert!(windows_uia::rects_intersect((100, 100, 50, 30), screen));
+        assert!(windows_uia::rects_intersect((-10, 100, 20, 30), screen));
+        assert!(!windows_uia::rects_intersect((1920, 0, 50, 30), screen));
+        assert!(!windows_uia::rects_intersect((-50, 0, 50, 30), screen));
+        assert!(!windows_uia::rects_intersect((100, 100, 0, 30), screen));
+
+        // Pruning logic
+        assert!(windows_uia::should_prune_element(
+            true,
+            Some((100, 100, 50, 30)),
+            Some(screen)
+        ));
+        assert!(windows_uia::should_prune_element(false, None, Some(screen)));
+        assert!(windows_uia::should_prune_element(
+            false,
+            Some((100, 100, 0, 30)),
+            Some(screen)
+        ));
+        assert!(windows_uia::should_prune_element(
+            false,
+            Some((2000, 100, 50, 30)),
+            Some(screen)
+        ));
+        assert!(!windows_uia::should_prune_element(
+            false,
+            Some((100, 100, 50, 30)),
+            Some(screen)
+        ));
+        assert!(!windows_uia::should_prune_element(
+            false,
+            Some((-500, 100, 50, 30)),
+            None
+        ));
+
+        // Node emission filtering for anonymous structural wrappers
+        assert!(!windows_uia::should_emit_node("Pane", None));
+        assert!(!windows_uia::should_emit_node("Group", None));
+        assert!(!windows_uia::should_emit_node("Custom", None));
+        assert!(windows_uia::should_emit_node("Pane", Some("Toolbar Host")));
+        assert!(windows_uia::should_emit_node("Button", None));
+        assert!(windows_uia::should_emit_node("Window", None));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "Requires a live Windows desktop session with visible windows"]
+    fn test_live_windows_uia_query() {
+        use std::collections::BTreeMap;
+        use std::time::Instant;
+
+        let windows = crate::capture::window::get_window_infos()
+            .expect("failed to enumerate live desktop windows");
+        let candidates: Vec<_> = windows
+            .into_iter()
+            .filter(|w| !w.is_minimized && w.width >= 200 && w.height >= 150)
+            .collect();
+        assert!(
+            !candidates.is_empty(),
+            "expected at least one visible non-minimized desktop window"
+        );
+
+        // Try focused window first, then other visible windows until we find one exposing UIA controls.
+        let mut ordered = candidates;
+        ordered.sort_by_key(|w| (!w.is_focused, std::cmp::Reverse(w.width * w.height)));
+
+        let mut best_result = None;
+        for win in ordered.iter().take(5) {
+            let bounds = Some((win.x, win.y, win.width, win.height));
+            let start = Instant::now();
+            let nodes = query_system_accessibility_nodes_for_window(bounds, Some(win.id));
+            let elapsed = start.elapsed();
+
+            let interactive_count = nodes.iter().filter(|n| n.is_interactive()).count();
+            let non_window_count = nodes.iter().filter(|n| n.role != "Window").count();
+
+            let mut roles: BTreeMap<String, usize> = BTreeMap::new();
+            for n in &nodes {
+                *roles.entry(n.role.clone()).or_insert(0) += 1;
+            }
+
+            println!(
+                "UIA live window '{}' (0x{:08X}): total={} interactive={} non_window={} elapsed_ms={} roles={:?}",
+                win.title,
+                win.id,
+                nodes.len(),
+                interactive_count,
+                non_window_count,
+                elapsed.as_millis(),
+                roles
+            );
+
+            // Even if a specific app triggers the 250ms timeout + xcap fallback, it must never hang.
+            assert!(
+                elapsed.as_millis() < 500,
+                "UIA query (including fallback) for '{}' took too long: {}ms",
+                win.title,
+                elapsed.as_millis()
+            );
+
+            if interactive_count > 0
+                && non_window_count > 0
+                && elapsed.as_millis() < 250
+                && best_result.is_none()
+            {
+                best_result = Some((
+                    win.title.clone(),
+                    nodes.len(),
+                    interactive_count,
+                    elapsed,
+                    roles,
+                ));
+            }
+        }
+
+        let (title, total, interactive, elapsed, roles) = best_result.expect(
+            "expected at least one live desktop window to return interactive UIA controls within 250ms (not just 'Window')",
+        );
+        assert!(total > 1);
+        assert!(interactive > 0);
+        assert!(elapsed.as_millis() < 250);
+        println!(
+            "PASS live Windows UIA: window='{}' total={} interactive={} elapsed={}ms roles={:?}",
+            title,
+            total,
+            interactive,
+            elapsed.as_millis(),
+            roles
+        );
+
+        // Also verify monitor/region-scoped query (`target_window_id = None`) stays bounded.
+        let region_bounds = ordered.first().map(|w| (w.x, w.y, w.width, w.height));
+        let region_start = Instant::now();
+        let region_nodes = query_system_accessibility_nodes(region_bounds);
+        let region_elapsed = region_start.elapsed();
+        let region_interactive = region_nodes.iter().filter(|n| n.is_interactive()).count();
+        println!(
+            "UIA live region (target_window_id=None): total={} interactive={} elapsed_ms={}",
+            region_nodes.len(),
+            region_interactive,
+            region_elapsed.as_millis()
+        );
+        assert!(
+            !region_nodes.is_empty(),
+            "expected non-empty nodes for region-scoped live UIA query"
+        );
+        assert!(
+            region_elapsed.as_millis() < 500,
+            "region-scoped UIA query exceeded 500ms upper bound: {}ms",
+            region_elapsed.as_millis()
+        );
     }
 }

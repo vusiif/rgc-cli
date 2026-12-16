@@ -9,6 +9,30 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Coordinate unit space reported by OS desktop/screen APIs (window origin, cursor position,
+/// monitor bounds, and accessibility bounding rectangles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenCoordSpace {
+    /// OS desktop coordinates are already in physical pixels (e.g. Windows PerMonitorV2, Linux/X11).
+    Physical,
+    /// OS desktop coordinates are in logical points that scale by `screen_scale_factor` into
+    /// physical canvas pixels (e.g. macOS Retina).
+    Logical,
+}
+
+/// Returns the native OS desktop coordinate unit space for the current target platform.
+pub const fn platform_screen_coord_space() -> ScreenCoordSpace {
+    #[cfg(target_os = "macos")]
+    {
+        ScreenCoordSpace::Logical
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ScreenCoordSpace::Physical
+    }
+}
+
 /// Detailed metadata describing the coordinate spaces and transformations applied to an image.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,6 +41,9 @@ pub struct CoordinateSpaceInfo {
     pub screen_origin: (i32, i32),
     /// Display DPI scale factor (e.g. 1.0, 1.25, 1.5, 2.0).
     pub screen_scale_factor: f32,
+    /// Coordinate unit space reported by OS desktop APIs (`"physical"` on Windows/Linux, `"logical"` on macOS).
+    #[serde(default = "platform_screen_coord_space")]
+    pub screen_coord_space: ScreenCoordSpace,
     /// Physical crop offset applied during capture (X, Y) on the screen canvas.
     pub initial_crop_offset: (u32, u32),
     /// Downscale factor applied to image (e.g. 0.5 for half resolution).
@@ -43,6 +70,7 @@ impl CoordinateSpaceInfo {
             (self.canvas_width, self.canvas_height),
             (self.output_width, self.output_height),
         )
+        .with_screen_coord_space(self.screen_coord_space)
     }
 }
 
@@ -51,6 +79,7 @@ impl CoordinateSpaceInfo {
 pub struct CoordinateTransform {
     pub screen_origin: (i32, i32),
     pub screen_scale_factor: f32,
+    pub screen_coord_space: ScreenCoordSpace,
     pub crop_offset: (u32, u32),
     pub image_scale: f64,
     pub diff_crop_offset: (u32, u32),
@@ -60,6 +89,9 @@ pub struct CoordinateTransform {
 
 impl CoordinateTransform {
     /// Create a new CoordinateTransform instance with parameter normalization.
+    ///
+    /// Defaults `screen_coord_space` to [`platform_screen_coord_space()`] while preserving
+    /// `screen_scale_factor` metadata.
     pub fn new(
         screen_origin: (i32, i32),
         screen_scale_factor: f32,
@@ -76,6 +108,7 @@ impl CoordinateTransform {
             } else {
                 1.0
             },
+            screen_coord_space: platform_screen_coord_space(),
             crop_offset,
             image_scale: if image_scale.is_finite() && image_scale > 0.0 {
                 image_scale
@@ -88,6 +121,29 @@ impl CoordinateTransform {
         }
     }
 
+    /// Override the OS screen coordinate space (`Physical` vs `Logical`) on this transform.
+    pub fn with_screen_coord_space(mut self, space: ScreenCoordSpace) -> Self {
+        self.screen_coord_space = space;
+        self
+    }
+
+    /// Effective scale factor from OS screen desktop units to physical canvas pixels.
+    ///
+    /// Returns `1.0` when OS APIs already report physical screen pixels (`ScreenCoordSpace::Physical`),
+    /// and `self.screen_scale_factor as f64` when OS APIs report logical points (`ScreenCoordSpace::Logical`).
+    pub fn screen_coord_scale(&self) -> f64 {
+        match self.screen_coord_space {
+            ScreenCoordSpace::Physical => 1.0,
+            ScreenCoordSpace::Logical => {
+                if self.screen_scale_factor.is_finite() && self.screen_scale_factor > 0.0 {
+                    self.screen_scale_factor as f64
+                } else {
+                    1.0
+                }
+            }
+        }
+    }
+
     /// Construct an identity coordinate transform for a canvas/output of given dimensions.
     pub fn identity(size: (u32, u32)) -> Self {
         Self::new((0, 0), 1.0, (0, 0), 1.0, (0, 0), size, size)
@@ -95,9 +151,9 @@ impl CoordinateTransform {
 
     /// Map from OS screen desktop coordinates to unscaled canvas pixels.
     pub fn screen_to_canvas(&self, screen_x: i32, screen_y: i32) -> (i32, i32) {
-        let rel_x = screen_x.saturating_sub(self.screen_origin.0);
-        let rel_y = screen_y.saturating_sub(self.screen_origin.1);
-        let scale = self.screen_scale_factor as f64;
+        let rel_x = (screen_x as i64) - (self.screen_origin.0 as i64);
+        let rel_y = (screen_y as i64) - (self.screen_origin.1 as i64);
+        let scale = self.screen_coord_scale();
         let cx = (rel_x as f64 * scale).round() as i32 - self.crop_offset.0 as i32;
         let cy = (rel_y as f64 * scale).round() as i32 - self.crop_offset.1 as i32;
         (cx, cy)
@@ -107,7 +163,7 @@ impl CoordinateTransform {
     pub fn canvas_to_screen(&self, canvas_x: i32, canvas_y: i32) -> (i32, i32) {
         let phys_x = canvas_x as f64 + self.crop_offset.0 as f64;
         let phys_y = canvas_y as f64 + self.crop_offset.1 as f64;
-        let scale = self.screen_scale_factor as f64;
+        let scale = self.screen_coord_scale();
         let rel_x = (phys_x / scale).round() as i32;
         let rel_y = (phys_y / scale).round() as i32;
         (self.screen_origin.0 + rel_x, self.screen_origin.1 + rel_y)
@@ -154,6 +210,7 @@ impl CoordinateTransform {
         CoordinateSpaceInfo {
             screen_origin: self.screen_origin,
             screen_scale_factor: self.screen_scale_factor,
+            screen_coord_space: self.screen_coord_space,
             initial_crop_offset: self.crop_offset,
             image_scale: self.image_scale,
             diff_crop_offset: self.diff_crop_offset,
@@ -210,19 +267,33 @@ mod tests {
 
     #[test]
     fn test_dpi_scale_coordinate_transform() {
-        // High-DPI display with scale factor 2.0
-        let transform =
-            CoordinateTransform::new((0, 0), 2.0, (0, 0), 1.0, (0, 0), (3840, 2160), (3840, 2160));
+        // High-DPI logical display (macOS Retina) with scale factor 2.0
+        let logical_transform =
+            CoordinateTransform::new((0, 0), 2.0, (0, 0), 1.0, (0, 0), (3840, 2160), (3840, 2160))
+                .with_screen_coord_space(ScreenCoordSpace::Logical);
 
-        // Screen point (100, 100) scaled by 2.0 -> (200, 200) on physical canvas
-        assert_eq!(transform.screen_to_canvas(100, 100), (200, 200));
-        assert_eq!(transform.screen_to_image(100, 100), (200, 200));
-        assert_eq!(transform.image_to_screen(200, 200), (100, 100));
+        // Screen point (100, 100) logical pts scaled by 2.0 -> (200, 200) on physical canvas
+        assert_eq!(logical_transform.screen_coord_scale(), 2.0);
+        assert_eq!(logical_transform.screen_to_canvas(100, 100), (200, 200));
+        assert_eq!(logical_transform.screen_to_image(100, 100), (200, 200));
+        assert_eq!(logical_transform.image_to_screen(200, 200), (100, 100));
+
+        // High-DPI physical display (Windows PerMonitorV2) with scale factor 1.5
+        let physical_transform =
+            CoordinateTransform::new((0, 0), 1.5, (0, 0), 1.0, (0, 0), (2560, 1440), (2560, 1440))
+                .with_screen_coord_space(ScreenCoordSpace::Physical);
+
+        // Screen point (100, 100) is already in physical pixels -> maps 1:1 without 1.5x double scaling
+        assert_eq!(physical_transform.screen_coord_scale(), 1.0);
+        assert_eq!(physical_transform.screen_scale_factor, 1.5);
+        assert_eq!(physical_transform.screen_to_canvas(100, 100), (100, 100));
+        assert_eq!(physical_transform.screen_to_image(100, 100), (100, 100));
+        assert_eq!(physical_transform.image_to_screen(100, 100), (100, 100));
     }
 
     #[test]
     fn test_coordinate_transform_mixed_dpi_and_offset() {
-        // Secondary monitor placed to the right at (1920, 0), DPI scale 1.25,
+        // Secondary logical monitor placed to the right at (1920, 0), DPI scale 1.25,
         // region crop offset (100, 50), image scale 0.8, no diff crop
         let transform = CoordinateTransform::new(
             (1920, 0),
@@ -232,7 +303,8 @@ mod tests {
             (0, 0),
             (1920, 1080),
             (1536, 864),
-        );
+        )
+        .with_screen_coord_space(ScreenCoordSpace::Logical);
 
         // Screen coordinate (2000, 100):
         // Relative to screen origin -> (80, 100)
@@ -270,21 +342,195 @@ mod tests {
         assert_eq!(transform.screen_to_image(200, 200), (90, 68));
         assert_eq!(transform.image_to_screen(90, 68), (200, 200));
 
-        // Negative screen coordinates (multi-monitor setup with secondary monitor to the left)
-        let neg_transform = CoordinateTransform::new(
+        // Negative screen coordinates under Logical 1.5x (macOS-style secondary monitor to the left)
+        let neg_logical = CoordinateTransform::new(
             (-1920, 100),
             1.5,
-            (12, 48), // client area offset in physical pixels (8px, 32px logical)
+            (12, 48), // client area offset in physical pixels (8pt, 32pt logical)
             1.0,
             (0, 0),
             (1920, 1080),
             (1896, 1020),
-        );
+        )
+        .with_screen_coord_space(ScreenCoordSpace::Logical);
 
         // Client area (0, 0) back to screen:
         // phys_x = 12 / 1.5 = 8 -> -1920 + 8 = -1912
         // phys_y = 48 / 1.5 = 32 -> 100 + 32 = 132
-        assert_eq!(neg_transform.image_to_screen(0, 0), (-1912, 132));
-        assert_eq!(neg_transform.screen_to_image(-1912, 132), (0, 0));
+        assert_eq!(neg_logical.image_to_screen(0, 0), (-1912, 132));
+        assert_eq!(neg_logical.screen_to_image(-1912, 132), (0, 0));
+
+        // Negative screen coordinates under Physical 1.5x (Windows PerMonitorV2 secondary monitor to the left)
+        let neg_physical = CoordinateTransform::new(
+            (-1920, 100),
+            1.5,
+            (12, 48), // client area offset in physical pixels
+            1.0,
+            (0, 0),
+            (1920, 1080),
+            (1896, 1020),
+        )
+        .with_screen_coord_space(ScreenCoordSpace::Physical);
+
+        // Client area (0, 0) back to physical screen: (-1920 + 12, 100 + 48) = (-1908, 148)
+        assert_eq!(neg_physical.image_to_screen(0, 0), (-1908, 148));
+        assert_eq!(neg_physical.screen_to_image(-1908, 148), (0, 0));
+    }
+
+    #[test]
+    fn test_coordinate_space_info_serde_roundtrip_and_backward_compat() {
+        let phys = CoordinateTransform::new(
+            (177, 2),
+            1.5,
+            (12, 48),
+            0.5,
+            (20, 30),
+            (2228, 1417),
+            (500, 400),
+        )
+        .with_screen_coord_space(ScreenCoordSpace::Physical);
+
+        let info = phys.to_info();
+        let json = serde_json::to_string(&info).expect("CoordinateSpaceInfo should serialize");
+        assert!(
+            json.contains("\"screenCoordSpace\":\"physical\""),
+            "Expected screenCoordSpace: physical in JSON, got {json}"
+        );
+
+        let parsed: CoordinateSpaceInfo =
+            serde_json::from_str(&json).expect("CoordinateSpaceInfo should deserialize");
+        assert_eq!(parsed.screen_coord_space, ScreenCoordSpace::Physical);
+        assert_eq!(parsed.to_transform(), phys);
+
+        // Logical roundtrip
+        let logical = phys.with_screen_coord_space(ScreenCoordSpace::Logical);
+        let logical_json = serde_json::to_string(&logical.to_info()).unwrap();
+        assert!(logical_json.contains("\"screenCoordSpace\":\"logical\""));
+        let parsed_logical: CoordinateSpaceInfo = serde_json::from_str(&logical_json).unwrap();
+        assert_eq!(parsed_logical.to_transform(), logical);
+
+        // Backward-compatible deserialization when legacy JSON omits `screenCoordSpace`
+        let legacy_json = r#"{
+            "screenOrigin": [100, 200],
+            "screenScaleFactor": 1.5,
+            "initialCropOffset": [0, 0],
+            "imageScale": 1.0,
+            "diffCropOffset": [0, 0],
+            "canvasWidth": 1920,
+            "canvasHeight": 1080,
+            "outputWidth": 1920,
+            "outputHeight": 1080
+        }"#;
+        let legacy: CoordinateSpaceInfo =
+            serde_json::from_str(legacy_json).expect("Legacy JSON without screenCoordSpace should parse");
+        assert_eq!(legacy.screen_coord_space, platform_screen_coord_space());
+    }
+
+    #[test]
+    fn test_e2e_calibration_physical_150_and_logical_200_combined_transforms() {
+        // 1. Physical @ 1.5x (Windows PerMonitorV2): single window + client-only + scale 0.5 + diff crop
+        let phys_scaled = CoordinateTransform::new(
+            (177, 2),
+            1.5,
+            (12, 48),   // --client-only physical trim offset
+            0.5,        // --scale 0.5
+            (40, 25),   // --crop-changed diff offset in scaled image space
+            (2204, 1357),
+            (400, 300),
+        )
+        .with_screen_coord_space(ScreenCoordSpace::Physical);
+
+        // Sweep points across the output image and verify screen -> image -> screen roundtrip <= 1px
+        for img_y in (0..300).step_by(37) {
+            for img_x in (0..400).step_by(43) {
+                let (sx, sy) = phys_scaled.image_to_screen(img_x, img_y);
+                let (rt_ix, rt_iy) = phys_scaled.screen_to_image(sx, sy);
+                assert_eq!((rt_ix, rt_iy), (img_x as i32, img_y as i32));
+
+                // Also test off-by-1 physical screen points to verify quantization error <= 1px
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let test_sx = sx + dx;
+                    let test_sy = sy + dy;
+                    let (ix, iy) = phys_scaled.screen_to_image(test_sx, test_sy);
+                    if phys_scaled.is_image_coord_visible(ix, iy) {
+                        let (rt_sx, rt_sy) = phys_scaled.image_to_screen(ix as u32, iy as u32);
+                        assert!(
+                            (rt_sx - test_sx).abs() <= 1 && (rt_sy - test_sy).abs() <= 1,
+                            "Physical 1.5x @ 0.5x roundtrip drift > 1px: ({test_sx},{test_sy}) -> ({ix},{iy}) -> ({rt_sx},{rt_sy})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Exact 0px roundtrip when image_scale == 1.0 under Physical @ 1.5x
+        let phys_unscaled = CoordinateTransform::new(
+            (177, 2),
+            1.5,
+            (12, 48),
+            1.0,
+            (40, 25),
+            (2204, 1357),
+            (400, 300),
+        )
+        .with_screen_coord_space(ScreenCoordSpace::Physical);
+
+        for (sx, sy) in [(229, 75), (400, 210), (628, 374)] {
+            let (ix, iy) = phys_unscaled.screen_to_image(sx, sy);
+            assert!(phys_unscaled.is_image_coord_visible(ix, iy));
+            assert_eq!(phys_unscaled.image_to_screen(ix as u32, iy as u32), (sx, sy));
+        }
+
+        // 2. Logical @ 2.0x (macOS Retina): single window + client-only + max-dimension (scale ~0.6) + diff crop
+        let max_dim_scale = 1200.0 / 2000.0; // 0.6
+        let logical_scaled = CoordinateTransform::new(
+            (120, 60),
+            2.0,
+            (16, 64), // client-only trim in physical pixels (8pt, 32pt logical)
+            max_dim_scale,
+            (30, 18), // diff crop offset in scaled image space
+            (2000, 1200),
+            (500, 320),
+        )
+        .with_screen_coord_space(ScreenCoordSpace::Logical);
+
+        for img_y in (0..320).step_by(40) {
+            for img_x in (0..500).step_by(50) {
+                let (sx, sy) = logical_scaled.image_to_screen(img_x, img_y);
+                let (ix, iy) = logical_scaled.screen_to_image(sx, sy);
+                assert!(
+                    (ix - img_x as i32).abs() <= 1 && (iy - img_y as i32).abs() <= 1,
+                    "Logical 2.0x @ 0.6x image roundtrip drift > 1px"
+                );
+                if logical_scaled.is_image_coord_visible(ix, iy) {
+                    let (rt_sx, rt_sy) = logical_scaled.image_to_screen(ix as u32, iy as u32);
+                    assert!(
+                        (rt_sx - sx).abs() <= 1 && (rt_sy - sy).abs() <= 1,
+                        "Logical 2.0x @ 0.6x screen roundtrip drift > 1px: ({sx},{sy}) -> ({ix},{iy}) -> ({rt_sx},{rt_sy})"
+                    );
+                }
+            }
+        }
+
+        // Exact 0px roundtrip when image_scale == 1.0 under Logical @ 2.0x
+        let logical_unscaled = CoordinateTransform::new(
+            (120, 60),
+            2.0,
+            (16, 64),
+            1.0,
+            (30, 18),
+            (2000, 1200),
+            (500, 320),
+        )
+        .with_screen_coord_space(ScreenCoordSpace::Logical);
+
+        for (sx, sy) in [(143, 101), (250, 180), (390, 260)] {
+            let (ix, iy) = logical_unscaled.screen_to_image(sx, sy);
+            assert!(logical_unscaled.is_image_coord_visible(ix, iy));
+            assert_eq!(
+                logical_unscaled.image_to_screen(ix as u32, iy as u32),
+                (sx, sy)
+            );
+        }
     }
 }

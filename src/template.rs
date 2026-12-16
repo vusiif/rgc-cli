@@ -786,6 +786,7 @@ mod tests {
                 origin: (0, 0),
                 capture_method: crate::capture::CaptureMethod::DirectMonitor,
                 warnings: Vec::new(),
+                window_id: None,
             })
         };
 

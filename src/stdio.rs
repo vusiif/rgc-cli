@@ -1034,6 +1034,8 @@ fn execute_stdio_capture<B: StdioBackend>(
         drags,
         around_cursor: params.around_cursor,
         global_cursor_override: None,
+        screen_coord_space_override: None,
+        target_window_id: raw_captured.window_id,
         capture_method: Some(raw_captured.capture_method),
         warnings: raw_captured.warnings,
     };
@@ -1366,6 +1368,7 @@ mod tests {
                 origin: (100, 200),
                 capture_method: capture::CaptureMethod::DirectMonitor,
                 warnings: Vec::new(),
+                window_id: None,
             })
         }
 

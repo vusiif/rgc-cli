@@ -570,6 +570,7 @@ rgc-cli --verify-click 500,300 --verify-timeout 500 --json -o verified.png
 - **坐标原点 `(0, 0)`**: 严格限定为目标显示器（默认为主显示器）的左上角。不支持负数虚拟桌面坐标混淆。
 - **`--coords logical` (默认)**: 用户传入的数值视为逻辑坐标，将根据显示器 `scale_factor`（如 1.25x, 1.5x, 2.0x）进行防溢出四舍五入计算。
 - **`--coords physical`**: 用户传入数值视为原始物理像素，1:1 精确映射，不进行任何 DPI 换算。
+- **端到端 `screenCoordSpace` 坐标校准**: 输出的 `coordinates` 元数据同时提供 `screenScaleFactor`（显示器 DPI）与 `screenCoordSpace`（Windows `PerMonitorV2` / Linux 为 `"physical"`，macOS 为 `"logical"`），确保光标坐标与 Windows UIA `--som --a11y` 控件点击中心点反算回桌面坐标零 DPI 漂移。
 - **安全性保证**: 两种模式均会在调用昂贵的硬件截图前进行严格的边界预校验。
 
 ---

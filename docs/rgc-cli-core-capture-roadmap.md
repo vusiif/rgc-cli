@@ -49,7 +49,7 @@
 
 ## 三、分阶段实施计划
 
-> **当前进度（2026-12-17 真机验收通过）**：**Phase 1、Phase 2、Phase 3 已全部实现并通过 Windows 150% DPI 真机验收**（`cargo test` 218 passed、`cargo clippy --all-targets -- -D warnings` 0 warnings、真机回归 2/2 passed；Antigravity `2228×1417` CLI PNG `fast` 332.77 ms / `balanced` ~325–352 ms & 271.6–362.9 KB 双超 `wgccli` 367.06 ms & 381.6 KB；`--stdio` 常驻直出 Base64 35.5–41.1 ms）。**Phase 4 (P3)** 待后续按需启动。
+> **当前进度（2026-12-17 全阶段真机验收通过）**：**Phase 1、Phase 2、Phase 3、Phase 4 已全部实现并通过 Windows 150% DPI 真机验收**（`cargo test` 228 passed、`cargo clippy --all-targets -- -D warnings` 0 warnings、真机回归与 Windows UIA 测试全绿；Antigravity `2228×1417` CLI PNG `fast` 332.77 ms / `balanced` ~325–352 ms & 271.6–362.9 KB 双超 `wgccli` 367.06 ms & 381.6 KB；`--stdio` 常驻直出 Base64 35.5–41.1 ms；Windows UIA `--som --a11y` 在 Chrome / Antigravity 上 52–53 个 `hybrid` 控件与光标 `drift=(0,0)` 像素级对齐，release 体积 5.43 MB）。
 
 ### Phase 1（P0）：止血与地基修复 — Windows 单窗口极速精准捕获 ✅ 已完成
 **目标**：彻底消灭 3 秒超时与 DPI 裁偏，Windows 单窗口 CLI 耗时降至 **≤ 350 ms**，像素 100% 精准且隔离遮挡。
@@ -99,7 +99,7 @@
 
 ---
 
-### Phase 4（P3）：夯实电脑控制（Computer Use）专属能力 ⏳ 待办
+### Phase 4（P3）：夯实电脑控制（Computer Use）专属能力 ✅ 已完成
 **目标**：完成前三个阶段后，真正拉开与纯截图工具的代差。
 
 1. **T4.1 接入真实 OS 无障碍控件树**

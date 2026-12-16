@@ -1,6 +1,7 @@
 use mouse_position::mouse_position::Mouse;
 
 use crate::api::CursorInfo;
+use crate::coords::{platform_screen_coord_space, CoordinateTransform, ScreenCoordSpace};
 
 /// Retrieve the current global OS desktop coordinates of the mouse cursor.
 /// Returns `None` if the platform or environment cannot query the cursor position.
@@ -11,33 +12,33 @@ pub fn get_global_cursor_position() -> Option<(i32, i32)> {
     }
 }
 
-/// Project global cursor position onto a captured canvas given monitor/window origin,
-/// DPI scale factor, and crop offsets.
-pub fn resolve_cursor_on_canvas(
+/// Project global cursor position onto a captured canvas in an explicit OS screen coordinate space.
+///
+/// Delegates to [`CoordinateTransform::screen_to_canvas`] so cursor projection and image-to-screen
+/// coordinate transforms remain guaranteed consistent across Physical (Windows/Linux PerMonitorV2)
+/// and Logical (macOS Retina) desktop spaces.
+pub fn resolve_cursor_on_canvas_in_space(
     cursor_global: Option<(i32, i32)>,
     origin: (i32, i32),
     scale_factor: f32,
     crop_offset: (u32, u32),
     canvas_size: (u32, u32),
+    coord_space: ScreenCoordSpace,
 ) -> Option<CursorInfo> {
     let (gx, gy) = cursor_global?;
-    let (ox, oy) = origin;
-    let (crop_x, crop_y) = crop_offset;
-    let (cw, ch) = canvas_size;
+    let transform = CoordinateTransform::new(
+        origin,
+        scale_factor,
+        crop_offset,
+        1.0,
+        (0, 0),
+        canvas_size,
+        canvas_size,
+    )
+    .with_screen_coord_space(coord_space);
 
-    let rel_x = gx.saturating_sub(ox);
-    let rel_y = gy.saturating_sub(oy);
-
-    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-        scale_factor as f64
-    } else {
-        1.0
-    };
-
-    let px = (rel_x as f64 * scale).round() as i32 - crop_x as i32;
-    let py = (rel_y as f64 * scale).round() as i32 - crop_y as i32;
-
-    let visible = px >= 0 && px < cw as i32 && py >= 0 && py < ch as i32;
+    let (px, py) = transform.screen_to_canvas(gx, gy);
+    let visible = transform.is_image_coord_visible(px, py);
 
     Some(CursorInfo {
         x: px,
@@ -48,6 +49,25 @@ pub fn resolve_cursor_on_canvas(
         canvas_x: Some(px),
         canvas_y: Some(py),
     })
+}
+
+/// Project global cursor position onto a captured canvas given monitor/window origin,
+/// DPI scale factor, and crop offsets, using the current platform's native OS screen coordinate space.
+pub fn resolve_cursor_on_canvas(
+    cursor_global: Option<(i32, i32)>,
+    origin: (i32, i32),
+    scale_factor: f32,
+    crop_offset: (u32, u32),
+    canvas_size: (u32, u32),
+) -> Option<CursorInfo> {
+    resolve_cursor_on_canvas_in_space(
+        cursor_global,
+        origin,
+        scale_factor,
+        crop_offset,
+        canvas_size,
+        platform_screen_coord_space(),
+    )
 }
 
 #[cfg(test)]
@@ -73,9 +93,16 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_cursor_on_canvas_scaled_and_cropped() {
-        let resolved =
-            resolve_cursor_on_canvas(Some((300, 200)), (100, 100), 1.5, (50, 20), (800, 600));
+    fn test_resolve_cursor_on_canvas_logical_scaled_and_cropped() {
+        // macOS Retina logical screen coordinates: (300 - 100) * 1.5 - 50 = 250, (200 - 100) * 1.5 - 20 = 130
+        let resolved = resolve_cursor_on_canvas_in_space(
+            Some((300, 200)),
+            (100, 100),
+            1.5,
+            (50, 20),
+            (800, 600),
+            ScreenCoordSpace::Logical,
+        );
         assert_eq!(
             resolved,
             Some(CursorInfo {
@@ -86,6 +113,33 @@ mod tests {
                 screen_y: Some(200),
                 canvas_x: Some(250),
                 canvas_y: Some(130),
+            })
+        );
+    }
+
+    #[test]
+    fn test_resolve_cursor_on_canvas_physical_150_dpi() {
+        // Reproduces live Windows 10 150% DPI PerMonitorV2 capture:
+        // Window at physical origin (177, 2) with 2228x1417 physical canvas, cursor at (2401, 793).
+        // Must NOT multiply (2401 - 177) by 1.5 (= 3336, out of bounds); maps 1:1 to (2224, 791).
+        let resolved = resolve_cursor_on_canvas_in_space(
+            Some((2401, 793)),
+            (177, 2),
+            1.5,
+            (0, 0),
+            (2228, 1417),
+            ScreenCoordSpace::Physical,
+        );
+        assert_eq!(
+            resolved,
+            Some(CursorInfo {
+                x: 2224,
+                y: 791,
+                visible: true,
+                screen_x: Some(2401),
+                screen_y: Some(793),
+                canvas_x: Some(2224),
+                canvas_y: Some(791),
             })
         );
     }

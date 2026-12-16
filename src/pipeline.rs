@@ -22,7 +22,9 @@ use crate::action::{self, ClickMarker, DragMarker};
 use crate::api::{ApiError, CursorInfo, ErrorCode, UiElement};
 use crate::capture;
 use crate::cli::{CoordMode, MaskRegion, MaskWindow};
-use crate::coords::{CoordinateSpaceInfo, CoordinateTransform};
+use crate::coords::{
+    platform_screen_coord_space, CoordinateSpaceInfo, CoordinateTransform, ScreenCoordSpace,
+};
 use crate::output;
 use crate::som;
 use crate::transform::{self, DiffResult};
@@ -62,6 +64,10 @@ pub struct PipelineOptions {
     pub around_cursor: Option<u32>,
     /// Optional cursor position override (useful for deterministic tests).
     pub global_cursor_override: Option<(i32, i32)>,
+    /// Optional OS screen coordinate space override (defaults to `platform_screen_coord_space()`).
+    pub screen_coord_space_override: Option<ScreenCoordSpace>,
+    /// Platform window ID / HWND when capturing a specific window (for scoped OS accessibility queries).
+    pub target_window_id: Option<u32>,
     /// Backend capture path used to acquire the raw frame.
     pub capture_method: Option<capture::CaptureMethod>,
     /// Non-fatal warnings emitted during capture (e.g. monitor-crop fallback notice).
@@ -106,6 +112,17 @@ pub struct RecordingFrameOptions {
     pub som_max_elements: usize,
 }
 
+/// Compute the OS screen bounding rectangle `(x, y, width, height)` covered by the captured
+/// canvas in the transform's native OS screen coordinate space (accounting for `crop_offset` and
+/// `screen_coord_scale()` without dividing physical Windows/Linux bounds by display DPI).
+pub fn compute_a11y_screen_bounds(transform: &CoordinateTransform) -> (i32, i32, u32, u32) {
+    let (bounds_x, bounds_y) = transform.canvas_to_screen(0, 0);
+    let scale = transform.screen_coord_scale();
+    let screen_w = (transform.canvas_size.0 as f64 / scale).round().max(0.0) as u32;
+    let screen_h = (transform.canvas_size.1 as f64 / scale).round().max(0.0) as u32;
+    (bounds_x, bounds_y, screen_w, screen_h)
+}
+
 /// Execute the unified capture pipeline on raw captured canvas.
 pub fn execute_image_pipeline(
     raw_image: DynamicImage,
@@ -117,18 +134,22 @@ pub fn execute_image_pipeline(
     let mut canvas_w = raw_image.width();
     let mut canvas_h = raw_image.height();
     let origin = monitor_origin.unwrap_or((0, 0));
+    let screen_coord_space = options
+        .screen_coord_space_override
+        .unwrap_or_else(platform_screen_coord_space);
 
     // Stage 1: Resolve mouse cursor on unscaled raw canvas
     let global_cursor = options
         .global_cursor_override
         .or_else(capture::get_global_cursor_position);
 
-    let raw_canvas_cursor = capture::resolve_cursor_on_canvas(
+    let raw_canvas_cursor = capture::resolve_cursor_on_canvas_in_space(
         global_cursor,
         origin,
         scale_factor,
         crop_offset,
         (canvas_w, canvas_h),
+        screen_coord_space,
     );
 
     let mut rgba = raw_image.into_rgba8();
@@ -321,7 +342,8 @@ pub fn execute_image_pipeline(
         diff_crop_offset,
         (canvas_w, canvas_h),
         (rgba.width(), rgba.height()),
-    );
+    )
+    .with_screen_coord_space(screen_coord_space);
 
     // Stage 8: Set-of-Mark (SoM) UI element detection, accessibility fusion & overlay
     let detected_elements = if options.som {
@@ -346,20 +368,16 @@ pub fn execute_image_pipeline(
             let a11y_nodes = if let Some(ref override_nodes) = options.a11y_nodes_override {
                 override_nodes.clone()
             } else {
-                let scale = if transform.screen_scale_factor.is_finite()
-                    && transform.screen_scale_factor > 0.0
-                {
-                    transform.screen_scale_factor as f64
-                } else {
-                    1.0
-                };
-                let (screen_w, screen_h) = (
-                    (canvas_w as f64 / scale).round() as u32,
-                    (canvas_h as f64 / scale).round() as u32,
+                let a11y_screen_bounds = compute_a11y_screen_bounds(&transform);
+                log::debug!(
+                    "Querying OS accessibility nodes for bounds={:?}, target_window_id={:?}",
+                    a11y_screen_bounds,
+                    options.target_window_id
                 );
-                crate::accessibility::query_system_accessibility_nodes(Some((
-                    origin.0, origin.1, screen_w, screen_h,
-                )))
+                crate::accessibility::query_system_accessibility_nodes_for_window(
+                    Some(a11y_screen_bounds),
+                    options.target_window_id,
+                )
             };
 
             crate::accessibility::fuse_accessibility_and_vision(
@@ -860,5 +878,255 @@ mod tests {
         assert_eq!(pre.width(), 100);
         assert_eq!(pre.height(), 100);
         assert_eq!(pre.to_rgba8().get_pixel(25, 0), &image::Rgba([10, 20, 30, 255]));
+    }
+
+    #[test]
+    fn test_compute_a11y_screen_bounds_physical_vs_logical() {
+        // Windows 150% DPI PerMonitorV2: physical origin + physical crop_offset + physical canvas
+        let phys_tf = CoordinateTransform::new(
+            (177, 2),
+            1.5,
+            (12, 48),
+            0.5,
+            (0, 0),
+            (2204, 1357),
+            (1102, 679),
+        )
+        .with_screen_coord_space(ScreenCoordSpace::Physical);
+
+        // Must NOT divide canvas (2204x1357) by 1.5; origin shifts by physical crop_offset (12, 48)
+        assert_eq!(
+            compute_a11y_screen_bounds(&phys_tf),
+            (189, 50, 2204, 1357)
+        );
+
+        // macOS Retina 200% DPI: logical origin + physical crop_offset (16, 64) = (8, 32) logical
+        let logical_tf = CoordinateTransform::new(
+            (100, 50),
+            2.0,
+            (16, 64),
+            0.5,
+            (0, 0),
+            (1600, 1000),
+            (800, 500),
+        )
+        .with_screen_coord_space(ScreenCoordSpace::Logical);
+
+        assert_eq!(
+            compute_a11y_screen_bounds(&logical_tf),
+            (108, 82, 800, 500)
+        );
+    }
+
+    #[test]
+    fn test_pipeline_e2e_cursor_physical_150_dpi_repro() {
+        // Exact live Windows 10 150% DPI regression case:
+        // Window at screenOrigin=(177, 2), physical size 2228x1417, cursor at (2401, 793).
+        let raw = DynamicImage::new_rgba8(2228, 1417);
+        let options = PipelineOptions {
+            global_cursor_override: Some((2401, 793)),
+            screen_coord_space_override: Some(ScreenCoordSpace::Physical),
+            ..Default::default()
+        };
+
+        let res = execute_image_pipeline(raw, 1.5, (0, 0), Some((177, 2)), &options)
+            .expect("Pipeline should succeed");
+
+        assert_eq!(res.coordinates.screen_coord_space, ScreenCoordSpace::Physical);
+        assert_eq!(res.coordinates.screen_scale_factor, 1.5);
+
+        let cursor = res.cursor.expect("Cursor info should be present");
+        assert_eq!(cursor.x, 2224);
+        assert_eq!(cursor.y, 791);
+        assert_eq!(cursor.canvas_x, Some(2224));
+        assert_eq!(cursor.canvas_y, Some(791));
+        assert_eq!(cursor.screen_x, Some(2401));
+        assert_eq!(cursor.screen_y, Some(793));
+        assert!(cursor.visible);
+        assert_eq!(res.transform.image_to_screen(2224, 791), (2401, 793));
+    }
+
+    #[test]
+    fn test_pipeline_e2e_calibration_client_only_scale_diff_crop_physical_and_logical() {
+        // Build a 600x400 raw canvas + reference with a 120x80 changed region so diff_crop_offset > 0
+        let make_pair = |w: u32, h: u32| {
+            let base = RgbaImage::from_pixel(w, h, image::Rgba([20, 20, 20, 255]));
+            let mut curr = base.clone();
+            // After 0.5x scale (300x200), this 120x80 patch at (240..360, 160..240) becomes (120..180, 80..120)
+            for y in 160..240 {
+                for x in 240..360 {
+                    curr.put_pixel(x, y, image::Rgba([240, 240, 240, 255]));
+                }
+            }
+            let ref_scaled = output::apply_image_transforms(
+                DynamicImage::ImageRgba8(base),
+                Some(0.5),
+                None,
+            );
+            (DynamicImage::ImageRgba8(curr), ref_scaled)
+        };
+
+        // 1) Physical @ 1.5x (Windows PerMonitorV2): client-only crop_offset (12, 48) + scale 0.5 + crop_changed
+        let (curr_p, ref_p) = make_pair(600, 400);
+        let phys_opts = PipelineOptions {
+            scale: Some(0.5),
+            diff_ref: Some(ref_p),
+            diff_threshold: 10,
+            crop_changed: true,
+            global_cursor_override: Some((489, 250)), // origin (177,2) + crop (12,48) + canvas (300,200)
+            screen_coord_space_override: Some(ScreenCoordSpace::Physical),
+            target_window_id: Some(0x000B_0CAC),
+            ..Default::default()
+        };
+        let phys_res = execute_image_pipeline(curr_p, 1.5, (12, 48), Some((177, 2)), &phys_opts)
+            .expect("Physical E2E pipeline should succeed");
+
+        assert_eq!(
+            phys_res.coordinates.screen_coord_space,
+            ScreenCoordSpace::Physical
+        );
+        assert_eq!(phys_res.coordinates.initial_crop_offset, (12, 48));
+        assert!(phys_res.coordinates.diff_crop_offset.0 > 0);
+        assert!(phys_res.coordinates.diff_crop_offset.1 > 0);
+
+        let phys_cursor = phys_res.cursor.expect("Cursor should be present");
+        assert!(phys_cursor.visible);
+        assert_eq!(phys_cursor.canvas_x, Some(300));
+        assert_eq!(phys_cursor.canvas_y, Some(200));
+        let (rt_sx, rt_sy) = phys_res
+            .transform
+            .image_to_screen(phys_cursor.x as u32, phys_cursor.y as u32);
+        assert!(
+            (rt_sx - 489).abs() <= 1 && (rt_sy - 250).abs() <= 1,
+            "Physical E2E cursor roundtrip drift > 1px: got ({rt_sx}, {rt_sy})"
+        );
+
+        // Verify coordinate info roundtrip via serde preserves Physical mode
+        let rt_tf = phys_res.coordinates.to_transform();
+        assert_eq!(rt_tf, phys_res.transform);
+
+        // 2) Logical @ 2.0x (macOS Retina): client-only crop_offset (16, 64) + max_dimension 300 (scale 0.5) + crop_changed
+        let (curr_l, ref_l) = make_pair(600, 400);
+        let logical_opts = PipelineOptions {
+            max_dimension: Some(300),
+            diff_ref: Some(ref_l),
+            diff_threshold: 10,
+            crop_changed: true,
+            // Logical screen point mapping to canvas (300, 200):
+            // origin (100, 50) + (300 + 16) / 2.0 = 258, 50 + (200 + 64) / 2.0 = 182
+            global_cursor_override: Some((258, 182)),
+            screen_coord_space_override: Some(ScreenCoordSpace::Logical),
+            ..Default::default()
+        };
+        let logical_res =
+            execute_image_pipeline(curr_l, 2.0, (16, 64), Some((100, 50)), &logical_opts)
+                .expect("Logical E2E pipeline should succeed");
+
+        assert_eq!(
+            logical_res.coordinates.screen_coord_space,
+            ScreenCoordSpace::Logical
+        );
+        assert!(logical_res.coordinates.diff_crop_offset.0 > 0);
+        let logical_cursor = logical_res.cursor.expect("Cursor should be present");
+        assert!(logical_cursor.visible);
+        assert_eq!(logical_cursor.canvas_x, Some(300));
+        assert_eq!(logical_cursor.canvas_y, Some(200));
+        let (l_rt_sx, l_rt_sy) = logical_res
+            .transform
+            .image_to_screen(logical_cursor.x as u32, logical_cursor.y as u32);
+        assert!(
+            (l_rt_sx - 258).abs() <= 1 && (l_rt_sy - 182).abs() <= 1,
+            "Logical E2E cursor roundtrip drift > 1px: got ({l_rt_sx}, {l_rt_sy})"
+        );
+    }
+
+    #[test]
+    fn test_pipeline_som_accessibility_fusion_physical_150_dpi_zero_drift() {
+        // Simulate a Windows 10 150% DPI PerMonitorV2 window at origin (177, 2) with client-only
+        // trim (12, 48), canvas 600x400, containing a high-contrast button at canvas (100, 80, 120, 40).
+        // Physical screen coordinates of that button are:
+        // x = 177 + 12 + 100 = 289, y = 2 + 48 + 80 = 130, w = 120, h = 40 -> center = (349, 150).
+        let mut rgba = RgbaImage::from_pixel(600, 400, image::Rgba([24, 24, 24, 255]));
+        for y in 80..120 {
+            for x in 100..220 {
+                rgba.put_pixel(x, y, image::Rgba([230, 230, 230, 255]));
+            }
+        }
+
+        // Physical UIA nodes: one matching the visible button, one missed by vision (injected)
+        let uia_nodes = vec![
+            crate::accessibility::AccessibilityNode::new(
+                289,
+                130,
+                120,
+                40,
+                "Button",
+                Some("Save".to_string()),
+                true,
+            ),
+            crate::accessibility::AccessibilityNode::new(
+                489, // canvas x = 300
+                250, // canvas y = 200
+                100,
+                36,
+                "Button",
+                Some("Cancel".to_string()),
+                true,
+            ),
+        ];
+
+        let options = PipelineOptions {
+            som: true,
+            som_threshold: 15,
+            som_max_elements: 50,
+            accessibility: true,
+            a11y_nodes_override: Some(uia_nodes),
+            screen_coord_space_override: Some(ScreenCoordSpace::Physical),
+            target_window_id: Some(0x000B_0CAC),
+            ..Default::default()
+        };
+
+        let res = execute_image_pipeline(
+            DynamicImage::ImageRgba8(rgba),
+            1.5,
+            (12, 48),
+            Some((177, 2)),
+            &options,
+        )
+        .expect("Physical 1.5x SoM + a11y fusion should succeed");
+
+        let elems = res.elements.expect("SoM elements should be present");
+
+        // 1. Vision-detected "Save" button fused with physical UIA rect (not shifted by 1.5x)
+        let save = elems
+            .iter()
+            .find(|e| e.label.as_deref() == Some("Save"))
+            .expect("Save button should be fused");
+        assert_eq!(save.role.as_deref(), Some("Button"));
+        assert_eq!(save.source.as_deref(), Some("hybrid"));
+        // Verify projected screen center matches physical center (349, 150) within vision bbox precision
+        assert_eq!(
+            res.transform.image_to_screen(save.center_x, save.center_y),
+            (save.screen_center_x.unwrap(), save.screen_center_y.unwrap())
+        );
+        assert!(
+            (save.screen_center_x.unwrap() - 349).abs() <= 2
+                && (save.screen_center_y.unwrap() - 150).abs() <= 2,
+            "Fused Save button screen center drifted: ({:?}, {:?}) vs expected (349, 150)",
+            save.screen_center_x,
+            save.screen_center_y
+        );
+
+        // 2. Accessibility-injected "Cancel" button at physical (489, 250, 100, 36) -> exact 0px drift!
+        let cancel = elems
+            .iter()
+            .find(|e| e.label.as_deref() == Some("Cancel"))
+            .expect("Cancel button should be injected from UIA");
+        assert_eq!(cancel.source.as_deref(), Some("accessibility"));
+        assert_eq!((cancel.x, cancel.y, cancel.width, cancel.height), (300, 200, 100, 36));
+        assert_eq!(cancel.screen_x, Some(489));
+        assert_eq!(cancel.screen_y, Some(250));
+        assert_eq!(cancel.screen_center_x, Some(539)); // 489 + 50
+        assert_eq!(cancel.screen_center_y, Some(268)); // 250 + 18
     }
 }

@@ -574,6 +574,7 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
         mask_windows: privacy_policy.mask_windows,
         exclude_windows: privacy_policy.exclude_windows,
         allow_missing_mask: privacy_policy.allow_missing_mask,
+        target_window_id: c.window_id,
         ..Default::default()
     };
 
@@ -723,6 +724,7 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
             pipeline_res.transform.canvas_size,
             (output_img.width(), output_img.height()),
         )
+        .with_screen_coord_space(pipeline_res.transform.screen_coord_space)
     } else {
         pipeline_res.transform
     };
@@ -983,9 +985,11 @@ mod tests {
             diff_crop_offset,
             base_transform.canvas_size,
             output_size,
-        );
+        )
+        .with_screen_coord_space(base_transform.screen_coord_space);
 
         let info = final_transform.to_info();
+        assert_eq!(info.screen_coord_space, base_transform.screen_coord_space);
         assert_eq!(info.diff_crop_offset, (492, 292));
         assert_eq!(info.output_width, 116);
         assert_eq!(info.output_height, 66);

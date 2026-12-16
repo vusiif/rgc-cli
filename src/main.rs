@@ -654,6 +654,8 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
         clicks,
         drags,
         global_cursor_override: None,
+        screen_coord_space_override: None,
+        target_window_id: raw_captured.window_id,
         around_cursor: args.around_cursor,
         capture_method: Some(raw_captured.capture_method),
         warnings: raw_captured.warnings,
@@ -1181,6 +1183,7 @@ fn capture_and_sanitize_target(args: &Cli) -> Result<image::DynamicImage, ApiErr
         scale: args.scale,
         max_dimension: args.max_dimension,
         around_cursor: args.around_cursor,
+        target_window_id: captured.window_id,
         ..Default::default()
     };
     let res = pipeline::execute_image_pipeline(

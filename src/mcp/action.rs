@@ -175,6 +175,7 @@ fn capture_single_target(
         exclude_windows: privacy_policy.exclude_windows,
         allow_missing_mask: privacy_policy.allow_missing_mask,
         coords_mode: CoordMode::Logical,
+        target_window_id: captured.window_id,
         ..Default::default()
     };
 
