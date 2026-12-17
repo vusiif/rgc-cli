@@ -28,10 +28,195 @@ use output::{
     RecordResultJson,
 };
 use std::fs;
-use std::path::PathBuf;
+use std::io::{Seek, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
+
+const MAX_CLI_IMAGE_DIMENSION: u32 = 16_384;
+const MAX_CLI_IMAGE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_RECORDING_FRAMES: u32 = 900;
+const MAX_RECORDING_BYTES: u64 = 100 * 1024 * 1024;
+
+static RECORDING_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Safely open and decode an image from disk with decompression-bomb protection limits.
+fn open_bounded_image(path: &Path) -> Result<DynamicImage, String> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_CLI_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_CLI_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_CLI_IMAGE_ALLOC_BYTES);
+
+    let mut reader = image::ImageReader::open(path).map_err(|e| e.to_string())?;
+    reader.limits(limits);
+    let img = reader.decode().map_err(|e| e.to_string())?;
+    if img.width() > MAX_CLI_IMAGE_DIMENSION || img.height() > MAX_CLI_IMAGE_DIMENSION {
+        return Err(format!(
+            "Image dimensions ({}x{}) exceed maximum allowed size ({}x{})",
+            img.width(),
+            img.height(),
+            MAX_CLI_IMAGE_DIMENSION,
+            MAX_CLI_IMAGE_DIMENSION
+        ));
+    }
+    Ok(img)
+}
+
+fn has_privacy_rules(args: &Cli) -> bool {
+    !args.mask.is_empty() || !args.mask_window.is_empty() || !args.exclude_window.is_empty()
+}
+
+/// Sanitize a captured frame with configured privacy masks/excludes before wait-loop diffing,
+/// template matching, or click verification so masked regions cannot leak via side channels.
+fn sanitize_captured_for_wait(
+    args: &Cli,
+    mut captured: capture::UnifiedCaptured,
+) -> Result<capture::UnifiedCaptured, ApiError> {
+    if !has_privacy_rules(args) {
+        return Ok(captured);
+    }
+
+    let policy = config::PrivacyPolicy {
+        mask_windows: args.mask_window.clone(),
+        exclude_windows: args.exclude_window.clone(),
+        mask_regions: args.mask.clone(),
+        allow_missing_mask: args.allow_missing_mask,
+    };
+    captured.image = pipeline::sanitize_raw_frame(
+        captured.image,
+        captured.scale_factor,
+        captured.crop_offset,
+        Some(captured.origin),
+        args.coords,
+        &policy,
+    )?;
+    Ok(captured)
+}
+
+fn capture_target_for_wait(args: &Cli) -> Result<capture::UnifiedCaptured, ApiError> {
+    let captured = capture_target(args)?;
+    sanitize_captured_for_wait(args, captured)
+}
+
+struct BoundedFileWriter {
+    inner: std::io::BufWriter<fs::File>,
+    pos: u64,
+    max_bytes: u64,
+}
+
+impl BoundedFileWriter {
+    fn new(file: fs::File, max_bytes: u64) -> Self {
+        Self {
+            inner: std::io::BufWriter::with_capacity(128 * 1024, file),
+            pos: 0,
+            max_bytes,
+        }
+    }
+}
+
+impl Write for BoundedFileWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next_pos = self.pos.saturating_add(buf.len() as u64);
+        if next_pos > self.max_bytes {
+            return Err(std::io::Error::other(format!(
+                "Recording size exceeded maximum allowed limit ({} MB)",
+                self.max_bytes / (1024 * 1024)
+            )));
+        }
+        let written = self.inner.write(buf)?;
+        self.pos = self.pos.saturating_add(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl Seek for BoundedFileWriter {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        let new_pos = self.inner.seek(pos)?;
+        self.pos = new_pos;
+        Ok(new_pos)
+    }
+}
+
+struct TempFileCleanup(Option<PathBuf>);
+
+impl TempFileCleanup {
+    fn new() -> Self {
+        Self(None)
+    }
+
+    fn arm(&mut self, path: PathBuf) {
+        self.0 = Some(path);
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn create_recording_temp_file(dest_path: &Path) -> Result<(PathBuf, fs::File), ApiError> {
+    let parent = match dest_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !parent.exists() {
+        fs::create_dir_all(parent).map_err(|e| {
+            ApiError::new(
+                ErrorCode::SaveFailed,
+                format!(
+                    "Failed to create output directory '{}': {e}",
+                    parent.display()
+                ),
+            )
+        })?;
+    }
+
+    for _ in 0..100 {
+        let seq = RECORDING_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ts = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let temp_path = parent.join(format!(
+            ".tmp_rgc_rec_{}_{}_{}.tmp",
+            std::process::id(),
+            ts,
+            seq
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(ApiError::new(
+                    ErrorCode::SaveFailed,
+                    format!(
+                        "Failed to create temporary recording file '{}': {e}",
+                        temp_path.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    Err(ApiError::new(
+        ErrorCode::SaveFailed,
+        "Failed to allocate a unique temporary recording file after 100 attempts",
+    ))
+}
 
 fn main() -> ExitCode {
     let args = Cli::parse();
@@ -110,21 +295,28 @@ fn capture_target(args: &Cli) -> Result<capture::UnifiedCaptured, ApiError> {
 }
 
 fn run(mut args: Cli) -> Result<(), ApiError> {
-    // Load configuration file if present
-    if let Some(ref config_path) = args.config {
-        let cfg = config::RgcConfig::load_explicit(config_path).map_err(|e| {
+    // Load configuration file if present and always lock ACTIVE_CONFIG once at boot
+    let cfg = if let Some(ref config_path) = args.config {
+        config::RgcConfig::load_explicit(config_path).map_err(|e| {
             ApiError::new(ErrorCode::BadArgs, e)
                 .with_stage("config_load")
                 .with_suggestion(
                     "Verify that the path passed to --config exists and contains valid TOML.",
                 )
-        })?;
-        config::set_active_config(cfg.clone());
-        apply_config_to_cli(&mut args, &cfg);
-    } else if let Some(cfg) = config::RgcConfig::load(None) {
-        config::set_active_config(cfg.clone());
-        apply_config_to_cli(&mut args, &cfg);
-    }
+        })?
+    } else {
+        config::RgcConfig::load_checked(None)
+            .map_err(|e| {
+                ApiError::new(ErrorCode::BadArgs, e)
+                    .with_stage("config_load")
+                    .with_suggestion(
+                        "Fix the invalid TOML syntax or privacy rules in your rgc.toml configuration file.",
+                    )
+            })?
+            .unwrap_or_default()
+    };
+    config::set_active_config(cfg.clone());
+    apply_config_to_cli(&mut args, &cfg);
 
     // 0. Handle shell completions generation
     if let Some(shell) = args.completions {
@@ -371,9 +563,9 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
             }
         }
 
-        let baseline = capture_target(&args)?;
+        let baseline = capture_target_for_wait(&args)?;
         sleep(Duration::from_millis(args.verify_timeout));
-        let follow_up = capture_target(&args)?;
+        let follow_up = capture_target_for_wait(&args)?;
 
         let verification = action::verify_action_change(
             &baseline.image,
@@ -421,7 +613,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
     } else if let Some(ref tpl_path) = args.wait_template {
         let timeout = Duration::from_millis(args.wait_timeout);
         let interval = Duration::from_millis(args.wait_interval.max(10));
-        let tpl_img = image::open(tpl_path).map_err(|e| {
+        let tpl_img = open_bounded_image(tpl_path).map_err(|e| {
             ApiError::new(
                 ErrorCode::BadArgs,
                 format!(
@@ -447,7 +639,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
         }
 
         let (captured, matches) = template::wait_for_template_matches(
-            || capture_target(&args),
+            || capture_target_for_wait(&args),
             &tpl_img,
             args.template_threshold,
             args.template_max_matches,
@@ -482,7 +674,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
         }
 
         let (captured, stabilized) = capture::wait_for_visual_stability(
-            || capture_target(&args),
+            || capture_target_for_wait(&args),
             args.diff_threshold,
             stable_duration,
             timeout,
@@ -516,7 +708,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
         }
 
         let (captured, detected_change) = capture::wait_for_visual_change(
-            || capture_target(&args),
+            || capture_target_for_wait(&args),
             args.diff_threshold,
             timeout,
             interval,
@@ -582,7 +774,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
         };
 
     let diff_ref = if let Some(ref diff_path) = args.diff_with {
-        let ref_image = image::open(diff_path).map_err(|e| {
+        let ref_image = open_bounded_image(diff_path).map_err(|e| {
             ApiError::new(
                 ErrorCode::BadArgs,
                 format!(
@@ -599,7 +791,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
     };
 
     let template_match = if let Some(ref tpl_path) = args.find_template {
-        let tpl_img = image::open(tpl_path).map_err(|e| {
+        let tpl_img = open_bounded_image(tpl_path).map_err(|e| {
             ApiError::new(
                 ErrorCode::BadArgs,
                 format!(
@@ -638,7 +830,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
         max_dimension: args.max_dimension,
         diff_ref,
         diff_ref_arc: None,
-        retain_pre_diff_image: false,
+        retain_pre_diff_image: args.tile_diff,
         diff_threshold: args.diff_threshold,
         crop_changed: args.crop_changed,
         highlight_diff: args.highlight_diff,
@@ -670,6 +862,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
     )?;
 
     let dynamic_image = pipeline_result.image;
+    let pre_diff_image = pipeline_result.pre_diff_image;
     let cursor_info = pipeline_result.cursor;
     let diff_result = pipeline_result.diff;
     let detected_elements = pipeline_result.elements;
@@ -688,8 +881,9 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
 
     let tile_diff_result = if args.tile_diff {
         diff_ref_for_tiles.as_ref().map(|ref_image| {
+            let tile_source = pre_diff_image.as_ref().unwrap_or(&dynamic_image);
             crate::transform::calculate_tile_diff(
-                &dynamic_image,
+                tile_source,
                 ref_image,
                 args.diff_threshold,
                 args.tile_size,
@@ -904,11 +1098,16 @@ fn run_recording(
     enum RecordTarget {
         Directory(PathBuf),
         Animation {
-            path: PathBuf,
-            stream: output::RecordingStreamEncoder<std::io::BufWriter<std::fs::File>>,
+            dest_path: PathBuf,
+            temp_path: PathBuf,
+            stream: Box<output::RecordingStreamEncoder<BoundedFileWriter>>,
             is_webp: bool,
         },
     }
+
+    // Declared BEFORE `record_target` so on any error path `record_target` (owning the encoder and
+    // file handle) is dropped first, closing the OS handle before `temp_guard` deletes the temp file.
+    let mut temp_guard = TempFileCleanup::new();
 
     let mut record_target = match destination {
         OutputDestination::Directory(ref dir) => {
@@ -922,22 +1121,38 @@ fn run_recording(
             }
             RecordTarget::Directory(dir.clone())
         }
-        OutputDestination::File(p) => {
-            let is_webp = p
+        OutputDestination::File(dest_path) => {
+            let is_webp = dest_path
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .map(|ext| ext.eq_ignore_ascii_case("webp"))
                 .unwrap_or(args.format == Some(ImageFormat::Webp));
-            let stream =
-                output::RecordingStreamEncoder::create_file(&p, fps, is_webp).map_err(|e| {
-                    ApiError::new(
-                        ErrorCode::SaveFailed,
-                        format!("Failed to initialize streaming recording encoder: {e}"),
-                    )
-                })?;
+            let (temp_path, file) = create_recording_temp_file(&dest_path)?;
+            temp_guard.arm(temp_path.clone());
+            let writer = BoundedFileWriter::new(file, MAX_RECORDING_BYTES);
+            let stream = if is_webp {
+                output::RecordingStreamEncoder::Webp(
+                    output::WebpStreamEncoder::new(writer, fps).map_err(|e| {
+                        ApiError::new(
+                            ErrorCode::SaveFailed,
+                            format!("Failed to initialize streaming WebP encoder: {e}"),
+                        )
+                    })?,
+                )
+            } else {
+                output::RecordingStreamEncoder::Gif(
+                    output::GifStreamEncoder::new(writer, fps).map_err(|e| {
+                        ApiError::new(
+                            ErrorCode::SaveFailed,
+                            format!("Failed to initialize streaming GIF encoder: {e}"),
+                        )
+                    })?,
+                )
+            };
             RecordTarget::Animation {
-                path: p,
-                stream,
+                dest_path,
+                temp_path,
+                stream: Box::new(stream),
                 is_webp,
             }
         }
@@ -947,18 +1162,34 @@ fn run_recording(
             } else {
                 ImageFormat::Gif
             };
-            let path = PathBuf::from(output::generate_default_filename(format));
+            let dest_path = PathBuf::from(output::generate_default_filename(format));
             let is_webp = format == ImageFormat::Webp;
-            let stream =
-                output::RecordingStreamEncoder::create_file(&path, fps, is_webp).map_err(|e| {
-                    ApiError::new(
-                        ErrorCode::SaveFailed,
-                        format!("Failed to initialize streaming recording encoder: {e}"),
-                    )
-                })?;
+            let (temp_path, file) = create_recording_temp_file(&dest_path)?;
+            temp_guard.arm(temp_path.clone());
+            let writer = BoundedFileWriter::new(file, MAX_RECORDING_BYTES);
+            let stream = if is_webp {
+                output::RecordingStreamEncoder::Webp(
+                    output::WebpStreamEncoder::new(writer, fps).map_err(|e| {
+                        ApiError::new(
+                            ErrorCode::SaveFailed,
+                            format!("Failed to initialize streaming WebP encoder: {e}"),
+                        )
+                    })?,
+                )
+            } else {
+                output::RecordingStreamEncoder::Gif(
+                    output::GifStreamEncoder::new(writer, fps).map_err(|e| {
+                        ApiError::new(
+                            ErrorCode::SaveFailed,
+                            format!("Failed to initialize streaming GIF encoder: {e}"),
+                        )
+                    })?,
+                )
+            };
             RecordTarget::Animation {
-                path,
-                stream,
+                dest_path,
+                temp_path,
+                stream: Box::new(stream),
                 is_webp,
             }
         }
@@ -983,9 +1214,10 @@ fn run_recording(
     };
 
     let mut frame_count = 0u32;
+    let mut total_dir_bytes = 0u64;
     let mut stream_dims = (0u32, 0u32);
 
-    while start_time.elapsed() < total_duration {
+    while start_time.elapsed() < total_duration && frame_count < MAX_RECORDING_FRAMES {
         let frame_start = Instant::now();
         let raw = capture_target_with_cache(args, true)?;
 
@@ -1014,14 +1246,34 @@ fn run_recording(
             RecordTarget::Directory(ref dir) => {
                 let filename = format!("frame_{:04}.png", frame_count);
                 let frame_path = dir.join(filename);
-                output::save_image_with_options(
+                let saved_frame = output::save_image_with_options(
                     &DynamicImage::ImageRgba8(rgba),
                     &OutputDestination::File(frame_path),
                     ImageFormat::Png,
                     None,
                     args.png_compression,
                 )?;
+                if let Ok(meta) = fs::metadata(&saved_frame) {
+                    total_dir_bytes = total_dir_bytes.saturating_add(meta.len());
+                    if total_dir_bytes > MAX_RECORDING_BYTES {
+                        return Err(ApiError::new(
+                            ErrorCode::SaveFailed,
+                            format!(
+                                "Recorded frame sequence exceeded maximum allowed size ({} MB)",
+                                MAX_RECORDING_BYTES / (1024 * 1024)
+                            ),
+                        ));
+                    }
+                }
             }
+        }
+
+        if frame_count >= MAX_RECORDING_FRAMES {
+            log::warn!(
+                "Recording reached maximum frame limit ({}); stopping capture.",
+                MAX_RECORDING_FRAMES
+            );
+            break;
         }
 
         let elapsed = frame_start.elapsed();
@@ -1039,7 +1291,8 @@ fn run_recording(
 
     let (saved_path_buf, file_size_bytes) = match record_target {
         RecordTarget::Animation {
-            path,
+            dest_path,
+            temp_path,
             mut stream,
             is_webp,
         } => {
@@ -1049,16 +1302,56 @@ fn run_recording(
                     format!("Failed to finalize recording stream: {e}"),
                 )
             })?;
-            let size = fs::metadata(&path).ok().map(|m| m.len());
+            // Explicitly drop encoder & underlying file handle BEFORE reading metadata or renaming
+            // so GIF trailers are flushed and Windows does not reject rename/remove on open handles.
+            drop(stream);
+
+            let size = fs::metadata(&temp_path)
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::SaveFailed,
+                        format!(
+                            "Failed to read finalized recording metadata '{}': {e}",
+                            temp_path.display()
+                        ),
+                    )
+                })?
+                .len();
+
+            if size > MAX_RECORDING_BYTES {
+                return Err(ApiError::new(
+                    ErrorCode::SaveFailed,
+                    format!(
+                        "Recorded animation size ({} MB) exceeds maximum allowed limit ({} MB). Reduce duration or FPS.",
+                        size / (1024 * 1024),
+                        MAX_RECORDING_BYTES / (1024 * 1024)
+                    ),
+                ));
+            }
+
+            if let Err(_rename_err) = fs::rename(&temp_path, &dest_path) {
+                fs::copy(&temp_path, &dest_path).map_err(|copy_err| {
+                    ApiError::new(
+                        ErrorCode::SaveFailed,
+                        format!(
+                            "Failed to commit recorded animation to '{}': {copy_err}",
+                            dest_path.display()
+                        ),
+                    )
+                })?;
+                let _ = fs::remove_file(&temp_path);
+            }
+            temp_guard.disarm();
+
             if !args.quiet && !args.json {
                 let label = if is_webp {
                     "animated WebP"
                 } else {
                     "animated GIF"
                 };
-                println!("Recording saved as {label}: {}", path.display());
+                println!("Recording saved as {label}: {}", dest_path.display());
             }
-            (path, size)
+            (dest_path, Some(size))
         }
         RecordTarget::Directory(dir) => {
             if !args.quiet && !args.json {
@@ -1134,8 +1427,8 @@ fn apply_config_to_cli(args: &mut Cli, cfg: &config::RgcConfig) {
         args.scale = cfg.defaults.scale;
     }
 
-    if args.max_dimension.is_none() {
-        args.max_dimension = cfg.security.max_dimension;
+    if let Some(limit) = cfg.security.max_dimension {
+        args.max_dimension = Some(args.max_dimension.map_or(limit, |req| req.min(limit)));
     }
 
     if !args.cursor {
@@ -1308,4 +1601,94 @@ fn run_watch_mode(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_apply_config_to_cli_enforces_security_max_dimension_cap() {
+        let mut cfg = config::RgcConfig::default();
+        cfg.security.max_dimension = Some(1024);
+
+        // Request exceeding limit gets clamped down to limit
+        let mut args_high = Cli::try_parse_from(["rgc-cli", "--max-dimension", "4096"]).unwrap();
+        apply_config_to_cli(&mut args_high, &cfg);
+        assert_eq!(args_high.max_dimension, Some(1024));
+
+        // Request below limit keeps the stricter requested value
+        let mut args_low = Cli::try_parse_from(["rgc-cli", "--max-dimension", "512"]).unwrap();
+        apply_config_to_cli(&mut args_low, &cfg);
+        assert_eq!(args_low.max_dimension, Some(512));
+
+        // Unspecified request inherits security limit
+        let mut args_none = Cli::try_parse_from(["rgc-cli"]).unwrap();
+        apply_config_to_cli(&mut args_none, &cfg);
+        assert_eq!(args_none.max_dimension, Some(1024));
+    }
+
+    #[test]
+    fn test_bounded_file_writer_and_temp_cleanup_guard() {
+        let dir = std::env::temp_dir();
+        let dest = dir.join(format!("rgc_test_rec_{}.gif", std::process::id()));
+
+        let (temp_path, file) = create_recording_temp_file(&dest).unwrap();
+        assert!(temp_path.exists());
+
+        {
+            let mut guard = TempFileCleanup::new();
+            guard.arm(temp_path.clone());
+            let mut writer = BoundedFileWriter::new(file, 16);
+            writer.write_all(&[1u8; 10]).unwrap();
+            assert!(writer.write_all(&[2u8; 10]).is_err());
+            // Seeking back allows overwriting within bounds
+            writer.seek(std::io::SeekFrom::Start(4)).unwrap();
+            writer.write_all(&[3u8; 4]).unwrap();
+            writer.flush().unwrap();
+            // `writer` drops before `guard`, so Windows file handle is closed prior to deletion
+        }
+
+        assert!(
+            !temp_path.exists(),
+            "TempFileCleanup must delete temp file on drop when not disarmed"
+        );
+    }
+
+    #[test]
+    fn test_sanitize_captured_for_wait_redacts_masked_region() {
+        let args = Cli::try_parse_from(["rgc-cli", "--mask", "0,0,20,20:blackout"]).unwrap();
+        let mut rgba = image::RgbaImage::new(40, 40);
+        for p in rgba.pixels_mut() {
+            *p = image::Rgba([255, 255, 255, 255]);
+        }
+        let captured = capture::UnifiedCaptured {
+            image: DynamicImage::ImageRgba8(rgba),
+            scale_factor: 1.0,
+            crop_offset: (0, 0),
+            origin: (0, 0),
+            capture_method: capture::CaptureMethod::DirectMonitor,
+            warnings: Vec::new(),
+            window_id: None,
+        };
+
+        let sanitized = sanitize_captured_for_wait(&args, captured).unwrap();
+        let out_rgba = sanitized.image.to_rgba8();
+        assert_eq!(out_rgba.get_pixel(5, 5), &image::Rgba([0, 0, 0, 255]));
+        assert_eq!(
+            out_rgba.get_pixel(30, 30),
+            &image::Rgba([255, 255, 255, 255])
+        );
+    }
+
+    #[test]
+    fn test_open_bounded_image_reads_valid_png() {
+        let path = std::env::temp_dir().join(format!("rgc_bounded_img_{}.png", std::process::id()));
+        let img = DynamicImage::new_rgba8(16, 12);
+        img.save(&path).unwrap();
+
+        let loaded = open_bounded_image(&path).unwrap();
+        assert_eq!((loaded.width(), loaded.height()), (16, 12));
+        let _ = fs::remove_file(&path);
+    }
 }

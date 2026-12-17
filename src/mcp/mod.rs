@@ -274,13 +274,24 @@ pub fn handle_mcp_message(line: &str) -> Option<String> {
                 }
             };
 
-            subscribe_resource(uri);
-            let res = JsonRpcResponse {
-                jsonrpc: "2.0",
-                id,
-                result: serde_json::json!({}),
-            };
-            serde_json::to_string(&res).ok()
+            match try_subscribe_resource(uri) {
+                Ok(_) => {
+                    let res = JsonRpcResponse {
+                        jsonrpc: "2.0",
+                        id,
+                        result: serde_json::json!({}),
+                    };
+                    serde_json::to_string(&res).ok()
+                }
+                Err(err) => {
+                    let err_res = JsonRpcErrorResponse {
+                        jsonrpc: "2.0",
+                        id,
+                        error: err,
+                    };
+                    serde_json::to_string(&err_res).ok()
+                }
+            }
         }
         "resources/unsubscribe" => {
             let uri = req.params.get("uri").and_then(|v| v.as_str());
@@ -352,17 +363,19 @@ pub fn handle_mcp_message(line: &str) -> Option<String> {
 
 /// Reads a line from `reader` up to `max_bytes`, returning the number of bytes read.
 /// Returns an error if the line length exceeds `max_bytes` without a newline, preventing unbounded memory allocation.
+/// Accumulates raw bytes up to `\n` before running UTF-8 validation once on the complete line so
+/// multi-byte UTF-8 characters split across `fill_buf()` chunk boundaries decode cleanly.
 pub fn read_bounded_line<R: std::io::BufRead>(
     reader: &mut R,
     buf: &mut String,
     max_bytes: usize,
 ) -> std::io::Result<usize> {
     buf.clear();
-    let mut total_read = 0;
+    let mut raw_bytes: Vec<u8> = Vec::new();
     loop {
         let available = reader.fill_buf()?;
         if available.is_empty() {
-            return Ok(total_read);
+            break;
         }
 
         let (newline_found, consumed) = match available.iter().position(|&b| b == b'\n') {
@@ -370,23 +383,30 @@ pub fn read_bounded_line<R: std::io::BufRead>(
             None => (false, available.len()),
         };
 
-        if total_read + consumed > max_bytes {
+        if raw_bytes.len().saturating_add(consumed) > max_bytes {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("MCP request line exceeded maximum allowed length of {max_bytes} bytes"),
             ));
         }
 
-        let slice = std::str::from_utf8(&available[..consumed])
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        buf.push_str(slice);
+        raw_bytes.extend_from_slice(&available[..consumed]);
         reader.consume(consumed);
-        total_read += consumed;
 
         if newline_found {
-            return Ok(total_read);
+            break;
         }
     }
+
+    let total_read = raw_bytes.len();
+    if total_read == 0 {
+        return Ok(0);
+    }
+
+    let line_str = std::str::from_utf8(&raw_bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    buf.push_str(line_str);
+    Ok(total_read)
 }
 
 /// Run Model Context Protocol (MCP) server loop over standard I/O streams.
@@ -413,6 +433,7 @@ pub fn run_mcp_loop(reader: impl BufRead, writer: impl Write + Send) -> std::io:
                 if last_check.elapsed() >= std::time::Duration::from_secs(2) {
                     last_check = std::time::Instant::now();
                     let subs = get_subscriptions();
+                    fingerprints.retain(|k, _| subs.iter().any(|u| u == k));
                     if !subs.is_empty() {
                         for uri in subs {
                             let current_fp = compute_resource_fingerprint(&uri);
@@ -421,7 +442,7 @@ pub fn run_mcp_loop(reader: impl BufRead, writer: impl Write + Send) -> std::io:
                                     Some(prev) => prev != fp,
                                     None => false, // Seed initial fingerprint to prevent false positive notifications
                                 },
-                                None => true,
+                                None => false, // Do not spam notifications when fingerprint cannot be computed
                             };
 
                             if has_changed {
@@ -440,16 +461,25 @@ pub fn run_mcp_loop(reader: impl BufRead, writer: impl Write + Send) -> std::io:
         let mut reader = reader;
         let mut line_buf = String::with_capacity(4096);
         const MAX_MCP_REQUEST_BYTES: usize = 16 * 1024 * 1024; // 16 MB max line length
+        const LINE_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
         loop {
             match read_bounded_line(&mut reader, &mut line_buf, MAX_MCP_REQUEST_BYTES) {
                 Ok(0) => break,
                 Ok(_) => {
-                    let line = line_buf.trim();
-                    if line.is_empty() {
-                        continue;
+                    let response_json = {
+                        let line = line_buf.trim();
+                        if line.is_empty() {
+                            None
+                        } else {
+                            handle_mcp_message(line)
+                        }
+                    };
+                    if line_buf.capacity() > LINE_BUF_SHRINK_THRESHOLD {
+                        line_buf.clear();
+                        line_buf.shrink_to(4096);
                     }
 
-                    if let Some(response_json) = handle_mcp_message(line) {
+                    if let Some(response_json) = response_json {
                         if let Ok(mut w) = writer_mutex.lock() {
                             if writeln!(w, "{response_json}").is_err() || w.flush().is_err() {
                                 break;
@@ -754,6 +784,9 @@ mod tests {
 
     #[test]
     fn test_handle_mcp_subscribe_and_unsubscribe() {
+        let _guard = crate::mcp::resources::SUBSCRIPTION_TEST_LOCK
+            .lock()
+            .unwrap();
         clear_subscriptions();
         assert!(get_subscriptions().is_empty());
 
@@ -761,6 +794,11 @@ mod tests {
         let sub_res = handle_mcp_message(sub_req).unwrap();
         assert!(sub_res.contains(r#""result":{}"#));
         assert!(get_subscriptions().contains(&"screen://current".to_string()));
+
+        // Invalid URI must return JSON-RPC error
+        let bad_sub = r#"{"jsonrpc":"2.0","id":9,"method":"resources/subscribe","params":{"uri":"screen://nonexistent"}}"#;
+        let bad_res = handle_mcp_message(bad_sub).unwrap();
+        assert!(bad_res.contains(r#""code":-32002"#));
 
         let unsub_req = r#"{"jsonrpc":"2.0","id":2,"method":"resources/unsubscribe","params":{"uri":"screen://current"}}"#;
         let unsub_res = handle_mcp_message(unsub_req).unwrap();
@@ -805,6 +843,9 @@ mod tests {
     fn test_validate_mcp_output_path_security() {
         use crate::mcp::tools::validate_mcp_output_path;
 
+        let _guard = crate::mcp::validation::ENV_TEST_LOCK.lock().unwrap();
+        std::env::remove_var("RGC_ALLOWED_OUTPUT_DIRS");
+
         // Disallow empty and null bytes
         assert!(validate_mcp_output_path("", &["png"], false).is_err());
         assert!(validate_mcp_output_path("test\0bad.png", &["png"], false).is_err());
@@ -821,23 +862,26 @@ mod tests {
         assert!(validate_mcp_output_path("valid_shot.png", &["png", "webp"], false).is_ok());
         assert!(validate_mcp_output_path("valid_shot.webp", &["png", "webp"], false).is_ok());
 
-        // Overwrite protection test
-        let temp_file = "test_mcp_overwrite_protect.png";
-        let _ = std::fs::write(temp_file, b"existing content");
+        // Overwrite protection test in system temp dir (never pollutes repo CWD)
+        let temp_file = std::env::temp_dir().join(format!(
+            "test_mcp_overwrite_protect_{}.png",
+            std::process::id()
+        ));
+        let temp_file_str = temp_file.to_string_lossy().to_string();
+        let _ = std::fs::write(&temp_file, b"existing content");
 
         // Denied when allow_overwrite is false
-        let err_res = validate_mcp_output_path(temp_file, &["png"], false);
+        let err_res = validate_mcp_output_path(&temp_file_str, &["png"], false);
         assert!(err_res.is_err());
         assert!(err_res.unwrap_err().contains("Target file already exists"));
 
         // Allowed when allow_overwrite is true
-        let ok_res = validate_mcp_output_path(temp_file, &["png"], true);
+        let ok_res = validate_mcp_output_path(&temp_file_str, &["png"], true);
         assert!(ok_res.is_ok());
 
-        let _ = std::fs::remove_file(temp_file);
+        let _ = std::fs::remove_file(&temp_file);
 
         // Allowed output directories enforcement
-        let _guard = crate::mcp::validation::ENV_TEST_LOCK.lock().unwrap();
         let allowed_dir = std::env::temp_dir();
         std::env::set_var("RGC_ALLOWED_OUTPUT_DIRS", &allowed_dir);
 
@@ -1039,6 +1083,104 @@ mod tests {
         let err = read_bounded_line(&mut cursor_big, &mut buf_big, 10).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("exceeded maximum allowed length"));
+    }
+
+    #[test]
+    fn test_read_bounded_line_multibyte_utf8_across_small_buf_boundary() {
+        // Multi-byte Chinese UTF-8 characters (3 bytes each) split across a 4-byte BufReader boundary
+        let line = "{\"title\":\"测试中文截屏标题\"}\n";
+        let mut reader = std::io::BufReader::with_capacity(4, line.as_bytes());
+        let mut buf = String::new();
+
+        let n = read_bounded_line(&mut reader, &mut buf, 1024).unwrap();
+        assert_eq!(n, line.len());
+        assert_eq!(buf, line);
+    }
+
+    #[test]
+    fn test_find_template_rejects_invalid_region_and_overflowing_bounds() {
+        let img = image::RgbaImage::new(4, 4);
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        let b64 = format!("data:image/png;base64,{}", base64_encode(&buf.into_inner()));
+
+        // Invalid region string must error instead of silently falling back to full screen
+        let req_bad_roi = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 120,
+            "method": "tools/call",
+            "params": {
+                "name": "find_template",
+                "arguments": {
+                    "template": b64,
+                    "region": "not_a_region"
+                }
+            }
+        });
+        let resp_roi = handle_mcp_message(&req_bad_roi.to_string()).unwrap();
+        assert!(resp_roi.contains(r#""isError":true"#));
+        assert!(resp_roi.contains("Invalid region"));
+
+        // maxMatches > 100 must be rejected
+        let req_max = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 121,
+            "method": "tools/call",
+            "params": {
+                "name": "find_template",
+                "arguments": {
+                    "template": "dummy.png",
+                    "maxMatches": 500
+                }
+            }
+        });
+        let resp_max = handle_mcp_message(&req_max.to_string()).unwrap();
+        assert!(resp_max.contains(r#""isError":true"#));
+        assert!(resp_max.contains("Invalid maxMatches"));
+
+        // waitTimeoutMs > 60000 must be rejected
+        let req_to = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 122,
+            "method": "tools/call",
+            "params": {
+                "name": "find_template",
+                "arguments": {
+                    "template": "dummy.png",
+                    "waitTimeoutMs": 120000
+                }
+            }
+        });
+        let resp_to = handle_mcp_message(&req_to.to_string()).unwrap();
+        assert!(resp_to.contains(r#""isError":true"#));
+        assert!(resp_to.contains("Invalid waitTimeoutMs"));
+    }
+
+    #[test]
+    fn test_capture_screen_checked_bounds_and_format_mismatch() {
+        // Explicit format conflicting with outputPath extension must fail
+        let req_fmt = r#"{"jsonrpc":"2.0","id":130,"method":"tools/call","params":{"name":"capture_screen","arguments":{"format":"png","outputPath":"mismatch.jpg"}}}"#;
+        let resp_fmt = handle_mcp_message(req_fmt).unwrap();
+        assert!(resp_fmt.contains(r#""isError":true"#));
+        assert!(resp_fmt.contains("Invalid format/outputPath combination"));
+
+        // Overflowing diffThreshold (257 must not truncate to 1)
+        let req_diff = r#"{"jsonrpc":"2.0","id":131,"method":"tools/call","params":{"name":"capture_screen","arguments":{"diffThreshold":257}}}"#;
+        let resp_diff = handle_mcp_message(req_diff).unwrap();
+        assert!(resp_diff.contains(r#""isError":true"#));
+        assert!(resp_diff.contains("Invalid diffThreshold"));
+
+        // templateMaxMatches > 100
+        let req_tpl = r#"{"jsonrpc":"2.0","id":132,"method":"tools/call","params":{"name":"capture_screen","arguments":{"templateMaxMatches":101}}}"#;
+        let resp_tpl = handle_mcp_message(req_tpl).unwrap();
+        assert!(resp_tpl.contains(r#""isError":true"#));
+        assert!(resp_tpl.contains("Invalid templateMaxMatches"));
+
+        // waitTimeoutMs > 60000
+        let req_wt = r#"{"jsonrpc":"2.0","id":133,"method":"tools/call","params":{"name":"capture_screen","arguments":{"waitTimeoutMs":99999}}}"#;
+        let resp_wt = handle_mcp_message(req_wt).unwrap();
+        assert!(resp_wt.contains(r#""isError":true"#));
+        assert!(resp_wt.contains("Invalid waitTimeoutMs"));
     }
 
     #[test]

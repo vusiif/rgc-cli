@@ -123,6 +123,136 @@ pub fn compute_a11y_screen_bounds(transform: &CoordinateTransform) -> (i32, i32,
     (bounds_x, bounds_y, screen_w, screen_h)
 }
 
+fn resolve_effective_max_dimension(
+    requested: Option<u32>,
+    security_cap: Option<u32>,
+) -> Option<u32> {
+    match (
+        requested.filter(|&d| d > 0),
+        security_cap.filter(|&d| d > 0),
+    ) {
+        (Some(req), Some(cap)) => Some(req.min(cap)),
+        (Some(req), None) => Some(req),
+        (None, Some(cap)) => Some(cap),
+        (None, None) => None,
+    }
+}
+
+/// Apply Stage 3 scaling and max-dimension resizing while guaranteeing that
+/// `security_max_dimension` acts as an unbypassable hard upper cap (even when `scale` is set).
+fn apply_stage3_resize(
+    image: DynamicImage,
+    scale: Option<f64>,
+    requested_max_dimension: Option<u32>,
+    security_max_dimension: Option<u32>,
+) -> DynamicImage {
+    let effective_max_dim =
+        resolve_effective_max_dimension(requested_max_dimension, security_max_dimension);
+
+    let mut current = if let Some(factor) = scale {
+        if let Some(cap) = effective_max_dim {
+            let max_side = image.width().max(image.height());
+            if max_side > 0 {
+                let capped_factor = factor.min(cap as f64 / max_side as f64);
+                output::apply_image_transforms(image, Some(capped_factor), None)
+            } else {
+                image
+            }
+        } else {
+            output::apply_image_transforms(image, Some(factor), None)
+        }
+    } else {
+        output::apply_image_transforms(image, None, effective_max_dim)
+    };
+
+    if let Some(cap) = effective_max_dim {
+        if current.width() > cap || current.height() > cap {
+            current = output::apply_image_transforms(current, None, Some(cap));
+        }
+    }
+
+    current
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn apply_privacy_redactions(
+    rgba: &mut RgbaImage,
+    scale_factor: f32,
+    crop_offset: (u32, u32),
+    monitor_origin: Option<(i32, i32)>,
+    coords_mode: CoordMode,
+    manual_masks: &[MaskRegion],
+    mask_windows: &[MaskWindow],
+    exclude_windows: &[String],
+    allow_missing_mask: bool,
+) -> Result<Vec<(u32, u32, u32, u32, crate::cli::MaskEffect)>, ApiError> {
+    let mut combined_mask_windows = mask_windows.to_vec();
+    for query in exclude_windows {
+        combined_mask_windows.push(MaskWindow {
+            query: query.clone(),
+            effect: crate::cli::MaskEffect::Blackout,
+        });
+    }
+
+    if manual_masks.is_empty() && combined_mask_windows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let windows = if !combined_mask_windows.is_empty() {
+        capture::get_windows().ok()
+    } else {
+        None
+    };
+    let redactions = capture::build_redactions(
+        rgba.width(),
+        rgba.height(),
+        scale_factor,
+        crop_offset,
+        monitor_origin,
+        coords_mode,
+        manual_masks,
+        &combined_mask_windows,
+        windows.as_deref(),
+        allow_missing_mask,
+    )?;
+    for &(x, y, w, h, effect) in &redactions {
+        transform::apply_redaction(rgba, x, y, w, h, effect);
+    }
+    Ok(redactions)
+}
+
+/// Sanitize a raw captured frame by applying all configured privacy redactions (manual mask
+/// regions, masked windows, and excluded windows) before diffing, wait loops, or template matching.
+pub fn sanitize_raw_frame(
+    image: DynamicImage,
+    scale_factor: f32,
+    crop_offset: (u32, u32),
+    monitor_origin: Option<(i32, i32)>,
+    coords_mode: CoordMode,
+    policy: &crate::config::PrivacyPolicy,
+) -> Result<DynamicImage, ApiError> {
+    if policy.mask_regions.is_empty()
+        && policy.mask_windows.is_empty()
+        && policy.exclude_windows.is_empty()
+    {
+        return Ok(image);
+    }
+
+    let mut rgba = image.into_rgba8();
+    apply_privacy_redactions(
+        &mut rgba,
+        scale_factor,
+        crop_offset,
+        monitor_origin,
+        coords_mode,
+        &policy.mask_regions,
+        &policy.mask_windows,
+        &policy.exclude_windows,
+        policy.allow_missing_mask,
+    )?;
+    Ok(DynamicImage::ImageRgba8(rgba))
+}
+
 /// Execute the unified capture pipeline on raw captured canvas.
 pub fn execute_image_pipeline(
     raw_image: DynamicImage,
@@ -209,42 +339,25 @@ pub fn execute_image_pipeline(
     }
 
     // Stage 2: Privacy redaction masks (blackout, transparent, pixelate, blur, and excluded windows)
-    let mut combined_mask_windows = options.mask_windows.clone();
-    for query in &options.exclude_windows {
-        combined_mask_windows.push(MaskWindow {
-            query: query.clone(),
-            effect: crate::cli::MaskEffect::Blackout,
-        });
-    }
+    let redactions = apply_privacy_redactions(
+        &mut rgba,
+        scale_factor,
+        effective_crop_offset,
+        monitor_origin,
+        options.coords_mode,
+        &options.manual_masks,
+        &options.mask_windows,
+        &options.exclude_windows,
+        options.allow_missing_mask,
+    )?;
 
-    if !options.manual_masks.is_empty() || !combined_mask_windows.is_empty() {
-        let windows = if !combined_mask_windows.is_empty() {
-            capture::get_windows().ok()
-        } else {
-            None
-        };
-        let redactions = capture::build_redactions(
-            rgba.width(),
-            rgba.height(),
-            scale_factor,
-            effective_crop_offset,
-            monitor_origin,
-            options.coords_mode,
-            &options.manual_masks,
-            &combined_mask_windows,
-            windows.as_deref(),
-            options.allow_missing_mask,
-        )?;
-        for &(x, y, w, h, effect) in &redactions {
-            transform::apply_redaction(&mut rgba, x, y, w, h, effect);
-        }
-    }
-
-    // Stage 3: Image scaling & max_dimension constraint
-    let mut current_img = output::apply_image_transforms(
+    // Stage 3: Image scaling & hard security.max_dimension upper cap
+    let security_max_dim = crate::config::get_active_config().security.max_dimension;
+    let mut current_img = apply_stage3_resize(
         DynamicImage::ImageRgba8(rgba),
         options.scale,
         options.max_dimension,
+        security_max_dim,
     );
 
     let actual_scale = if canvas_w > 0 {
@@ -255,20 +368,18 @@ pub fn execute_image_pipeline(
 
     // Stage 4: Visual diff comparison against reference image
     let mut diff_crop_offset = (0u32, 0u32);
-    let effective_diff_ref = options.diff_ref_arc.as_deref().or(options.diff_ref.as_ref());
-    let diff_result = effective_diff_ref
-        .map(|ref_image| output::calculate_image_diff(&current_img, ref_image, options.diff_threshold));
+    let effective_diff_ref = options
+        .diff_ref_arc
+        .as_deref()
+        .or(options.diff_ref.as_ref());
+    let diff_result = effective_diff_ref.map(|ref_image| {
+        output::calculate_image_diff(&current_img, ref_image, options.diff_threshold)
+    });
 
-    let will_crop = options.crop_changed
-        && diff_result
-            .as_ref()
-            .and_then(|d| d.bbox.as_ref())
-            .is_some();
-    let will_draw_highlight = options.highlight_diff
-        && diff_result
-            .as_ref()
-            .and_then(|d| d.bbox.as_ref())
-            .is_some();
+    let will_crop =
+        options.crop_changed && diff_result.as_ref().and_then(|d| d.bbox.as_ref()).is_some();
+    let will_draw_highlight =
+        options.highlight_diff && diff_result.as_ref().and_then(|d| d.bbox.as_ref()).is_some();
     let will_mutate_post_stage3 = will_crop
         || will_draw_highlight
         || options.grid.is_some()
@@ -379,6 +490,13 @@ pub fn execute_image_pipeline(
                     options.target_window_id,
                 )
             };
+
+            let a11y_nodes = crate::accessibility::filter_redacted_a11y_nodes(
+                a11y_nodes,
+                &redactions,
+                &transform,
+                &options.exclude_windows,
+            );
 
             crate::accessibility::fuse_accessibility_and_vision(
                 &mut elements,
@@ -497,43 +615,28 @@ pub fn process_recording_frame(
     }
 
     // 2. Privacy redaction masks (blackout, transparent, pixelate, blur, and excluded windows)
-    let mut combined_mask_windows = options.mask_windows.clone();
-    for query in &options.exclude_windows {
-        combined_mask_windows.push(MaskWindow {
-            query: query.clone(),
-            effect: crate::cli::MaskEffect::Blackout,
-        });
-    }
+    let _redactions = apply_privacy_redactions(
+        raw_rgba,
+        scale_factor,
+        crop_offset,
+        monitor_origin,
+        options.coords_mode,
+        &options.manual_masks,
+        &options.mask_windows,
+        &options.exclude_windows,
+        options.allow_missing_mask,
+    )?;
 
-    if !options.manual_masks.is_empty() || !combined_mask_windows.is_empty() {
-        let windows = if !combined_mask_windows.is_empty() {
-            capture::get_windows().ok()
-        } else {
-            None
-        };
-        let redactions = capture::build_redactions(
-            raw_rgba.width(),
-            raw_rgba.height(),
-            scale_factor,
-            crop_offset,
-            monitor_origin,
-            options.coords_mode,
-            &options.manual_masks,
-            &combined_mask_windows,
-            windows.as_deref(),
-            options.allow_missing_mask,
-        )?;
-        for &(x, y, w, h, effect) in &redactions {
-            transform::apply_redaction(raw_rgba, x, y, w, h, effect);
-        }
-    }
-
-    // 3. Scaling / Max dimension (zero-copy buffer ownership transfer)
-    let mut rgba = if options.scale.is_some() || options.max_dimension.is_some() {
-        let frame_img = output::apply_image_transforms(
+    // 3. Scaling / Max dimension (enforcing active security.max_dimension hard cap)
+    let security_max_dim = crate::config::get_active_config().security.max_dimension;
+    let effective_max_dim =
+        resolve_effective_max_dimension(options.max_dimension, security_max_dim);
+    let mut rgba = if options.scale.is_some() || effective_max_dim.is_some() {
+        let frame_img = apply_stage3_resize(
             DynamicImage::ImageRgba8(std::mem::take(raw_rgba)),
             options.scale,
             options.max_dimension,
+            security_max_dim,
         );
         frame_img.into_rgba8()
     } else {
@@ -877,7 +980,10 @@ mod tests {
             .expect("pre_diff_image should be retained when mutated");
         assert_eq!(pre.width(), 100);
         assert_eq!(pre.height(), 100);
-        assert_eq!(pre.to_rgba8().get_pixel(25, 0), &image::Rgba([10, 20, 30, 255]));
+        assert_eq!(
+            pre.to_rgba8().get_pixel(25, 0),
+            &image::Rgba([10, 20, 30, 255])
+        );
     }
 
     #[test]
@@ -895,10 +1001,7 @@ mod tests {
         .with_screen_coord_space(ScreenCoordSpace::Physical);
 
         // Must NOT divide canvas (2204x1357) by 1.5; origin shifts by physical crop_offset (12, 48)
-        assert_eq!(
-            compute_a11y_screen_bounds(&phys_tf),
-            (189, 50, 2204, 1357)
-        );
+        assert_eq!(compute_a11y_screen_bounds(&phys_tf), (189, 50, 2204, 1357));
 
         // macOS Retina 200% DPI: logical origin + physical crop_offset (16, 64) = (8, 32) logical
         let logical_tf = CoordinateTransform::new(
@@ -912,10 +1015,7 @@ mod tests {
         )
         .with_screen_coord_space(ScreenCoordSpace::Logical);
 
-        assert_eq!(
-            compute_a11y_screen_bounds(&logical_tf),
-            (108, 82, 800, 500)
-        );
+        assert_eq!(compute_a11y_screen_bounds(&logical_tf), (108, 82, 800, 500));
     }
 
     #[test]
@@ -932,7 +1032,10 @@ mod tests {
         let res = execute_image_pipeline(raw, 1.5, (0, 0), Some((177, 2)), &options)
             .expect("Pipeline should succeed");
 
-        assert_eq!(res.coordinates.screen_coord_space, ScreenCoordSpace::Physical);
+        assert_eq!(
+            res.coordinates.screen_coord_space,
+            ScreenCoordSpace::Physical
+        );
         assert_eq!(res.coordinates.screen_scale_factor, 1.5);
 
         let cursor = res.cursor.expect("Cursor info should be present");
@@ -958,11 +1061,8 @@ mod tests {
                     curr.put_pixel(x, y, image::Rgba([240, 240, 240, 255]));
                 }
             }
-            let ref_scaled = output::apply_image_transforms(
-                DynamicImage::ImageRgba8(base),
-                Some(0.5),
-                None,
-            );
+            let ref_scaled =
+                output::apply_image_transforms(DynamicImage::ImageRgba8(base), Some(0.5), None);
             (DynamicImage::ImageRgba8(curr), ref_scaled)
         };
 
@@ -1123,10 +1223,304 @@ mod tests {
             .find(|e| e.label.as_deref() == Some("Cancel"))
             .expect("Cancel button should be injected from UIA");
         assert_eq!(cancel.source.as_deref(), Some("accessibility"));
-        assert_eq!((cancel.x, cancel.y, cancel.width, cancel.height), (300, 200, 100, 36));
+        assert_eq!(
+            (cancel.x, cancel.y, cancel.width, cancel.height),
+            (300, 200, 100, 36)
+        );
         assert_eq!(cancel.screen_x, Some(489));
         assert_eq!(cancel.screen_y, Some(250));
         assert_eq!(cancel.screen_center_x, Some(539)); // 489 + 50
         assert_eq!(cancel.screen_center_y, Some(268)); // 250 + 18
+    }
+
+    #[test]
+    fn test_pipeline_filters_redacted_a11y_nodes_and_prevents_container_hijacking() {
+        // 600x400 canvas at origin (100, 50) in physical coordinates with a visible button at (350, 200)
+        let mut rgba = RgbaImage::from_pixel(600, 400, image::Rgba([24, 24, 24, 255]));
+        for y in 200..240 {
+            for x in 350..470 {
+                rgba.put_pixel(x, y, image::Rgba([230, 230, 230, 255]));
+            }
+        }
+
+        // Manual redaction covers canvas (20, 20, 200, 120) -> screen (120, 70, 200, 120)
+        let manual_mask = MaskRegion {
+            region: crate::cli::Region {
+                x: 20,
+                y: 20,
+                width: 200,
+                height: 120,
+            },
+            effect: crate::cli::MaskEffect::Blackout,
+        };
+
+        let a11y_nodes = vec![
+            // Inside manual redaction -> MUST be filtered out before fusion/injection
+            crate::accessibility::AccessibilityNode::new(
+                140,
+                90,
+                120,
+                36,
+                "Button",
+                Some("Copy Secret Key".to_string()),
+                true,
+            ),
+            // Outside redaction, but matches exclude_windows rule -> MUST be filtered out
+            crate::accessibility::AccessibilityNode::new(
+                120,
+                300,
+                100,
+                36,
+                "Button",
+                Some("KeePass Unlock".to_string()),
+                true,
+            ),
+            // Giant container Window covering the whole canvas -> MUST NOT hijack visual button
+            crate::accessibility::AccessibilityNode::new(
+                100,
+                50,
+                600,
+                400,
+                "Window",
+                Some("Main App".to_string()),
+                true,
+            ),
+            // Non-redacted interactive button outside masks -> MUST survive and be injected/fused
+            crate::accessibility::AccessibilityNode::new(
+                450, // canvas x = 350
+                250, // canvas y = 200
+                120,
+                40,
+                "Button",
+                Some("Public Submit".to_string()),
+                true,
+            ),
+        ];
+
+        let options = PipelineOptions {
+            som: true,
+            som_threshold: 15,
+            som_max_elements: 50,
+            accessibility: true,
+            manual_masks: vec![manual_mask],
+            exclude_windows: vec!["KeePass".to_string()],
+            allow_missing_mask: true,
+            coords_mode: CoordMode::Physical,
+            a11y_nodes_override: Some(a11y_nodes),
+            screen_coord_space_override: Some(ScreenCoordSpace::Physical),
+            ..Default::default()
+        };
+
+        let res = execute_image_pipeline(
+            DynamicImage::ImageRgba8(rgba),
+            1.0,
+            (0, 0),
+            Some((100, 50)),
+            &options,
+        )
+        .expect("Pipeline with redaction + a11y filtering should succeed");
+
+        let elems = res.elements.expect("SoM elements should be present");
+        assert!(
+            !elems
+                .iter()
+                .any(|e| e.label.as_deref() == Some("Copy Secret Key")),
+            "Redacted region a11y node must not leak into SoM elements"
+        );
+        assert!(
+            !elems
+                .iter()
+                .any(|e| e.label.as_deref() == Some("KeePass Unlock")),
+            "Excluded window a11y node must not leak into SoM elements"
+        );
+        assert!(
+            !elems.iter().any(|e| e.label.as_deref() == Some("Main App")),
+            "Giant container Window must not hijack visual elements"
+        );
+        assert!(
+            elems
+                .iter()
+                .any(|e| e.label.as_deref() == Some("Public Submit")),
+            "Non-redacted interactive button must remain present"
+        );
+    }
+
+    #[test]
+    fn test_pipeline_security_max_dimension_hard_cap() {
+        let mut cfg = crate::config::RgcConfig::default();
+        cfg.security.max_dimension = Some(200);
+
+        crate::config::with_scoped_active_config(cfg, || {
+            // 1. No request max_dimension -> capped to 200
+            let res_default = execute_image_pipeline(
+                DynamicImage::new_rgba8(800, 400),
+                1.0,
+                (0, 0),
+                Some((0, 0)),
+                &PipelineOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(res_default.image.width(), 200);
+            assert_eq!(res_default.image.height(), 100);
+
+            // 2. Request max_dimension larger than security cap -> min(500, 200) = 200
+            let res_larger = execute_image_pipeline(
+                DynamicImage::new_rgba8(800, 400),
+                1.0,
+                (0, 0),
+                Some((0, 0)),
+                &PipelineOptions {
+                    max_dimension: Some(500),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(res_larger.image.width(), 200);
+            assert_eq!(res_larger.image.height(), 100);
+
+            // 3. Request max_dimension smaller than security cap -> min(100, 200) = 100
+            let res_smaller = execute_image_pipeline(
+                DynamicImage::new_rgba8(800, 400),
+                1.0,
+                (0, 0),
+                Some((0, 0)),
+                &PipelineOptions {
+                    max_dimension: Some(100),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(res_smaller.image.width(), 100);
+            assert_eq!(res_smaller.image.height(), 50);
+
+            // 4. Request scale = Some(0.5) (400x200) MUST NOT bypass security.max_dimension = 200!
+            let res_scale = execute_image_pipeline(
+                DynamicImage::new_rgba8(800, 400),
+                1.0,
+                (0, 0),
+                Some((0, 0)),
+                &PipelineOptions {
+                    scale: Some(0.5),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(res_scale.image.width(), 200);
+            assert_eq!(res_scale.image.height(), 100);
+            assert!((res_scale.transform.image_scale - 0.25).abs() < 1e-6);
+
+            // 5. Request scale = Some(0.2) (160x80) stays within cap
+            let res_small_scale = execute_image_pipeline(
+                DynamicImage::new_rgba8(800, 400),
+                1.0,
+                (0, 0),
+                Some((0, 0)),
+                &PipelineOptions {
+                    scale: Some(0.2),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(res_small_scale.image.width(), 160);
+            assert_eq!(res_small_scale.image.height(), 80);
+
+            // 6. Recording frame also enforces security.max_dimension even when scale is set
+            let mut rec_rgba = DynamicImage::new_rgba8(800, 400).into_rgba8();
+            let rec_img = process_recording_frame(
+                &mut rec_rgba,
+                1.0,
+                (0, 0),
+                None,
+                &RecordingFrameOptions {
+                    scale: Some(0.75),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(rec_img.width(), 200);
+            assert_eq!(rec_img.height(), 100);
+        });
+    }
+
+    #[test]
+    fn test_sanitize_raw_frame_applies_masks_and_fails_closed() {
+        let base_color = image::Rgba([200, 100, 50, 255]);
+        let raw = DynamicImage::ImageRgba8(RgbaImage::from_pixel(100, 100, base_color));
+
+        // 1. Empty policy fast-path leaves frame untouched
+        let empty_policy = crate::config::PrivacyPolicy::default();
+        let untouched = sanitize_raw_frame(
+            raw.clone(),
+            1.0,
+            (0, 0),
+            Some((0, 0)),
+            CoordMode::Physical,
+            &empty_policy,
+        )
+        .expect("Empty policy should succeed");
+        assert_eq!(untouched.to_rgba8().get_pixel(25, 25), &base_color);
+
+        // 2. Manual blackout region redacts inside region and preserves outside pixels
+        let policy_with_region = crate::config::PrivacyPolicy {
+            mask_regions: vec![MaskRegion {
+                region: crate::cli::Region {
+                    x: 10,
+                    y: 20,
+                    width: 30,
+                    height: 40,
+                },
+                effect: crate::cli::MaskEffect::Blackout,
+            }],
+            ..Default::default()
+        };
+        let sanitized = sanitize_raw_frame(
+            raw.clone(),
+            1.0,
+            (0, 0),
+            Some((0, 0)),
+            CoordMode::Physical,
+            &policy_with_region,
+        )
+        .expect("Manual region sanitization should succeed");
+        let sanitized_rgba = sanitized.to_rgba8();
+        assert_eq!(
+            sanitized_rgba.get_pixel(25, 35),
+            &image::Rgba([0, 0, 0, 255])
+        );
+        assert_eq!(sanitized_rgba.get_pixel(5, 5), &base_color);
+
+        // 3. Missing window fails closed when allow_missing_mask = false (monitor_origin = None)
+        let strict_win_policy = crate::config::PrivacyPolicy {
+            mask_windows: vec![MaskWindow {
+                query: "NonExistentSensitiveAppXYZ".to_string(),
+                effect: crate::cli::MaskEffect::Blackout,
+            }],
+            allow_missing_mask: false,
+            ..Default::default()
+        };
+        let err = sanitize_raw_frame(
+            raw.clone(),
+            1.0,
+            (0, 0),
+            None,
+            CoordMode::Physical,
+            &strict_win_policy,
+        );
+        assert!(err.is_err(), "Missing mask window must fail closed");
+
+        // 4. Same missing window succeeds when allow_missing_mask = true
+        let tolerant_policy = crate::config::PrivacyPolicy {
+            allow_missing_mask: true,
+            ..strict_win_policy
+        };
+        assert!(sanitize_raw_frame(
+            raw,
+            1.0,
+            (0, 0),
+            None,
+            CoordMode::Physical,
+            &tolerant_policy,
+        )
+        .is_ok());
     }
 }

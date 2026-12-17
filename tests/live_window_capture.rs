@@ -293,10 +293,7 @@ fn cli_invalid_and_conflicting_args_exit_nonzero() {
         .args(["--hwnd", "not_a_handle"])
         .output()
         .expect("failed to spawn rgc-cli --hwnd not_a_handle");
-    assert!(
-        !bad_hwnd.status.success(),
-        "invalid --hwnd must fail"
-    );
+    assert!(!bad_hwnd.status.success(), "invalid --hwnd must fail");
 }
 
 #[test]

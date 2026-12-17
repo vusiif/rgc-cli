@@ -383,11 +383,14 @@ mod tests {
 
         let with_fallback = CaptureResultJson {
             capture_method: Some(CaptureMethod::MonitorCropFallback),
-            warnings: Some(vec!["Direct window capture failed; fell back to monitor crop".to_string()]),
+            warnings: Some(vec![
+                "Direct window capture failed; fell back to monitor crop".to_string(),
+            ]),
             ..with_b64
         };
         let fallback_json = serde_json::to_string(&with_fallback).unwrap();
         assert!(fallback_json.contains(r#""captureMethod":"monitor_crop_fallback""#));
-        assert!(fallback_json.contains(r#""warnings":["Direct window capture failed; fell back to monitor crop"]"#));
+        assert!(fallback_json
+            .contains(r#""warnings":["Direct window capture failed; fell back to monitor crop"]"#));
     }
 }

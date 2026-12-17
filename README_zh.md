@@ -498,8 +498,18 @@ rgc-cli --verify-click 500,300 --verify-timeout 500 --json -o verified.png
 4. **`record_screen`**: 连续录制屏幕、窗口或全景多屏指定秒数，编码为动态 WebP、动画 GIF 或连续序列帧。
    - 参数：`durationSecs` (浮点数，必填), `fps` (整数 1..30，默认 5), `monitor` (整数), `window` (字符串), `hwnd` (字符串或整数), `pid` (整数), `process` (字符串), `exact` (布尔值), `requireUnique` (布尔值), `includeNoise` (布尔值), `noFallback` (布尔值), `captureTimeoutMs` (整数), `allMonitors` (布尔值), `cursor` (布尔值), `highlightCursor` (布尔值), `scale` (浮点数), `maxDimension` (整数), `outputPath` (字符串), `returnBase64` (布尔值)。
 5. **`verify_action`**: 采样交互前后的界面状态，局部校验 (x, y) 半径范围内是否发生真实的界面变动。返回验证结果、变动像素统计、外接矩形以及带点击波纹标注的截图。
-   - 参数：`x` (整数，必填), `y` (整数，必填), `radius` (整数，默认 100), `timeoutMs` (整数，默认 500), `threshold` (整数，默认 10), `monitor` (整数), `window` (字符串), `hwnd` (字符串或整数), `pid` (整数), `process` (字符串), `exact` (布尔值), `requireUnique` (布尔值), `includeNoise` (布尔值), `noFallback` (布尔值), `captureTimeoutMs` (整数), `pngCompression` (`"fast"` | `"balanced"` | `"best"`), `outputPath` (字符串), `returnBase64` (布尔值)。
-6. **`doctor`**: 诊断检查当前图形显示子系统与捕获就绪状态。
+   - 参数：`x` (整数，必填), `y` (整数，必填), `radius` (整数，默认 100), `timeoutMs` (整数，默认 500), `threshold` (整数，默认 10), `monitor` (整数), `window` (字符串), `hwnd` (字符串或整数), `pid` (整数), `process` (字符串), `exact` (布尔值), `requireUnique` (布尔值), `includeNoise` (布尔值), `clientOnly` (布尔值), `noFallback` (布尔值), `captureTimeoutMs` (整数), `pngCompression` (`"fast"` | `"balanced"` | `"best"`), `allMonitors` (布尔值), `activeWindow` (布尔值), `cropToRoi` (布尔值), `allowOverwrite` (布尔值), `outputPath` (字符串), `returnBase64` (布尔值)。
+6. **`find_template`**: 在屏幕或指定窗口中定位模板/图标图像（支持文件路径或 Base64），支持 ROI 与等待超时，返回精确图像坐标与屏幕坐标。
+   - 参数：`template` (字符串，必填), `threshold` (浮点数 `0.0..=1.0`，默认 `0.85`), `maxMatches` (整数 `1..=100`，默认 `1`), `region`/`roi` (字符串 `"x,y,w,h"`), `monitor` (整数), `window` (字符串), `hwnd` (字符串或整数), `pid` (整数), `process` (字符串), `exact` (布尔值), `requireUnique` (布尔值), `includeNoise` (布尔值), `noFallback` (布尔值), `captureTimeoutMs` (整数), `waitTimeoutMs` (整数 `0..=60000`)。
+7. **`capture_session`**: 有状态增量截图会话，内置 256 MiB 内存基线 LRU 缓存、差异裁剪 (`diffOnly`)、分块差异 (`tileDiff`)、SoM/无障碍树融合与事务性基线提交。
+   - 参数：`sessionId` (字符串，必填), `reset` (布尔值), `diffOnly` (布尔值), `tileDiff` (布尔值), `tileSize` (整数 `1..=1024`), `threshold` (整数 `0..=255`), `monitor` (整数), `window` (字符串), `hwnd` (字符串或整数), `pid` (整数), `process` (字符串), `exact` (布尔值), `requireUnique` (布尔值), `includeNoise` (布尔值), `activeWindow` (布尔值), `clientOnly` (布尔值), `noFallback` (布尔值), `captureTimeoutMs` (整数), `aroundCursor` (整数 `10..=4096`), `waitStableMs` (整数 `0..=60000`), `waitTimeoutMs` (整数 `0..=60000`), `som` (布尔值), `accessibility` (布尔值), `scale` (浮点数 `0.01..=1.0`), `maxDimension` (整数 `1..=16384`), `format` (`"png"` | `"jpeg"` | `"webp"`), `pngCompression` (`"fast"` | `"balanced"` | `"best"`), `allowOverwrite` (布尔值), `outputPath` (字符串), `returnBase64` (布尔值)。
+8. **`doctor`**: 诊断检查当前图形显示子系统与捕获就绪状态。
+
+### 提供的 MCP 提示词模板 (Prompts)
+
+- **`inspect_screen`**: 屏幕状态分析引导提示词。
+- **`verify_ui_action`**: UI 交互前后验证引导提示词（必填参数：`action`）。
+- **`diagnose_system`**: 系统与捕获环境诊断提示词。
 
 ### 提供的 MCP 资源 (Resources) 与变动主动订阅
 

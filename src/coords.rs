@@ -421,8 +421,8 @@ mod tests {
             "outputWidth": 1920,
             "outputHeight": 1080
         }"#;
-        let legacy: CoordinateSpaceInfo =
-            serde_json::from_str(legacy_json).expect("Legacy JSON without screenCoordSpace should parse");
+        let legacy: CoordinateSpaceInfo = serde_json::from_str(legacy_json)
+            .expect("Legacy JSON without screenCoordSpace should parse");
         assert_eq!(legacy.screen_coord_space, platform_screen_coord_space());
     }
 
@@ -432,9 +432,9 @@ mod tests {
         let phys_scaled = CoordinateTransform::new(
             (177, 2),
             1.5,
-            (12, 48),   // --client-only physical trim offset
-            0.5,        // --scale 0.5
-            (40, 25),   // --crop-changed diff offset in scaled image space
+            (12, 48), // --client-only physical trim offset
+            0.5,      // --scale 0.5
+            (40, 25), // --crop-changed diff offset in scaled image space
             (2204, 1357),
             (400, 300),
         )
@@ -478,7 +478,10 @@ mod tests {
         for (sx, sy) in [(229, 75), (400, 210), (628, 374)] {
             let (ix, iy) = phys_unscaled.screen_to_image(sx, sy);
             assert!(phys_unscaled.is_image_coord_visible(ix, iy));
-            assert_eq!(phys_unscaled.image_to_screen(ix as u32, iy as u32), (sx, sy));
+            assert_eq!(
+                phys_unscaled.image_to_screen(ix as u32, iy as u32),
+                (sx, sy)
+            );
         }
 
         // 2. Logical @ 2.0x (macOS Retina): single window + client-only + max-dimension (scale ~0.6) + diff crop

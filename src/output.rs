@@ -467,7 +467,16 @@ pub fn resolve_unique_auto_path(dir: &Path, format: ImageFormat) -> Result<PathB
         }
     }
 
-    Ok(dir.join(generate_default_filename(format)))
+    Err(OutputError::SaveFailed {
+        path: dir.to_path_buf(),
+        source: image::ImageError::IoError(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "Failed to allocate a unique output filename in '{}' after 100 attempts",
+                dir.display()
+            ),
+        )),
+    })
 }
 
 /// Resolves an `OutputDestination` into a concrete, canonical `PathBuf` on the filesystem.
@@ -502,82 +511,185 @@ pub fn resolve_output_path(
     }
 }
 
-/// Save a `DynamicImage` to the filesystem destination with optional JPEG quality and PNG preset.
-/// Uses a temporary file write and atomic replace strategy to prevent partial writes.
-pub fn save_image_with_options(
+/// Atomically create a unique temporary file in `parent` using `create_new(true)` (never follows symlinks).
+fn create_unique_temp_file(
+    parent: &Path,
+    ext: &str,
+    dest_path: &Path,
+) -> Result<(PathBuf, fs::File), OutputError> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = SEQUENCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let temp_name = format!(".tmp_{pid}_{seq}_{nanos}.{ext}.tmp");
+        let temp_path = parent.join(temp_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(OutputError::SaveFailed {
+                    path: dest_path.to_path_buf(),
+                    source: image::ImageError::IoError(e),
+                });
+            }
+        }
+    }
+
+    Err(OutputError::SaveFailed {
+        path: dest_path.to_path_buf(),
+        source: image::ImageError::IoError(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "Failed to allocate a unique temporary file after 64 attempts",
+        )),
+    })
+}
+
+/// Save a `DynamicImage` to the filesystem destination with optional JPEG quality, PNG preset,
+/// and explicit overwrite policy.
+///
+/// Uses a unique `create_new(true)` temporary file (never follows symlinks) and atomic commit:
+/// - When `!allow_overwrite` and destination is `OutputDestination::File`, atomically links or
+///   exclusively creates the target so concurrent races cannot silently overwrite existing files.
+/// - When `allow_overwrite` is true (or destination is an auto-reserved filename), atomically
+///   replaces the target via `fs::rename` with copy fallback.
+pub fn save_image_with_policy(
     image: &DynamicImage,
     destination: &OutputDestination,
     format: ImageFormat,
     quality: Option<u8>,
     png_compression: PngCompression,
+    allow_overwrite: bool,
 ) -> Result<PathBuf, OutputError> {
+    let is_explicit_file = matches!(destination, OutputDestination::File(_));
     let file_path = resolve_output_path(destination, format)?;
+
+    if !allow_overwrite && is_explicit_file && fs::symlink_metadata(&file_path).is_ok() {
+        return Err(OutputError::SaveFailed {
+            path: file_path,
+            source: image::ImageError::IoError(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "Target file already exists and allow_overwrite is false",
+            )),
+        });
+    }
+
     debug!(
-        "Saving image ({:?}, quality={:?}, png_compression={:?}) to: {:?}",
-        format, quality, png_compression, file_path
+        "Saving image ({:?}, quality={:?}, png_compression={:?}, allow_overwrite={}) to: {:?}",
+        format, quality, png_compression, allow_overwrite, file_path
     );
 
     let parent = file_path.parent().unwrap_or_else(|| Path::new("."));
-    let temp_name = format!(
-        ".tmp_{}_{}_{}.tmp",
-        std::process::id(),
-        SEQUENCE_COUNTER.fetch_add(1, Ordering::Relaxed),
-        format.extension()
-    );
-    let temp_path = parent.join(temp_name);
+    let (temp_path, temp_file) = create_unique_temp_file(parent, format.extension(), &file_path)?;
 
     let write_res = (|| -> Result<(), OutputError> {
+        use std::io::Write;
         if format == ImageFormat::Png {
-            let file = fs::File::create(&temp_path).map_err(|e| OutputError::SaveFailed {
-                path: file_path.clone(),
-                source: image::ImageError::IoError(e),
-            })?;
-            let mut writer = std::io::BufWriter::with_capacity(128 * 1024, file);
+            let mut writer = std::io::BufWriter::with_capacity(128 * 1024, temp_file);
             encode_png_to_writer(image, &mut writer, png_compression).map_err(|e| {
                 OutputError::SaveFailed {
                     path: file_path.clone(),
                     source: e,
                 }
             })?;
-            use std::io::Write;
             writer.flush().map_err(|e| OutputError::SaveFailed {
                 path: file_path.clone(),
                 source: image::ImageError::IoError(e),
             })?;
-        } else if format == ImageFormat::Jpeg && quality.is_some() {
-            let bytes = encode_image_bytes_with_options(image, format, quality, png_compression)?;
-            fs::write(&temp_path, bytes).map_err(|e| OutputError::SaveFailed {
+        } else {
+            let bytes = encode_image_bytes_with_options(image, format, quality, png_compression)
+                .map_err(|e| match e {
+                    OutputError::StdoutFailed(img_err) => OutputError::SaveFailed {
+                        path: file_path.clone(),
+                        source: img_err,
+                    },
+                    other => other,
+                })?;
+            let mut writer = std::io::BufWriter::with_capacity(128 * 1024, temp_file);
+            writer
+                .write_all(&bytes)
+                .map_err(|e| OutputError::SaveFailed {
+                    path: file_path.clone(),
+                    source: image::ImageError::IoError(e),
+                })?;
+            writer.flush().map_err(|e| OutputError::SaveFailed {
                 path: file_path.clone(),
                 source: image::ImageError::IoError(e),
             })?;
-        } else {
-            let image_format = match format {
-                ImageFormat::Png => image::ImageFormat::Png,
-                ImageFormat::Jpeg => image::ImageFormat::Jpeg,
-                ImageFormat::Webp => image::ImageFormat::WebP,
-                ImageFormat::Gif => image::ImageFormat::Gif,
-            };
-
-            image
-                .save_with_format(&temp_path, image_format)
-                .map_err(|e| OutputError::SaveFailed {
-                    path: file_path.clone(),
-                    source: e,
-                })?;
         }
         Ok(())
     })();
 
     if let Err(e) = write_res {
         let _ = fs::remove_file(&temp_path);
+        if !is_explicit_file {
+            let _ = fs::remove_file(&file_path);
+        }
         return Err(e);
     }
 
-    // Atomic replace / commit
+    if !allow_overwrite && is_explicit_file {
+        // Atomic no-clobber publish: hard_link fails with AlreadyExists if target exists or races.
+        match fs::hard_link(&temp_path, &file_path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&temp_path);
+                return Ok(file_path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&temp_path);
+                return Err(OutputError::SaveFailed {
+                    path: file_path,
+                    source: image::ImageError::IoError(e),
+                });
+            }
+            Err(_) => {
+                // Fallback for filesystems without hard-link support: exclusive create_new + copy.
+                let mut dest_file = match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&file_path)
+                {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let _ = fs::remove_file(&temp_path);
+                        return Err(OutputError::SaveFailed {
+                            path: file_path,
+                            source: image::ImageError::IoError(e),
+                        });
+                    }
+                };
+                let copy_res = (|| -> std::io::Result<()> {
+                    use std::io::Write;
+                    let mut src_file = fs::File::open(&temp_path)?;
+                    std::io::copy(&mut src_file, &mut dest_file)?;
+                    dest_file.flush()?;
+                    Ok(())
+                })();
+                drop(dest_file);
+                let _ = fs::remove_file(&temp_path);
+                if let Err(copy_err) = copy_res {
+                    let _ = fs::remove_file(&file_path);
+                    return Err(OutputError::SaveFailed {
+                        path: file_path,
+                        source: image::ImageError::IoError(copy_err),
+                    });
+                }
+                return Ok(file_path);
+            }
+        }
+    }
+
+    // Atomic replace / commit when overwriting is permitted or replacing our own auto-reserved file
     if let Err(_rename_err) = fs::rename(&temp_path, &file_path) {
         // Fallback for cross-device filesystems or Windows replace restrictions
         if let Err(copy_err) = fs::copy(&temp_path, &file_path) {
             let _ = fs::remove_file(&temp_path);
+            if !is_explicit_file {
+                let _ = fs::remove_file(&file_path);
+            }
             return Err(OutputError::SaveFailed {
                 path: file_path,
                 source: image::ImageError::IoError(copy_err),
@@ -587,6 +699,18 @@ pub fn save_image_with_options(
     }
 
     Ok(file_path)
+}
+
+/// Save a `DynamicImage` to the filesystem destination with optional JPEG quality and PNG preset.
+/// Uses a temporary file write and atomic replace strategy to prevent partial writes.
+pub fn save_image_with_options(
+    image: &DynamicImage,
+    destination: &OutputDestination,
+    format: ImageFormat,
+    quality: Option<u8>,
+    png_compression: PngCompression,
+) -> Result<PathBuf, OutputError> {
+    save_image_with_policy(image, destination, format, quality, png_compression, true)
 }
 
 /// Save a `DynamicImage` to the filesystem destination with optional JPEG quality (default fast PNG).
@@ -644,7 +768,7 @@ pub fn open_file_in_viewer(path: &Path) -> Result<(), OutputError> {
 /// A streaming GIF encoder that encodes and flushes frames incrementally to an underlying writer.
 /// Drastically reduces memory consumption by avoiding buffering all uncompressed frames in memory.
 pub struct GifStreamEncoder<W: std::io::Write> {
-    encoder: image::codecs::gif::GifEncoder<W>,
+    encoder: Option<image::codecs::gif::GifEncoder<W>>,
     delay: image::Delay,
     frame_count: u32,
     dimensions: Option<(u32, u32)>,
@@ -663,15 +787,15 @@ impl<W: std::io::Write> GifStreamEncoder<W> {
         let delay = Delay::from_numer_denom_ms(delay_ms, 1);
 
         Ok(Self {
-            encoder,
+            encoder: Some(encoder),
             delay,
             frame_count: 0,
             dimensions: None,
         })
     }
 
-    /// Encode a single RGBA frame immediately into the streaming GIF output.
-    pub fn encode_frame(&mut self, rgba: &image::RgbaImage) -> Result<(), OutputError> {
+    /// Encode an owned RGBA frame immediately into the streaming GIF output without cloning the buffer.
+    pub fn encode_frame_owned(&mut self, rgba: image::RgbaImage) -> Result<(), OutputError> {
         use image::Frame;
 
         let (w, h) = (rgba.width(), rgba.height());
@@ -688,8 +812,19 @@ impl<W: std::io::Write> GifStreamEncoder<W> {
             self.dimensions = Some((w, h));
         }
 
-        let frame = Frame::from_parts(rgba.clone(), 0, 0, self.delay);
-        self.encoder
+        let encoder = self
+            .encoder
+            .as_mut()
+            .ok_or_else(|| OutputError::SaveFailed {
+                path: PathBuf::from("stream.gif"),
+                source: image::ImageError::IoError(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "GIF stream encoder already finished",
+                )),
+            })?;
+
+        let frame = Frame::from_parts(rgba, 0, 0, self.delay);
+        encoder
             .encode_frame(frame)
             .map_err(|e| OutputError::SaveFailed {
                 path: PathBuf::from("stream.gif"),
@@ -697,6 +832,18 @@ impl<W: std::io::Write> GifStreamEncoder<W> {
             })?;
 
         self.frame_count += 1;
+        Ok(())
+    }
+
+    /// Encode a single RGBA frame immediately into the streaming GIF output.
+    pub fn encode_frame(&mut self, rgba: &image::RgbaImage) -> Result<(), OutputError> {
+        self.encode_frame_owned(rgba.clone())
+    }
+
+    /// Finalize the GIF stream immediately by dropping the inner encoder (writing the GIF trailer
+    /// and flushing owned writers before callers inspect output metadata).
+    pub fn finish(&mut self) -> Result<(), OutputError> {
+        let _ = self.encoder.take();
         Ok(())
     }
 
@@ -747,8 +894,9 @@ pub fn save_animated_gif(
 
     let mut stream = GifStreamEncoder::create_file(path, fps)?;
     for frame in frames {
-        stream.encode_frame(&frame.to_rgba8())?;
+        stream.encode_frame_owned(frame.to_rgba8())?;
     }
+    stream.finish()?;
 
     Ok(())
 }
@@ -1095,6 +1243,13 @@ impl<W: std::io::Write + std::io::Seek> RecordingStreamEncoder<W> {
         }
     }
 
+    pub fn encode_frame_owned(&mut self, rgba: image::RgbaImage) -> Result<(), OutputError> {
+        match self {
+            RecordingStreamEncoder::Gif(s) => s.encode_frame_owned(rgba),
+            RecordingStreamEncoder::Webp(s) => s.encode_frame(&rgba),
+        }
+    }
+
     pub fn frame_count(&self) -> u32 {
         match self {
             RecordingStreamEncoder::Gif(s) => s.frame_count(),
@@ -1111,7 +1266,7 @@ impl<W: std::io::Write + std::io::Seek> RecordingStreamEncoder<W> {
 
     pub fn finish(&mut self) -> Result<(), OutputError> {
         match self {
-            RecordingStreamEncoder::Gif(_) => Ok(()),
+            RecordingStreamEncoder::Gif(s) => s.finish(),
             RecordingStreamEncoder::Webp(s) => s.finish(),
         }
     }
@@ -1507,7 +1662,8 @@ mod tests {
 
         // Compare against naive unstripped 4-channel RGBA PNG at the same Fast compression.
         let mut raw_rgba_png = std::io::Cursor::new(Vec::new());
-        img.write_to(&mut raw_rgba_png, image::ImageFormat::Png).unwrap();
+        img.write_to(&mut raw_rgba_png, image::ImageFormat::Png)
+            .unwrap();
         let naive_len = raw_rgba_png.into_inner().len();
 
         let fast_bytes =
@@ -1546,9 +1702,13 @@ mod tests {
         semi.put_pixel(10, 10, Rgba([10, 20, 30, 128]));
         assert!(!is_rgba8_opaque(&semi));
         let semi_img = DynamicImage::ImageRgba8(semi.clone());
-        let semi_bytes =
-            encode_image_bytes_with_options(&semi_img, ImageFormat::Png, None, PngCompression::Fast)
-                .unwrap();
+        let semi_bytes = encode_image_bytes_with_options(
+            &semi_img,
+            ImageFormat::Png,
+            None,
+            PngCompression::Fast,
+        )
+        .unwrap();
         let semi_decoded = image::load_from_memory(&semi_bytes).unwrap();
         assert_eq!(semi_decoded.color(), image::ColorType::Rgba8);
         assert_eq!(semi_decoded.to_rgba8(), semi);
@@ -1590,6 +1750,81 @@ mod tests {
         assert_eq!(dec_fast.to_rgba8(), rgba);
         assert_eq!(dec_bal.to_rgba8(), rgba);
 
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_save_image_with_policy_exclusive_no_overwrite() {
+        let img1 = DynamicImage::ImageRgba8(RgbaImage::from_pixel(8, 8, Rgba([10, 20, 30, 255])));
+        let img2 = DynamicImage::ImageRgba8(RgbaImage::from_pixel(8, 8, Rgba([200, 100, 50, 255])));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("rgc_exclusive_save_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let target = tmp_dir.join("shot.png");
+        let _ = fs::remove_file(&target);
+
+        // First write with allow_overwrite=false succeeds
+        save_image_with_policy(
+            &img1,
+            &OutputDestination::File(target.clone()),
+            ImageFormat::Png,
+            None,
+            PngCompression::Fast,
+            false,
+        )
+        .unwrap();
+
+        // Second write with allow_overwrite=false MUST fail and preserve original content
+        let err = save_image_with_policy(
+            &img2,
+            &OutputDestination::File(target.clone()),
+            ImageFormat::Png,
+            None,
+            PngCompression::Fast,
+            false,
+        );
+        assert!(err.is_err());
+        let decoded = image::open(&target).unwrap().to_rgba8();
+        assert_eq!(decoded.get_pixel(0, 0), &Rgba([10, 20, 30, 255]));
+
+        // Write with allow_overwrite=true replaces the file
+        save_image_with_policy(
+            &img2,
+            &OutputDestination::File(target.clone()),
+            ImageFormat::Png,
+            None,
+            PngCompression::Fast,
+            true,
+        )
+        .unwrap();
+        let decoded2 = image::open(&target).unwrap().to_rgba8();
+        assert_eq!(decoded2.get_pixel(0, 0), &Rgba([200, 100, 50, 255]));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_gif_stream_encoder_finish_flushes_trailer_before_drop() {
+        let tmp_dir = std::env::temp_dir().join(format!("rgc_gif_finish_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let target = tmp_dir.join("stream_finish.gif");
+
+        let mut stream = GifStreamEncoder::create_file(&target, 10).unwrap();
+        let frame = RgbaImage::from_pixel(16, 16, Rgba([255, 0, 0, 255]));
+        stream.encode_frame_owned(frame).unwrap();
+        // Finish BEFORE stream is dropped; file must already be flushed with GIF trailer (0x3B)
+        stream.finish().unwrap();
+
+        let bytes = fs::read(&target).unwrap();
+        assert!(bytes.len() > 10);
+        assert_eq!(&bytes[0..3], b"GIF");
+        assert_eq!(*bytes.last().unwrap(), 0x3B);
+
+        // Encoding after finish must return an error
+        let extra = RgbaImage::from_pixel(16, 16, Rgba([0, 255, 0, 255]));
+        assert!(stream.encode_frame_owned(extra).is_err());
+
+        drop(stream);
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

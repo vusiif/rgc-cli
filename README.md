@@ -498,8 +498,18 @@ Output:
 4. **`record_screen`**: Continuously record screen, window, or panorama over a specified duration into an animated WebP, animated GIF, or sequence of frames.
    - Arguments: `durationSecs` (number, required), `fps` (int, 1..30, default 5), `monitor` (int), `window` (string), `hwnd` (string|int), `pid` (int), `process` (string), `exact` (bool), `requireUnique` (bool), `includeNoise` (bool), `noFallback` (bool), `captureTimeoutMs` (int), `allMonitors` (bool), `cursor` (bool), `highlightCursor` (bool), `scale` (number), `maxDimension` (int), `outputPath` (string), `returnBase64` (bool).
 5. **`verify_action`**: Capture screen state before and after an interaction, verifying whether a localized visual UI change occurred within a radius around (x, y). Returns verification status, changed pixel stats, bounding box, and an annotated screenshot with click ripple feedback.
-   - Arguments: `x` (int, required), `y` (int, required), `radius` (int, default 100), `timeoutMs` (int, default 500), `threshold` (int, default 10), `monitor` (int), `window` (string), `hwnd` (string|int), `pid` (int), `process` (string), `exact` (bool), `requireUnique` (bool), `includeNoise` (bool), `noFallback` (bool), `captureTimeoutMs` (int), `pngCompression` (`"fast"` | `"balanced"` | `"best"`), `outputPath` (string), `returnBase64` (bool).
-6. **`doctor`**: Diagnostic check of display subsystem, active backend, and clipboard capabilities.
+   - Arguments: `x` (int, required), `y` (int, required), `radius` (int, default 100), `timeoutMs` (int, default 500), `threshold` (int, default 10), `monitor` (int), `window` (string), `hwnd` (string|int), `pid` (int), `process` (string), `exact` (bool), `requireUnique` (bool), `includeNoise` (bool), `clientOnly` (bool), `noFallback` (bool), `captureTimeoutMs` (int), `pngCompression` (`"fast"` | `"balanced"` | `"best"`), `allMonitors` (bool), `activeWindow` (bool), `cropToRoi` (bool), `allowOverwrite` (bool), `outputPath` (string), `returnBase64` (bool).
+6. **`find_template`**: Locate a template/icon image (file path or Base64) on the screen or target window with optional ROI and wait timeout, returning exact image and screen coordinates.
+   - Arguments: `template` (string, required), `threshold` (number `0.0..=1.0`, default `0.85`), `maxMatches` (int `1..=100`, default `1`), `region`/`roi` (string `"x,y,w,h"`), `monitor` (int), `window` (string), `hwnd` (string|int), `pid` (int), `process` (string), `exact` (bool), `requireUnique` (bool), `includeNoise` (bool), `noFallback` (bool), `captureTimeoutMs` (int), `waitTimeoutMs` (int `0..=60000`).
+7. **`capture_session`**: Stateful incremental screen capture session with in-memory baseline caching (256 MiB LRU), change diffing (`diffOnly`, `tileDiff`), optional SoM/accessibility fusion, and transactional baseline commits.
+   - Arguments: `sessionId` (string, required), `reset` (bool), `diffOnly` (bool), `tileDiff` (bool), `tileSize` (int `1..=1024`), `threshold` (int `0..=255`), `monitor` (int), `window` (string), `hwnd` (string|int), `pid` (int), `process` (string), `exact` (bool), `requireUnique` (bool), `includeNoise` (bool), `activeWindow` (bool), `clientOnly` (bool), `noFallback` (bool), `captureTimeoutMs` (int), `aroundCursor` (int `10..=4096`), `waitStableMs` (int `0..=60000`), `waitTimeoutMs` (int `0..=60000`), `som` (bool), `accessibility` (bool), `scale` (number `0.01..=1.0`), `maxDimension` (int `1..=16384`), `format` (`"png"` | `"jpeg"` | `"webp"`), `pngCompression` (`"fast"` | `"balanced"` | `"best"`), `allowOverwrite` (bool), `outputPath` (string), `returnBase64` (bool).
+8. **`doctor`**: Diagnostic check of display subsystem, active backend, and clipboard capabilities.
+
+### Exposed MCP Prompts
+
+- **`inspect_screen`**: Guided screen inspection workflow prompt.
+- **`verify_ui_action`**: Guided before/after interaction verification prompt (requires `action`).
+- **`diagnose_system`**: System diagnostics and capture troubleshooting prompt.
 
 ### Exposed MCP Resources & Subscriptions
 

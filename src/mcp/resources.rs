@@ -8,7 +8,35 @@ use crate::mcp::base64::base64_encode;
 use crate::mcp::types::{JsonRpcError, JsonRpcNotification, ResourceContent, ResourceReadResult};
 use crate::output;
 
+/// Maximum concurrent active MCP resource subscriptions allowed.
+pub const MAX_SUBSCRIPTIONS: usize = 32;
+
 static SUBSCRIPTIONS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// Validate whether a resource URI matches a supported `screen://` resource endpoint.
+pub fn is_valid_resource_uri(uri: &str) -> bool {
+    if matches!(
+        uri,
+        "screen://current"
+            | "screen://primary"
+            | "screen://all"
+            | "screen://panorama"
+            | "screen://diagnostics"
+            | "screen://doctor"
+    ) {
+        return true;
+    }
+
+    if let Some(idx_str) = uri.strip_prefix("screen://monitor/") {
+        return !idx_str.trim().is_empty() && idx_str.trim().parse::<usize>().is_ok();
+    }
+
+    if let Some(win_id_str) = uri.strip_prefix("screen://window/") {
+        return !win_id_str.trim().is_empty();
+    }
+
+    false
+}
 
 /// Retrieve all currently subscribed resource URIs.
 pub fn get_subscriptions() -> Vec<String> {
@@ -17,11 +45,36 @@ pub fn get_subscriptions() -> Vec<String> {
     set.iter().cloned().collect()
 }
 
-/// Subscribe a resource URI for live change notifications.
-pub fn subscribe_resource(uri: &str) -> bool {
+/// Validate and subscribe a resource URI for live change notifications, enforcing URI validity
+/// and the `MAX_SUBSCRIPTIONS` cap.
+pub fn try_subscribe_resource(uri: &str) -> Result<bool, JsonRpcError> {
+    if !is_valid_resource_uri(uri) {
+        return Err(JsonRpcError {
+            code: -32002,
+            message: format!("Unknown or invalid resource URI: '{uri}'"),
+            data: None,
+        });
+    }
+
     let mut guard = SUBSCRIPTIONS.lock().unwrap_or_else(|e| e.into_inner());
     let set = guard.get_or_insert_with(HashSet::new);
-    set.insert(uri.to_string())
+    if set.contains(uri) {
+        return Ok(false);
+    }
+    if set.len() >= MAX_SUBSCRIPTIONS {
+        return Err(JsonRpcError {
+            code: -32000,
+            message: format!("Maximum active resource subscriptions ({MAX_SUBSCRIPTIONS}) reached"),
+            data: None,
+        });
+    }
+    Ok(set.insert(uri.to_string()))
+}
+
+/// Subscribe a resource URI for live change notifications.
+/// Returns `false` if the URI is invalid, already subscribed, or the subscription cap is reached.
+pub fn subscribe_resource(uri: &str) -> bool {
+    try_subscribe_resource(uri).unwrap_or(false)
 }
 
 /// Unsubscribe a resource URI from live change notifications.
@@ -273,4 +326,58 @@ fn hash_image_sample(img: &image::DynamicImage) -> u64 {
 
     raw.len().hash(&mut hasher);
     hasher.finish()
+}
+
+#[cfg(test)]
+pub(crate) static SUBSCRIPTION_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_valid_resource_uri_and_subscription_cap() {
+        let _guard = SUBSCRIPTION_TEST_LOCK.lock().unwrap();
+        clear_subscriptions();
+
+        // Unknown / malformed URIs must be rejected
+        for bad in [
+            "",
+            "http://example.com",
+            "screen://unknown",
+            "screen://monitor/",
+            "screen://monitor/abc",
+            "screen://window/",
+            "screen://window/   ",
+        ] {
+            assert!(
+                !is_valid_resource_uri(bad),
+                "Expected '{bad}' to be invalid"
+            );
+            assert!(try_subscribe_resource(bad).is_err());
+            assert!(!subscribe_resource(bad));
+        }
+
+        // Valid URIs up to MAX_SUBSCRIPTIONS succeed
+        for i in 0..MAX_SUBSCRIPTIONS {
+            let uri = format!("screen://monitor/{i}");
+            assert!(
+                try_subscribe_resource(&uri).unwrap(),
+                "Expected subscription #{i} to succeed"
+            );
+        }
+        assert_eq!(get_subscriptions().len(), MAX_SUBSCRIPTIONS);
+
+        // Duplicate existing subscription is idempotent (Ok(false))
+        assert!(!try_subscribe_resource("screen://monitor/0").unwrap());
+
+        // Exceeding MAX_SUBSCRIPTIONS must be rejected
+        let overflow_err = try_subscribe_resource("screen://current").unwrap_err();
+        assert!(overflow_err
+            .message
+            .contains("Maximum active resource subscriptions"));
+        assert!(!subscribe_resource("screen://current"));
+
+        clear_subscriptions();
+    }
 }

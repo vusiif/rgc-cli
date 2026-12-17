@@ -188,17 +188,25 @@ pub fn apply_redaction(
                 return;
             }
 
-            let sub_img = image::imageops::crop_imm(img, x0, y0, sub_w, sub_h).to_image();
-            let dyn_sub = DynamicImage::ImageRgba8(sub_img);
+            // Borrow a zero-copy SubImage view of the masked region and resize directly on
+            // RgbaImage buffers (avoiding full-region to_image() and DynamicImage::to_rgba8() clones).
+            let sub_view = image::imageops::crop_imm(img, x0, y0, sub_w, sub_h);
 
             // 8x downsample + bilinear upsample provides fast, zero-dependency visual blur
             let down_w = (sub_w / 8).max(1);
             let down_h = (sub_h / 8).max(1);
-            let downscaled =
-                dyn_sub.resize_exact(down_w, down_h, image::imageops::FilterType::Triangle);
-            let blurred = downscaled
-                .resize_exact(sub_w, sub_h, image::imageops::FilterType::Triangle)
-                .to_rgba8();
+            let downscaled = image::imageops::resize(
+                &*sub_view,
+                down_w,
+                down_h,
+                image::imageops::FilterType::Triangle,
+            );
+            let blurred = image::imageops::resize(
+                &downscaled,
+                sub_w,
+                sub_h,
+                image::imageops::FilterType::Triangle,
+            );
 
             let b_raw = blurred.as_raw();
             let img_raw = img.as_mut();
@@ -1059,6 +1067,27 @@ mod tests {
         // Test out of bounds / zero dimension defense
         apply_redaction(&mut img, 200, 200, 50, 50, MaskEffect::Transparent);
         apply_redaction(&mut img, 10, 10, 0, 0, MaskEffect::Transparent);
+    }
+
+    #[test]
+    fn test_apply_redaction_blur_isolates_masked_subregion() {
+        // Fill image with solid red, except a solid blue 40x40 region at (50, 50).
+        let mut img = RgbaImage::from_pixel(100, 100, Rgba([255, 0, 0, 255]));
+        for y in 50..90 {
+            for x in 50..90 {
+                img.put_pixel(x, y, Rgba([0, 0, 255, 255]));
+            }
+        }
+
+        apply_redaction(&mut img, 50, 50, 40, 40, MaskEffect::Blur);
+
+        // Blurred sub-region must only sample inside (50..90, 50..90) and stay pure blue.
+        assert_eq!(img.get_pixel(60, 60), &Rgba([0, 0, 255, 255]));
+        assert_eq!(img.get_pixel(50, 50), &Rgba([0, 0, 255, 255]));
+        assert_eq!(img.get_pixel(89, 89), &Rgba([0, 0, 255, 255]));
+        // Surrounding pixels outside the mask remain pure red.
+        assert_eq!(img.get_pixel(49, 50), &Rgba([255, 0, 0, 255]));
+        assert_eq!(img.get_pixel(90, 89), &Rgba([255, 0, 0, 255]));
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! eliminating redundant image disk roundtrips and drastically reducing multimodal token consumption.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,7 @@ use crate::mcp::tools::{capture_error_to_tool_result, validate_mcp_output_path};
 use crate::mcp::types::{ToolCallResult, ToolContent, ToolDefinition};
 use crate::mcp::validation::{
     parse_mcp_capture_timeout_ms, parse_mcp_png_compression, parse_mcp_window_selector,
+    parse_optional_u32_range, parse_optional_u8_range,
 };
 use crate::output::{self, OutputDestination};
 use crate::pipeline::{execute_image_pipeline, PipelineOptions};
@@ -42,9 +44,16 @@ pub struct SessionRecord {
     pub target_fingerprint: String,
 }
 
+#[derive(Debug, Clone)]
+struct SessionEntry {
+    record: SessionRecord,
+    access_seq: u64,
+}
+
 #[derive(Clone, Default)]
 pub struct SessionManager {
-    sessions: Arc<Mutex<HashMap<String, SessionRecord>>>,
+    sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
+    next_seq: Arc<AtomicU64>,
 }
 
 static GLOBAL_SESSIONS: OnceLock<SessionManager> = OnceLock::new();
@@ -57,16 +66,25 @@ impl SessionManager {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            next_seq: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    fn prune_expired(map: &mut HashMap<String, SessionRecord>) {
-        let now = Instant::now();
-        map.retain(|_, record| now.saturating_duration_since(record.last_accessed) < SESSION_TTL);
+    fn next_access_seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    fn total_cache_bytes(map: &HashMap<String, SessionRecord>) -> usize {
-        map.values().map(|r| r.last_image.as_bytes().len()).sum()
+    fn prune_expired(map: &mut HashMap<String, SessionEntry>) {
+        let now = Instant::now();
+        map.retain(|_, entry| {
+            now.saturating_duration_since(entry.record.last_accessed) < SESSION_TTL
+        });
+    }
+
+    fn total_cache_bytes(map: &HashMap<String, SessionEntry>) -> usize {
+        map.values()
+            .map(|e| e.record.last_image.as_bytes().len())
+            .sum()
     }
 
     /// Prune expired sessions older than TTL and evict oldest if capacity or memory budget exceeded.
@@ -78,7 +96,7 @@ impl SessionManager {
             {
                 if let Some(oldest_key) = map
                     .iter()
-                    .min_by_key(|(_, r)| r.last_accessed)
+                    .min_by_key(|(_, e)| e.access_seq)
                     .map(|(k, _)| k.clone())
                 {
                     map.remove(&oldest_key);
@@ -92,9 +110,10 @@ impl SessionManager {
     pub fn get(&self, session_id: &str) -> Option<SessionRecord> {
         let mut map = self.sessions.lock().ok()?;
         Self::prune_expired(&mut map);
-        if let Some(record) = map.get_mut(session_id) {
-            record.last_accessed = Instant::now();
-            Some(record.clone())
+        if let Some(entry) = map.get_mut(session_id) {
+            entry.record.last_accessed = Instant::now();
+            entry.access_seq = self.next_access_seq();
+            Some(entry.record.clone())
         } else {
             None
         }
@@ -113,31 +132,74 @@ impl SessionManager {
         frame_index: u64,
         target_fingerprint: String,
     ) {
+        self.update_with_target_and_budget(
+            session_id,
+            image,
+            frame_index,
+            target_fingerprint,
+            MAX_SESSION_CACHE_BYTES,
+        );
+    }
+
+    fn update_with_target_and_budget(
+        &self,
+        session_id: String,
+        image: Arc<DynamicImage>,
+        frame_index: u64,
+        target_fingerprint: String,
+        max_cache_bytes: usize,
+    ) {
         if let Ok(mut map) = self.sessions.lock() {
             Self::prune_expired(&mut map);
             let img_bytes = image.as_bytes().len();
-            // Evict if capacity or memory limit is exceeded
-            while (!map.contains_key(&session_id) && map.len() >= MAX_CONCURRENT_SESSIONS)
-                || (Self::total_cache_bytes(&map) + img_bytes > MAX_SESSION_CACHE_BYTES
-                    && !map.is_empty())
+            if img_bytes > max_cache_bytes {
+                log::warn!(
+                    "Skipping session '{}' baseline cache: image size ({} bytes) exceeds budget ({} bytes)",
+                    session_id,
+                    img_bytes,
+                    max_cache_bytes
+                );
+                map.remove(&session_id);
+                return;
+            }
+
+            let is_update = map.contains_key(&session_id);
+            let existing_bytes = map
+                .get(&session_id)
+                .map(|e| e.record.last_image.as_bytes().len())
+                .unwrap_or(0);
+            let mut projected_total = Self::total_cache_bytes(&map)
+                .saturating_sub(existing_bytes)
+                .saturating_add(img_bytes);
+
+            // Evict oldest other sessions until capacity and memory budgets are satisfied
+            while (!is_update && map.len() >= MAX_CONCURRENT_SESSIONS)
+                || projected_total > max_cache_bytes
             {
-                if let Some(oldest_key) = map
+                if let Some((oldest_key, oldest_bytes)) = map
                     .iter()
-                    .min_by_key(|(_, r)| r.last_accessed)
-                    .map(|(k, _)| k.clone())
+                    .filter(|(k, _)| *k != &session_id)
+                    .min_by_key(|(_, e)| e.access_seq)
+                    .map(|(k, e)| (k.clone(), e.record.last_image.as_bytes().len()))
                 {
                     map.remove(&oldest_key);
+                    projected_total = projected_total.saturating_sub(oldest_bytes);
                 } else {
                     break;
                 }
             }
+
+            let seq = self.next_access_seq();
             map.insert(
                 session_id,
-                SessionRecord {
-                    last_image: image,
-                    frame_index,
-                    last_accessed: Instant::now(),
-                    target_fingerprint,
+                SessionEntry {
+                    record: SessionRecord {
+                        last_image: image,
+                        frame_index,
+                        last_accessed: Instant::now(),
+                        target_fingerprint,
+                    },
+                    access_seq: seq,
                 },
             );
         }
@@ -353,27 +415,40 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    let threshold = arguments
-        .get("threshold")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(16)
-        .clamp(1, 255) as u8;
+    let threshold = match parse_optional_u8_range(arguments, "threshold", 0, 255) {
+        Ok(t) => t.unwrap_or(16),
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
 
     let tiles_flag = arguments
         .get("tiles")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let tile_size = arguments
-        .get("tileSize")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(64)
-        .clamp(16, 512) as u32;
+    let tile_size = match parse_optional_u32_range(arguments, "tileSize", 16, 512) {
+        Ok(sz) => sz.unwrap_or(64),
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
 
-    let monitor = arguments
-        .get("monitor")
-        .and_then(|v| v.as_u64())
-        .map(|v| v as usize);
+    let monitor = match parse_optional_u32_range(arguments, "monitor", 0, u32::MAX) {
+        Ok(m) => m.map(|v| v as usize),
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
 
     let window_selector = match parse_mcp_window_selector(arguments) {
         Ok(sel) => sel,
@@ -405,29 +480,33 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
         }
     };
 
-    let scale = arguments.get("scale").and_then(|v| v.as_f64());
-    if let Some(s) = scale {
-        if !s.is_finite() || s <= 0.0 || s > 1.0 {
-            return ToolCallResult {
-                content: vec![ToolContent::Text {
-                    text: format!("Invalid scale '{s}': expected a number between 0.01 and 1.0"),
-                }],
-                is_error: true,
-            };
-        }
-    }
-
-    let max_dimension =
-        match crate::mcp::validation::parse_optional_u32_range(arguments, "maxDimension", 1, 16384)
-        {
-            Ok(d) => d,
-            Err(e) => {
+    let scale = match arguments.get("scale") {
+        None => None,
+        Some(v) if v.is_null() => None,
+        Some(v) => match v.as_f64() {
+            Some(s) if s.is_finite() && (0.01..=1.0).contains(&s) => Some(s),
+            _ => {
                 return ToolCallResult {
-                    content: vec![ToolContent::Text { text: e }],
+                    content: vec![ToolContent::Text {
+                        text: format!(
+                            "Invalid scale '{v}': expected a number between 0.01 and 1.0"
+                        ),
+                    }],
                     is_error: true,
                 };
             }
-        };
+        },
+    };
+
+    let max_dimension = match parse_optional_u32_range(arguments, "maxDimension", 1, 16384) {
+        Ok(d) => d,
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
 
     let cursor_flag = arguments
         .get("cursor")
@@ -443,11 +522,22 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let explicit_format = match arguments.get("format").and_then(|v| v.as_str()) {
-        Some("webp") => Some(crate::cli::ImageFormat::Webp),
-        Some("jpeg") | Some("jpg") => Some(crate::cli::ImageFormat::Jpeg),
-        Some("png") => Some(crate::cli::ImageFormat::Png),
-        _ => None,
+    let explicit_format = match arguments.get("format") {
+        None => None,
+        Some(v) if v.is_null() => None,
+        Some(v) => match v.as_str() {
+            Some("webp") => Some(crate::cli::ImageFormat::Webp),
+            Some("jpeg") | Some("jpg") => Some(crate::cli::ImageFormat::Jpeg),
+            Some("png") => Some(crate::cli::ImageFormat::Png),
+            _ => {
+                return ToolCallResult {
+                    content: vec![ToolContent::Text {
+                        text: format!("Invalid format '{v}': expected 'png', 'webp', or 'jpeg'"),
+                    }],
+                    is_error: true,
+                };
+            }
+        },
     };
 
     let privacy_policy = match crate::mcp::validation::parse_mcp_privacy_policy(arguments) {
@@ -526,32 +616,98 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
         capture::CaptureTarget::Monitor { index: monitor }
     };
 
-    let wait_stable_ms = arguments
-        .get("waitStableMs")
-        .and_then(|v| v.as_u64())
-        .filter(|&ms| ms > 0);
-    let wait_timeout_ms = arguments
-        .get("waitTimeoutMs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(5000);
+    let wait_stable_ms = match parse_optional_u32_range(arguments, "waitStableMs", 0, 60_000) {
+        Ok(ms) => ms.filter(|&v| v > 0).map(u64::from),
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
+    let wait_timeout_ms = match parse_optional_u32_range(arguments, "waitTimeoutMs", 0, 60_000) {
+        Ok(ms) => ms.map(u64::from).unwrap_or(5000),
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
 
-    let mut capture_once = || capture::capture_unified(target.clone(), None, CoordMode::Logical);
+    let format = match &output_path {
+        Some(path) => match output::validate_and_infer_format(
+            &OutputDestination::File(path.clone()),
+            explicit_format,
+        ) {
+            Ok(fmt) => fmt,
+            Err(e) => {
+                return ToolCallResult {
+                    content: vec![ToolContent::Text {
+                        text: format!("Invalid format/outputPath combination: {e}"),
+                    }],
+                    is_error: true,
+                };
+            }
+        },
+        None => explicit_format.unwrap_or(crate::cli::ImageFormat::Png),
+    };
+
+    enum SessionWaitErr {
+        Capture(capture::CaptureError),
+        Pipeline(crate::api::ApiError),
+    }
+
+    let has_privacy_rules = !privacy_policy.mask_regions.is_empty()
+        || !privacy_policy.mask_windows.is_empty()
+        || !privacy_policy.exclude_windows.is_empty();
+    let sanitize_in_wait = wait_stable_ms.is_some() && has_privacy_rules;
+
+    let mut capture_once = || -> Result<capture::UnifiedCaptured, SessionWaitErr> {
+        let mut cap = capture::capture_unified(target.clone(), None, CoordMode::Logical)
+            .map_err(SessionWaitErr::Capture)?;
+        if sanitize_in_wait {
+            cap.image = crate::pipeline::sanitize_raw_frame(
+                cap.image,
+                cap.scale_factor,
+                cap.crop_offset,
+                Some(cap.origin),
+                CoordMode::Logical,
+                &privacy_policy,
+            )
+            .map_err(SessionWaitErr::Pipeline)?;
+        }
+        Ok(cap)
+    };
+
+    let render_session_err = |err: SessionWaitErr| match err {
+        SessionWaitErr::Capture(e) => capture_error_to_tool_result("Session capture failed", e),
+        SessionWaitErr::Pipeline(e) => {
+            let stage = e.stage.as_deref().unwrap_or("pipeline");
+            ToolCallResult {
+                content: vec![ToolContent::Text {
+                    text: format!("Pipeline execution error ({stage}): {}", e.message),
+                }],
+                is_error: true,
+            }
+        }
+    };
 
     let c = if let Some(stable_ms) = wait_stable_ms {
         match capture::wait_for_visual_stability(
             &mut capture_once,
-            16,
+            threshold,
             std::time::Duration::from_millis(stable_ms),
             std::time::Duration::from_millis(wait_timeout_ms),
             std::time::Duration::from_millis(100),
         ) {
             Ok((c, _)) => c,
-            Err(err) => return capture_error_to_tool_result("Session capture failed", err),
+            Err(err) => return render_session_err(err),
         }
     } else {
         match capture_once() {
             Ok(c) => c,
-            Err(err) => return capture_error_to_tool_result("Session capture failed", err),
+            Err(err) => return render_session_err(err),
         }
     };
 
@@ -570,9 +726,21 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
         scale,
         max_dimension,
         som: som_flag,
-        manual_masks: privacy_policy.mask_regions,
-        mask_windows: privacy_policy.mask_windows,
-        exclude_windows: privacy_policy.exclude_windows,
+        manual_masks: if sanitize_in_wait {
+            Vec::new()
+        } else {
+            privacy_policy.mask_regions
+        },
+        mask_windows: if sanitize_in_wait {
+            Vec::new()
+        } else {
+            privacy_policy.mask_windows
+        },
+        exclude_windows: if sanitize_in_wait {
+            Vec::new()
+        } else {
+            privacy_policy.exclude_windows
+        },
         allow_missing_mask: privacy_policy.allow_missing_mask,
         target_window_id: c.window_id,
         ..Default::default()
@@ -760,38 +928,12 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
     let remapped_elements: Option<Vec<crate::api::UiElement>> =
         pipeline_res.elements.map(|elems| {
             if is_diff_cropped {
-                let crop_x = diff_crop_offset.0;
-                let crop_y = diff_crop_offset.1;
-                let crop_w = output_img.width();
-                let crop_h = output_img.height();
-
-                elems
-                    .into_iter()
-                    .filter_map(|mut el| {
-                        let ex2 = el.x.saturating_add(el.width);
-                        let ey2 = el.y.saturating_add(el.height);
-                        let cx2 = crop_x.saturating_add(crop_w);
-                        let cy2 = crop_y.saturating_add(crop_h);
-
-                        // Exclude elements completely outside the cropped bounding box
-                        if ex2 <= crop_x || el.x >= cx2 || ey2 <= crop_y || el.y >= cy2 {
-                            return None;
-                        }
-
-                        let new_x1 = el.x.max(crop_x);
-                        let new_y1 = el.y.max(crop_y);
-                        let new_x2 = ex2.min(cx2);
-                        let new_y2 = ey2.min(cy2);
-
-                        el.x = new_x1.saturating_sub(crop_x);
-                        el.y = new_y1.saturating_sub(crop_y);
-                        el.width = new_x2.saturating_sub(new_x1);
-                        el.height = new_y2.saturating_sub(new_y1);
-                        el.center_x = el.x + el.width / 2;
-                        el.center_y = el.y + el.height / 2;
-                        Some(el)
-                    })
-                    .collect()
+                remap_elements_for_diff_crop(
+                    elems,
+                    diff_crop_offset,
+                    (output_img.width(), output_img.height()),
+                    &final_transform,
+                )
             } else {
                 elems
             }
@@ -805,21 +947,17 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
         }
     }
 
-    let format = match &output_path {
-        Some(path) => output::validate_and_infer_format(
-            &OutputDestination::File(path.clone()),
-            explicit_format,
-        )
-        .unwrap_or(explicit_format.unwrap_or(crate::cli::ImageFormat::Png)),
-        None => explicit_format.unwrap_or(crate::cli::ImageFormat::Png),
-    };
-
     // Save to disk if requested
     if let Some(ref path) = output_path {
         let destination = OutputDestination::File(path.clone());
-        if let Err(e) =
-            output::save_image_with_options(&output_img, &destination, format, None, png_compression)
-        {
+        if let Err(e) = output::save_image_with_policy(
+            &output_img,
+            &destination,
+            format,
+            None,
+            png_compression,
+            allow_overwrite,
+        ) {
             return ToolCallResult {
                 content: vec![ToolContent::Text {
                     text: format!("Failed to save session image: {e}"),
@@ -869,6 +1007,55 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
     }
 }
 
+/// Remap detected SoM UI elements into a diff-cropped sub-image, recomputing both image-space
+/// and screen-space coordinates via `final_transform` for partially cropped elements.
+fn remap_elements_for_diff_crop(
+    elems: Vec<crate::api::UiElement>,
+    diff_crop_offset: (u32, u32),
+    output_size: (u32, u32),
+    final_transform: &crate::coords::CoordinateTransform,
+) -> Vec<crate::api::UiElement> {
+    let crop_x = diff_crop_offset.0;
+    let crop_y = diff_crop_offset.1;
+    let crop_w = output_size.0;
+    let crop_h = output_size.1;
+
+    elems
+        .into_iter()
+        .filter_map(|mut el| {
+            let ex2 = el.x.saturating_add(el.width);
+            let ey2 = el.y.saturating_add(el.height);
+            let cx2 = crop_x.saturating_add(crop_w);
+            let cy2 = crop_y.saturating_add(crop_h);
+
+            // Exclude elements completely outside the cropped bounding box
+            if ex2 <= crop_x || el.x >= cx2 || ey2 <= crop_y || el.y >= cy2 {
+                return None;
+            }
+
+            let new_x1 = el.x.max(crop_x);
+            let new_y1 = el.y.max(crop_y);
+            let new_x2 = ex2.min(cx2);
+            let new_y2 = ey2.min(cy2);
+
+            el.x = new_x1.saturating_sub(crop_x);
+            el.y = new_y1.saturating_sub(crop_y);
+            el.width = new_x2.saturating_sub(new_x1);
+            el.height = new_y2.saturating_sub(new_y1);
+            el.center_x = el.x + el.width / 2;
+            el.center_y = el.y + el.height / 2;
+
+            let (sx, sy) = final_transform.image_to_screen(el.x, el.y);
+            let (scx, scy) = final_transform.image_to_screen(el.center_x, el.center_y);
+            el.screen_x = Some(sx);
+            el.screen_y = Some(sy);
+            el.screen_center_x = Some(scx);
+            el.screen_center_y = Some(scy);
+            Some(el)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -897,12 +1084,10 @@ mod tests {
         let manager = SessionManager::new();
         let dummy_img = DynamicImage::new_rgba8(10, 10);
 
-        // Fill up to maximum concurrent capacity (16 sessions)
+        // Fill up to maximum concurrent capacity (16 sessions) — deterministic via monotonic access_seq
         for i in 0..MAX_CONCURRENT_SESSIONS {
             let id = format!("session-{i:02}");
             manager.update(id, dummy_img.clone(), i as u64);
-            // Tiny sleep or monotonic clock tick ensures unique last_accessed timestamps
-            std::thread::sleep(Duration::from_millis(2));
         }
 
         // Verify all 16 sessions are retained and get() does NOT evict any session
@@ -915,11 +1100,9 @@ mod tests {
         }
 
         // Access session-00 again so it is the most recently accessed
-        std::thread::sleep(Duration::from_millis(2));
         assert!(manager.get("session-00").is_some());
 
         // Update session-01 in place; should NOT evict any session
-        std::thread::sleep(Duration::from_millis(2));
         manager.update("session-01".to_string(), dummy_img.clone(), 999);
         assert_eq!(manager.get("session-01").unwrap().frame_index, 999);
         assert_eq!(
@@ -929,7 +1112,6 @@ mod tests {
 
         // Now insert session-16 (17th unique session)
         // Since session-02 was accessed earliest among the remaining sessions, it should be the LRU victim
-        std::thread::sleep(Duration::from_millis(2));
         manager.update("session-16".to_string(), dummy_img.clone(), 16);
 
         // Check map size remains capped at 16
@@ -943,6 +1125,121 @@ mod tests {
         assert!(manager.get("session-16").is_some());
         // session-02 was the LRU victim
         assert!(manager.get("session-02").is_none());
+    }
+
+    #[test]
+    fn test_session_manager_budget_subtracts_existing_and_skips_oversized() {
+        let manager = SessionManager::new();
+        // Each 10x10 RGBA8 image is 400 bytes
+        let img_400 = Arc::new(DynamicImage::new_rgba8(10, 10));
+        // Budget = 900 bytes (fits two 400-byte sessions = 800 bytes)
+        manager.update_with_target_and_budget(
+            "s1".to_string(),
+            img_400.clone(),
+            1,
+            String::new(),
+            900,
+        );
+        manager.update_with_target_and_budget(
+            "s2".to_string(),
+            img_400.clone(),
+            1,
+            String::new(),
+            900,
+        );
+        assert!(manager.get("s1").is_some());
+        assert!(manager.get("s2").is_some());
+
+        // Updating s1 in place with another 400-byte image must subtract s1's old 400 bytes
+        // (800 - 400 + 400 = 800 <= 900) and MUST NOT evict s2!
+        manager.update_with_target_and_budget(
+            "s1".to_string(),
+            img_400.clone(),
+            2,
+            String::new(),
+            900,
+        );
+        assert_eq!(manager.get("s1").unwrap().frame_index, 2);
+        assert!(manager.get("s2").is_some());
+
+        // Oversized image (20x20 RGBA8 = 1600 bytes > 900 budget) must be skipped WITHOUT evicting s1/s2
+        let img_oversized = Arc::new(DynamicImage::new_rgba8(20, 20));
+        manager.update_with_target_and_budget(
+            "s3".to_string(),
+            img_oversized,
+            1,
+            String::new(),
+            900,
+        );
+        assert!(manager.get("s3").is_none());
+        assert!(manager.get("s1").is_some());
+        assert!(manager.get("s2").is_some());
+    }
+
+    #[test]
+    fn test_remap_elements_for_partially_cropped_som_updates_screen_coords() {
+        use crate::coords::CoordinateTransform;
+
+        // Monitor origin (100, 50), scale 1.0, diff crop offset (80, 40), output size (100, 100)
+        let final_transform = CoordinateTransform::new(
+            (100, 50),
+            1.0,
+            (0, 0),
+            1.0,
+            (80, 40),
+            (500, 500),
+            (100, 100),
+        );
+
+        // Element spans [60..120, 20..80] in pre-crop image; diff crop starts at (80, 40)
+        // So visible clipped slice is [80..120, 40..80] -> local [0..40, 0..40], center (20, 20)
+        // In screen coords: top-left (100+80, 50+40) = (180, 90), center (100+100, 50+60) = (200, 110)
+        let elem = crate::api::UiElement {
+            id: 1,
+            x: 60,
+            y: 20,
+            width: 60,
+            height: 60,
+            center_x: 90,
+            center_y: 50,
+            screen_x: Some(160),
+            screen_y: Some(70),
+            screen_center_x: Some(190),
+            screen_center_y: Some(100),
+            role: None,
+            label: None,
+            enabled: None,
+            source: None,
+        };
+
+        let remapped =
+            remap_elements_for_diff_crop(vec![elem], (80, 40), (100, 100), &final_transform);
+        assert_eq!(remapped.len(), 1);
+        let el = &remapped[0];
+        assert_eq!((el.x, el.y, el.width, el.height), (0, 0, 40, 40));
+        assert_eq!((el.center_x, el.center_y), (20, 20));
+        assert_eq!(el.screen_x, Some(180));
+        assert_eq!(el.screen_y, Some(90));
+        assert_eq!(el.screen_center_x, Some(200));
+        assert_eq!(el.screen_center_y, Some(110));
+    }
+
+    #[test]
+    fn test_capture_session_rejects_excessive_wait_timeout_and_invalid_threshold() {
+        let res_to = execute_capture_session_tool(&serde_json::json!({
+            "waitTimeoutMs": 120_000
+        }));
+        assert!(res_to.is_error);
+
+        let res_thr = execute_capture_session_tool(&serde_json::json!({
+            "threshold": 300
+        }));
+        assert!(res_thr.is_error);
+
+        let res_tile = execute_capture_session_tool(&serde_json::json!({
+            "tileSize": 9999
+        }));
+        assert!(res_tile.is_error);
     }
 
     #[test]

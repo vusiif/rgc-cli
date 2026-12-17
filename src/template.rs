@@ -13,6 +13,15 @@ use image::{DynamicImage, GenericImageView, Rgba, RgbaImage};
 use crate::api::TemplateMatchResult;
 use crate::coords::CoordinateTransform;
 
+/// Maximum number of template matches returned per search to prevent untrusted OOM allocations.
+pub const MAX_TEMPLATE_MATCHES: usize = 256;
+
+/// Maximum total approximate memory retained by the preprocessed template cache (64 MiB).
+const MAX_TEMPLATE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum number of entries retained in the preprocessed template cache.
+const MAX_TEMPLATE_CACHE_ENTRIES: usize = 64;
+
 /// Configuration options for template/icon matching.
 #[derive(Debug, Clone)]
 pub struct TemplateMatchOptions {
@@ -235,13 +244,103 @@ impl PreparedTemplate {
             template_norm,
         })
     }
+
+    /// Approximate heap and struct memory usage in bytes for template cache budgeting.
+    fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.normalized_pixels
+                    .len()
+                    .saturating_mul(std::mem::size_of::<f32>()),
+            )
+            .saturating_add(
+                self.active_offsets
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(usize, usize, f32)>()),
+            )
+    }
 }
 
-type CachedTemplateMap = std::sync::Mutex<
-    std::collections::HashMap<u64, (std::sync::Arc<PreparedTemplate>, std::time::Instant)>,
->;
+struct TemplateCacheEntry {
+    template: std::sync::Arc<PreparedTemplate>,
+    bytes: usize,
+    last_access: u64,
+}
 
-static TEMPLATE_CACHE: std::sync::OnceLock<CachedTemplateMap> = std::sync::OnceLock::new();
+struct TemplateCache {
+    entries: std::collections::HashMap<u64, TemplateCacheEntry>,
+    total_bytes: usize,
+    access_seq: u64,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl TemplateCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            total_bytes: 0,
+            access_seq: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        self.access_seq
+    }
+
+    fn get(&mut self, fp: u64) -> Option<std::sync::Arc<PreparedTemplate>> {
+        let seq = self.next_seq();
+        if let Some(entry) = self.entries.get_mut(&fp) {
+            entry.last_access = seq;
+            return Some(std::sync::Arc::clone(&entry.template));
+        }
+        None
+    }
+
+    fn insert(&mut self, fp: u64, template: std::sync::Arc<PreparedTemplate>) {
+        let entry_bytes = template.approx_bytes();
+        if entry_bytes > self.max_bytes {
+            return;
+        }
+
+        if let Some(old) = self.entries.remove(&fp) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+
+        while self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes
+        {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_access)
+                .map(|(&k, _)| k)
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+
+        let seq = self.next_seq();
+        self.entries.insert(
+            fp,
+            TemplateCacheEntry {
+                template,
+                bytes: entry_bytes,
+                last_access: seq,
+            },
+        );
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+    }
+}
+
+static TEMPLATE_CACHE: std::sync::OnceLock<std::sync::Mutex<TemplateCache>> =
+    std::sync::OnceLock::new();
 
 fn compute_template_fingerprint(img: &DynamicImage) -> u64 {
     use std::collections::hash_map::DefaultHasher;
@@ -249,43 +348,38 @@ fn compute_template_fingerprint(img: &DynamicImage) -> u64 {
 
     let mut hasher = DefaultHasher::new();
     img.dimensions().hash(&mut hasher);
-    let bytes = img.as_bytes();
-    let step = (bytes.len() / 256).max(1);
-    for chunk in bytes.chunks(step) {
-        if let Some(&b) = chunk.first() {
-            b.hash(&mut hasher);
-        }
-    }
-    bytes.len().hash(&mut hasher);
+    std::mem::discriminant(&img.color()).hash(&mut hasher);
+    img.as_bytes().hash(&mut hasher);
     hasher.finish()
 }
 
 /// Retrieve or compute cached preprocessed template metadata to eliminate duplicate variance/norm calculations.
 pub fn get_or_prepare_template(img: &DynamicImage) -> Option<std::sync::Arc<PreparedTemplate>> {
     let fp = compute_template_fingerprint(img);
-    let cache =
-        TEMPLATE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let cache = TEMPLATE_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(TemplateCache::new(
+            MAX_TEMPLATE_CACHE_ENTRIES,
+            MAX_TEMPLATE_CACHE_BYTES,
+        ))
+    });
 
-    if let Ok(mut map) = cache.lock() {
-        if let Some((tpl, accessed)) = map.get_mut(&fp) {
-            *accessed = std::time::Instant::now();
-            return Some(std::sync::Arc::clone(tpl));
+    {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(hit) = guard.get(fp) {
+            return Some(hit);
         }
     }
 
     let prep = PreparedTemplate::from_image(img)?;
     let arc_prep = std::sync::Arc::new(prep);
 
-    if let Ok(mut map) = cache.lock() {
-        if map.len() >= 64 {
-            if let Some(oldest_key) = map.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| *k) {
-                map.remove(&oldest_key);
-            }
-        }
-        map.insert(
-            fp,
-            (std::sync::Arc::clone(&arc_prep), std::time::Instant::now()),
-        );
+    {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(fp, std::sync::Arc::clone(&arc_prep));
     }
 
     Some(arc_prep)
@@ -304,6 +398,7 @@ pub fn find_template_matches_in_roi(
     if max_matches == 0 {
         return Vec::new();
     }
+    let capped_max = max_matches.clamp(1, MAX_TEMPLATE_MATCHES);
 
     let prep_template = match get_or_prepare_template(template) {
         Some(t) => t,
@@ -455,7 +550,7 @@ pub fn find_template_matches_in_roi(
     refined_matches.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
 
     // Non-Maximum Suppression (NMS)
-    let mut selected_matches = Vec::with_capacity(max_matches);
+    let mut selected_matches = Vec::with_capacity(capped_max.min(refined_matches.len()));
     let suppression_dist_sq =
         ((t_w / 2).max(4) * (t_w / 2).max(4) + (t_h / 2).max(4) * (t_h / 2).max(4)) as i64;
 
@@ -472,7 +567,7 @@ pub fn find_template_matches_in_roi(
 
         if !suppressed {
             selected_matches.push((x, y, conf));
-            if selected_matches.len() >= max_matches {
+            if selected_matches.len() >= capped_max {
                 break;
             }
         }
@@ -575,17 +670,33 @@ pub fn draw_template_matches_in_place(rgba: &mut RgbaImage, matches: &[TemplateM
     for m in matches {
         let x0 = m.x.min(img_w);
         let y0 = m.y.min(img_h);
-        let x1 = (m.x + m.width).min(img_w);
-        let y1 = (m.y + m.height).min(img_h);
+        let x1 = m.x.saturating_add(m.width).min(img_w);
+        let y1 = m.y.saturating_add(m.height).min(img_h);
 
-        for py in y0..y1 {
-            for px in x0..x1 {
-                let is_top = py < (y0 + border_thickness);
-                let is_bottom = py >= y1.saturating_sub(border_thickness);
-                let is_left = px < (x0 + border_thickness);
-                let is_right = px >= x1.saturating_sub(border_thickness);
+        if x0 < x1 && y0 < y1 {
+            let top_end = y0.saturating_add(border_thickness).min(y1);
+            let bottom_start = y1.saturating_sub(border_thickness).max(top_end);
+            let left_end = x0.saturating_add(border_thickness).min(x1);
+            let right_start = x1.saturating_sub(border_thickness).max(left_end);
 
-                if is_top || is_bottom || is_left || is_right {
+            // Top border
+            for py in y0..top_end {
+                for px in x0..x1 {
+                    rgba.put_pixel(px, py, box_color);
+                }
+            }
+            // Bottom border
+            for py in bottom_start..y1 {
+                for px in x0..x1 {
+                    rgba.put_pixel(px, py, box_color);
+                }
+            }
+            // Left and right borders (between top and bottom strips)
+            for py in top_end..bottom_start {
+                for px in x0..left_end {
+                    rgba.put_pixel(px, py, box_color);
+                }
+                for px in right_start..x1 {
                     rgba.put_pixel(px, py, box_color);
                 }
             }
@@ -804,5 +915,133 @@ mod tests {
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].x, 15);
         assert_eq!(matches[0].y, 20);
+    }
+
+    #[test]
+    fn test_template_fingerprint_single_pixel_difference_no_collision() {
+        // Use a large 64x64 template (16384 bytes) where stride-256 sampling previously skipped
+        // local interior edits.
+        let mut icon_a = RgbaImage::new(64, 64);
+        for (x, y, p) in icon_a.enumerate_pixels_mut() {
+            *p = Rgba([(x * 3) as u8, (y * 3) as u8, 120, 255]);
+        }
+        let mut icon_b = icon_a.clone();
+        // Flip a single pixel at an interior non-stride-aligned coordinate.
+        icon_b.put_pixel(31, 31, Rgba([255, 0, 255, 255]));
+
+        let tpl_a = DynamicImage::ImageRgba8(icon_a.clone());
+        let tpl_b = DynamicImage::ImageRgba8(icon_b.clone());
+
+        assert_ne!(
+            compute_template_fingerprint(&tpl_a),
+            compute_template_fingerprint(&tpl_b)
+        );
+
+        let prep_a = get_or_prepare_template(&tpl_a).expect("template A should prepare");
+        let prep_b = get_or_prepare_template(&tpl_b).expect("template B should prepare");
+        assert!(!std::sync::Arc::ptr_eq(&prep_a, &prep_b));
+
+        // Ensure color type difference also changes fingerprint.
+        let rgb_a = DynamicImage::ImageRgb8(tpl_a.to_rgb8());
+        assert_ne!(
+            compute_template_fingerprint(&tpl_a),
+            compute_template_fingerprint(&rgb_a)
+        );
+
+        // Verify distinct search results when both templates exist on the same target.
+        let mut target = RgbaImage::new(160, 80);
+        for (x, y, p) in icon_a.enumerate_pixels() {
+            target.put_pixel(4 + x, 8 + y, *p);
+        }
+        for (x, y, p) in icon_b.enumerate_pixels() {
+            target.put_pixel(88 + x, 8 + y, *p);
+        }
+        let matches_a = find_template_matches(&target, &tpl_a, 0.999, 1);
+        let matches_b = find_template_matches(&target, &tpl_b, 0.999, 1);
+        assert_eq!(matches_a.len(), 1);
+        assert_eq!(matches_b.len(), 1);
+        assert_eq!((matches_a[0].x, matches_a[0].y), (4, 8));
+        assert_eq!((matches_b[0].x, matches_b[0].y), (88, 8));
+    }
+
+    #[test]
+    fn test_find_template_matches_clamps_usize_max_no_oom_panic() {
+        let mut target = RgbaImage::new(40, 40);
+        let mut icon = RgbaImage::new(8, 8);
+        for (x, y, p) in icon.enumerate_pixels_mut() {
+            *p = Rgba([(x * 30) as u8, (y * 30) as u8, 200, 255]);
+            target.put_pixel(10 + x, 10 + y, *p);
+        }
+        let template = DynamicImage::ImageRgba8(icon);
+
+        let matches = find_template_matches(&target, &template, 0.95, usize::MAX);
+        assert_eq!(matches.len(), 1);
+        assert!(matches.len() <= MAX_TEMPLATE_MATCHES);
+        assert_eq!((matches[0].x, matches[0].y), (10, 10));
+    }
+
+    #[test]
+    fn test_template_cache_byte_budget_lru_and_oversized_skip() {
+        let make_tpl = |seed: u8, size: u32| -> std::sync::Arc<PreparedTemplate> {
+            let mut img = RgbaImage::new(size, size);
+            for (x, y, p) in img.enumerate_pixels_mut() {
+                *p = Rgba([
+                    ((x as u8).wrapping_mul(17)).wrapping_add(seed),
+                    ((y as u8).wrapping_mul(19)).wrapping_add(seed),
+                    seed,
+                    255,
+                ]);
+            }
+            std::sync::Arc::new(
+                PreparedTemplate::from_image(&DynamicImage::ImageRgba8(img)).unwrap(),
+            )
+        };
+
+        let tpl1 = make_tpl(1, 8);
+        let tpl2 = make_tpl(2, 8);
+        let tpl3 = make_tpl(3, 8);
+        let one_bytes = tpl1.approx_bytes();
+        assert!(one_bytes > 0);
+
+        // Budget fits exactly 2 entries of 8x8.
+        let mut cache = TemplateCache::new(64, one_bytes * 2);
+        cache.insert(1, std::sync::Arc::clone(&tpl1));
+        cache.insert(2, std::sync::Arc::clone(&tpl2));
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.total_bytes, one_bytes * 2);
+
+        // Touch key 1 so key 2 becomes LRU.
+        assert!(cache.get(1).is_some());
+        cache.insert(3, std::sync::Arc::clone(&tpl3));
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.entries.contains_key(&1));
+        assert!(!cache.entries.contains_key(&2));
+        assert!(cache.entries.contains_key(&3));
+        assert!(cache.total_bytes <= one_bytes * 2);
+
+        // Oversized single entry is skipped without evicting existing entries.
+        let huge = make_tpl(9, 32);
+        assert!(huge.approx_bytes() > one_bytes * 2);
+        cache.insert(99, huge);
+        assert!(!cache.entries.contains_key(&99));
+        assert_eq!(cache.entries.len(), 2);
+    }
+
+    #[test]
+    fn test_draw_template_matches_in_place_four_edges_preserve_interior() {
+        let mut canvas = RgbaImage::from_pixel(40, 40, Rgba([10, 20, 30, 255]));
+        let matches = vec![TemplateMatchResult::new(10, 10, 16, 16, 0.98)];
+        draw_template_matches_in_place(&mut canvas, &matches);
+
+        let box_color = Rgba([224, 64, 251, 255]);
+        // Corners and edges drawn
+        assert_eq!(canvas.get_pixel(10, 10), &box_color);
+        assert_eq!(canvas.get_pixel(25, 10), &box_color);
+        assert_eq!(canvas.get_pixel(10, 25), &box_color);
+        assert_eq!(canvas.get_pixel(25, 25), &box_color);
+        assert_eq!(canvas.get_pixel(11, 18), &box_color);
+        assert_eq!(canvas.get_pixel(24, 18), &box_color);
+        // Interior pixel remains untouched
+        assert_eq!(canvas.get_pixel(18, 18), &Rgba([10, 20, 30, 255]));
     }
 }

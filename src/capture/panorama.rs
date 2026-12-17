@@ -7,6 +7,15 @@ use crate::capture::screen::{capture_screen_with_details, get_monitors};
 use crate::capture::types::{CaptureError, CaptureMethod, CapturedScreen};
 use crate::cli::{CoordMode, Region};
 
+const MAX_PANORAMA_DIMENSION: i64 = 16384;
+
+/// Clamp a virtual desktop axis span (`i64`) safely into `[1, 16384]` before converting to `u32`,
+/// preventing wrap-around truncation when a span exceeds `u32::MAX` or is non-positive.
+#[inline]
+fn clamp_panorama_dimension(span: i64) -> u32 {
+    span.clamp(1, MAX_PANORAMA_DIMENSION) as u32
+}
+
 struct MonItem {
     monitor: Monitor,
     x: i32,
@@ -61,8 +70,8 @@ pub fn capture_all_monitors_with_details(
 
     let diff_w = (max_x as i64) - (min_x as i64);
     let diff_h = (max_y as i64) - (min_y as i64);
-    let total_w = (diff_w.max(1) as u32).min(16384);
-    let total_h = (diff_h.max(1) as u32).min(16384);
+    let total_w = clamp_panorama_dimension(diff_w);
+    let total_h = clamp_panorama_dimension(diff_h);
 
     let total_pixels = (total_w as u64) * (total_h as u64);
     if total_pixels > 67_108_864 {
@@ -176,5 +185,21 @@ mod tests {
         assert!(api_err
             .message
             .contains("exceed maximum allowed allocation limit"));
+    }
+
+    #[test]
+    fn test_clamp_panorama_dimension_prevents_u32_wraparound() {
+        assert_eq!(clamp_panorama_dimension(i64::MIN), 1);
+        assert_eq!(clamp_panorama_dimension(-100), 1);
+        assert_eq!(clamp_panorama_dimension(0), 1);
+        assert_eq!(clamp_panorama_dimension(1), 1);
+        assert_eq!(clamp_panorama_dimension(1920), 1920);
+        assert_eq!(clamp_panorama_dimension(16384), 16384);
+        assert_eq!(clamp_panorama_dimension(20000), 16384);
+        // Values exceeding u32::MAX must clamp to 16384 rather than wrapping around to 0..16383.
+        assert_eq!(clamp_panorama_dimension(u32::MAX as i64), 16384);
+        assert_eq!(clamp_panorama_dimension((u32::MAX as i64) + 1), 16384);
+        assert_eq!(clamp_panorama_dimension((u32::MAX as i64) + 500), 16384);
+        assert_eq!(clamp_panorama_dimension(i64::MAX), 16384);
     }
 }

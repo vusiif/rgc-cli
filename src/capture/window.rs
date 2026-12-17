@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use image::DynamicImage;
@@ -31,6 +31,10 @@ static IN_FLIGHT_CAPTURE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 const WINDOW_CACHE_TTL: Duration = Duration::from_secs(3);
 /// Maximum cached window handles retained concurrently in persistent sessions.
 const MAX_CACHED_WINDOWS: usize = 32;
+/// Maximum cached selector-to-ID mappings retained concurrently in persistent sessions.
+const MAX_SELECTOR_CACHE_ENTRIES: usize = MAX_CACHED_WINDOWS * 2;
+/// Backoff sleep before retrying direct capture after an immediate timeout failure (prevents CPU busy-spin).
+const CAPTURE_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Coordinate unit space reported by OS window and monitor geometry APIs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,22 +160,34 @@ impl WindowSelector {
         }
     }
 
-    /// Returns an explicit target window ID if this selector identifies a single ID/HWND directly.
+    /// Returns an explicit target window ID if this selector identifies a single ID/HWND directly
+    /// with no additional filtering constraints (`pid`, `process`, or non-matching text `query`).
     fn direct_target_id(&self) -> Option<u32> {
+        let has_process = self
+            .process
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+        if self.pid.is_some() || has_process {
+            return None;
+        }
+
+        let query_trimmed = self
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
         if let Some(id) = self.hwnd {
-            return Some(id);
+            match query_trimmed {
+                None => Some(id),
+                Some(q) if parse_window_id(q) == Some(id) => Some(id),
+                Some(_) => None,
+            }
+        } else {
+            query_trimmed.and_then(parse_window_id)
         }
-        if self.pid.is_none()
-            && self
-                .process
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_none()
-        {
-            return self.query.as_deref().and_then(parse_window_id);
-        }
-        None
     }
 }
 
@@ -316,7 +332,11 @@ impl WindowCandidate for Window {
     }
 }
 
-fn cached_app_name<W: WindowCandidate>(w: &W, pid: u32, cache: &mut HashMap<u32, String>) -> String {
+fn cached_app_name<W: WindowCandidate>(
+    w: &W,
+    pid: u32,
+    cache: &mut HashMap<u32, String>,
+) -> String {
     if pid != 0 {
         if let Some(existing) = cache.get(&pid) {
             return existing.clone();
@@ -542,10 +562,12 @@ fn select_window_index_generic<W: WindowCandidate>(
                 if let (Some(q_raw), Some(ref q_low)) = (query_trimmed, &query_lower) {
                     if parse_window_id(q_raw) != Some(target_id) {
                         let title_low = w.cand_title().to_lowercase();
-                        let title_ok = score_text_match(&title_low, q_low, selector.exact).is_some();
+                        let title_ok =
+                            score_text_match(&title_low, q_low, selector.exact).is_some();
                         if !title_ok {
                             let pid = w.cand_pid();
-                            let app_low = cached_app_name(w, pid, &mut pid_app_cache).to_lowercase();
+                            let app_low =
+                                cached_app_name(w, pid, &mut pid_app_cache).to_lowercase();
                             if score_text_match(&app_low, q_low, selector.exact).is_none() {
                                 continue;
                             }
@@ -779,26 +801,25 @@ pub fn compute_monitor_relative_window_crop(
     )
 }
 
-fn capture_window_via_monitor_crop(
-    target: &Window,
-) -> Result<(image::RgbaImage, (u32, u32)), String> {
-    let win_x = target.x().map_err(|e| format!("window.x(): {e}"))?;
-    let win_y = target.y().map_err(|e| format!("window.y(): {e}"))?;
-    let win_w = target.width().map_err(|e| format!("window.width(): {e}"))?;
-    let win_h = target.height().map_err(|e| format!("window.height(): {e}"))?;
-
-    let monitor = target
-        .current_monitor()
-        .map_err(|e| format!("window.current_monitor(): {e}"))?;
-    let mon_x = monitor.x().unwrap_or(0);
-    let mon_y = monitor.y().unwrap_or(0);
-    let mon_w = monitor.width().map_err(|e| format!("monitor.width(): {e}"))?;
-    let mon_h = monitor.height().map_err(|e| format!("monitor.height(): {e}"))?;
-    let scale_factor = monitor.scale_factor().unwrap_or(1.0);
-
-    // xcap::Monitor::capture_region expects coordinates in the same unit as monitor.width()/height()
-    // and window.x()/y()/width()/height() (physical pixels on Windows; logical points on macOS).
-    let (crop_x, crop_y, crop_w, crop_h) = compute_monitor_relative_window_crop_in_space(
+/// Compute unscaled 1:1 monitor-relative crop bounds `(x, y, width, height)` when window and
+/// monitor bounds already share the same coordinate unit.
+///
+/// Used by `capture_window_via_monitor_crop` because `xcap::Monitor::capture_region` accepts
+/// coordinates in the same native unit as `window.x()/y()/width()/height()` and
+/// `monitor.x()/y()/width()/height()` on every platform (physical pixels on Windows/Linux,
+/// logical points on macOS).
+#[allow(clippy::too_many_arguments)]
+fn compute_same_unit_monitor_relative_crop(
+    win_x: i32,
+    win_y: i32,
+    win_w: u32,
+    win_h: u32,
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: u32,
+    mon_h: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    compute_monitor_relative_window_crop_in_space(
         win_x,
         win_y,
         win_w,
@@ -807,8 +828,38 @@ fn capture_window_via_monitor_crop(
         mon_y,
         mon_w,
         mon_h,
-        scale_factor,
+        1.0,
         WindowCoordSpace::Physical,
+    )
+}
+
+fn capture_window_via_monitor_crop(
+    target: &Window,
+) -> Result<(image::RgbaImage, (u32, u32)), String> {
+    let win_x = target.x().map_err(|e| format!("window.x(): {e}"))?;
+    let win_y = target.y().map_err(|e| format!("window.y(): {e}"))?;
+    let win_w = target.width().map_err(|e| format!("window.width(): {e}"))?;
+    let win_h = target
+        .height()
+        .map_err(|e| format!("window.height(): {e}"))?;
+
+    let monitor = target
+        .current_monitor()
+        .map_err(|e| format!("window.current_monitor(): {e}"))?;
+    let mon_x = monitor.x().unwrap_or(0);
+    let mon_y = monitor.y().unwrap_or(0);
+    let mon_w = monitor
+        .width()
+        .map_err(|e| format!("monitor.width(): {e}"))?;
+    let mon_h = monitor
+        .height()
+        .map_err(|e| format!("monitor.height(): {e}"))?;
+    let scale_factor = monitor.scale_factor().unwrap_or(1.0);
+
+    // xcap::Monitor::capture_region expects coordinates in the same unit as monitor.width()/height()
+    // and window.x()/y()/width()/height() on all platforms (1:1 unscaled subtraction + clamping).
+    let (crop_x, crop_y, crop_w, crop_h) = compute_same_unit_monitor_relative_crop(
+        win_x, win_y, win_w, win_h, mon_x, mon_y, mon_w, mon_h,
     )
     .ok_or_else(|| {
         format!(
@@ -835,7 +886,8 @@ fn capture_window_via_monitor_crop(
             }
         }
     };
-    let clipped_left = (((mon_x as i64) - (win_x as i64)).max(0) as f64 * clip_scale).round() as u32;
+    let clipped_left =
+        (((mon_x as i64) - (win_x as i64)).max(0) as f64 * clip_scale).round() as u32;
     let clipped_top = (((mon_y as i64) - (win_y as i64)).max(0) as f64 * clip_scale).round() as u32;
 
     Ok((raw, (clipped_left, clipped_top)))
@@ -997,10 +1049,15 @@ fn capture_image_with_timeout(target: &Window, timeout_ms: u64) -> DirectCapture
             DirectCaptureOutcome::Ok(img) => return DirectCaptureOutcome::Ok(img),
             DirectCaptureOutcome::Failed(e) => return DirectCaptureOutcome::Failed(e),
             DirectCaptureOutcome::TimedOut { .. } => {
-                if start.elapsed() >= deadline {
+                let elapsed = start.elapsed();
+                if elapsed >= deadline {
                     return DirectCaptureOutcome::TimedOut {
                         timeout_ms: clamped_ms,
                     };
+                }
+                let backoff = CAPTURE_RETRY_BACKOFF.min(deadline.saturating_sub(elapsed));
+                if !backoff.is_zero() {
+                    std::thread::sleep(backoff);
                 }
             }
         }
@@ -1049,14 +1106,10 @@ fn capture_target_image(
         }
         DirectCaptureOutcome::Failed(err) => {
             if no_fallback {
-                warn!(
-                    "Direct window capture failed ({err}); fallback disabled by --no-fallback"
-                );
+                warn!("Direct window capture failed ({err}); fallback disabled by --no-fallback");
                 return Err(CaptureError::WindowCaptureFailedNoFallback(err));
             }
-            warn!(
-                "Direct window capture failed ({err}); falling back to monitor-region crop"
-            );
+            warn!("Direct window capture failed ({err}); falling back to monitor-region crop");
             match capture_window_via_monitor_crop(target) {
                 Ok((raw, clip_offset)) => {
                     let warning = format!(
@@ -1078,17 +1131,24 @@ fn capture_target_image(
     }
 }
 
-/// Persistent short-TTL cache holding live `xcap::Window` handles by window ID so xcap's internal
-/// `WINDOW_GRAPHICS_CAPTURE_ITEM` cache stays warm across consecutive MCP / `--stdio` calls.
-///
-/// Handles are ALWAYS borrowed as `&Window` under lock and NEVER cloned+dropped on hot hits.
-#[derive(Default)]
-struct WindowHandleCache {
-    windows: HashMap<u32, (Window, Instant)>,
+/// Persistent short-TTL cache holding live `Arc<xcap::Window>` handles by window ID so xcap's
+/// internal `WINDOW_GRAPHICS_CAPTURE_ITEM` cache stays warm across consecutive MCP / `--stdio`
+/// calls without holding the global mutex across blocking OS capture calls.
+struct WindowHandleCache<W = Window> {
+    windows: HashMap<u32, (Arc<W>, Instant)>,
     selector_to_id: HashMap<WindowSelector, (u32, Instant)>,
 }
 
-impl WindowHandleCache {
+impl<W> Default for WindowHandleCache<W> {
+    fn default() -> Self {
+        Self {
+            windows: HashMap::new(),
+            selector_to_id: HashMap::new(),
+        }
+    }
+}
+
+impl<W> WindowHandleCache<W> {
     fn prune_expired(&mut self, now: Instant) {
         self.windows
             .retain(|_, (_, ts)| now.saturating_duration_since(*ts) < WINDOW_CACHE_TTL);
@@ -1112,6 +1172,34 @@ impl WindowHandleCache {
         }
     }
 
+    fn evict_selector_capacity_if_needed(&mut self) {
+        while self.selector_to_id.len() >= MAX_SELECTOR_CACHE_ENTRIES {
+            if let Some(oldest_selector) = self
+                .selector_to_id
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(sel, _)| sel.clone())
+            {
+                self.selector_to_id.remove(&oldest_selector);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn insert_entry(&mut self, id: u32, selector: WindowSelector, handle: Arc<W>, now: Instant) {
+        self.prune_expired(now);
+        if !self.windows.contains_key(&id) {
+            self.evict_capacity_if_needed();
+        }
+        self.windows.insert(id, (handle, now));
+
+        if !self.selector_to_id.contains_key(&selector) {
+            self.evict_selector_capacity_if_needed();
+        }
+        self.selector_to_id.insert(selector, (id, now));
+    }
+
     fn resolve_cached_id(&mut self, selector: &WindowSelector, now: Instant) -> Option<u32> {
         self.prune_expired(now);
         if let Some(id) = selector.direct_target_id() {
@@ -1127,10 +1215,35 @@ impl WindowHandleCache {
         None
     }
 
+    fn resolve_cached_handle(
+        &mut self,
+        selector: &WindowSelector,
+        now: Instant,
+    ) -> Option<(u32, Arc<W>)> {
+        let cached_id = self.resolve_cached_id(selector, now)?;
+        let (handle, _) = self.windows.get(&cached_id)?;
+        Some((cached_id, Arc::clone(handle)))
+    }
+
+    fn refresh_ttl(&mut self, id: u32, selector: &WindowSelector, now: Instant) {
+        if let Some((_, ts)) = self.windows.get_mut(&id) {
+            *ts = now;
+        }
+        if let Some((_, ts)) = self.selector_to_id.get_mut(selector) {
+            *ts = now;
+        }
+    }
+
     fn evict(&mut self, id: u32, selector: &WindowSelector) {
         self.windows.remove(&id);
         self.selector_to_id.remove(selector);
         self.selector_to_id.retain(|_, (mapped, _)| *mapped != id);
+    }
+
+    fn evict_selector_on_minimized(&mut self, selector: &WindowSelector) {
+        if selector.direct_target_id().is_none() {
+            self.selector_to_id.remove(selector);
+        }
     }
 }
 
@@ -1138,6 +1251,12 @@ static GLOBAL_WINDOW_CACHE: OnceLock<Mutex<WindowHandleCache>> = OnceLock::new()
 
 fn window_handle_cache() -> &'static Mutex<WindowHandleCache> {
     GLOBAL_WINDOW_CACHE.get_or_init(|| Mutex::new(WindowHandleCache::default()))
+}
+
+fn lock_window_cache() -> MutexGuard<'static, WindowHandleCache> {
+    window_handle_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Capture screenshot of an application window identified by ID or title substring.
@@ -1410,7 +1529,8 @@ pub fn capture_window_instance_with_options(
         "Capturing window id={}, title={:?}, bounds=({}, {}) {}x{}, no_fallback={}, timeout_ms={}",
         id, title, win_x, win_y, win_w, win_h, options.no_fallback, options.capture_timeout_ms
     );
-    let raw_capture = capture_target_image(target, options.no_fallback, options.capture_timeout_ms)?;
+    let raw_capture =
+        capture_target_image(target, options.no_fallback, options.capture_timeout_ms)?;
     let mut img = raw_capture.image;
     let capture_method = raw_capture.capture_method;
     let warnings = raw_capture.warnings;
@@ -1562,36 +1682,30 @@ pub fn capture_window_by_selector(
 
     if allow_cache {
         let now = Instant::now();
-        if let Ok(mut guard) = window_handle_cache().lock() {
-            if let Some(cached_id) = guard.resolve_cached_id(selector, now) {
-                let capture_res = if let Some((cached_win, _)) = guard.windows.get(&cached_id) {
-                    Some(capture_window_instance_with_options(
-                        cached_win, region, options,
-                    ))
-                } else {
-                    None
-                };
-                match capture_res {
-                    Some(Ok(captured)) => {
-                        let refreshed = Instant::now();
-                        if let Some((_, ts)) = guard.windows.get_mut(&cached_id) {
-                            *ts = refreshed;
-                        }
-                        if let Some((_, ts)) = guard.selector_to_id.get_mut(selector) {
-                            *ts = refreshed;
-                        }
-                        return Ok(captured);
-                    }
-                    Some(Err(CaptureError::WindowMinimized(id, title))) => {
-                        return Err(CaptureError::WindowMinimized(id, title));
-                    }
-                    Some(Err(_)) | None => {
-                        debug!(
-                            "Cached window handle id={} failed or went stale; evicting and refreshing",
-                            cached_id
-                        );
-                        guard.evict(cached_id, selector);
-                    }
+        let cached_hit = {
+            let mut guard = lock_window_cache();
+            guard.resolve_cached_handle(selector, now)
+        };
+
+        if let Some((cached_id, cached_win)) = cached_hit {
+            match capture_window_instance_with_options(&cached_win, region, options) {
+                Ok(captured) => {
+                    let mut guard = lock_window_cache();
+                    guard.refresh_ttl(cached_id, selector, Instant::now());
+                    return Ok(captured);
+                }
+                Err(CaptureError::WindowMinimized(id, title)) => {
+                    let mut guard = lock_window_cache();
+                    guard.evict_selector_on_minimized(selector);
+                    return Err(CaptureError::WindowMinimized(id, title));
+                }
+                Err(_) => {
+                    debug!(
+                        "Cached window handle id={} failed or went stale; evicting and refreshing",
+                        cached_id
+                    );
+                    let mut guard = lock_window_cache();
+                    guard.evict(cached_id, selector);
                 }
             }
         }
@@ -1602,26 +1716,13 @@ pub fn capture_window_by_selector(
         let id = target.id().unwrap_or(0);
         drop(windows);
 
-        if id != 0 {
-            if let Ok(mut guard) = window_handle_cache().lock() {
-                let now = Instant::now();
-                guard.prune_expired(now);
-                guard.evict_capacity_if_needed();
-                guard.windows.insert(id, (target, now));
-                guard.selector_to_id.insert(selector.clone(), (id, now));
-
-                if let Some((cached_win, _)) = guard.windows.get(&id) {
-                    let res = capture_window_instance_with_options(cached_win, region, options);
-                    if res.is_err() && !matches!(res, Err(CaptureError::WindowMinimized(_, _))) {
-                        guard.evict(id, selector);
-                    }
-                    return res;
-                }
-            }
-            return Err(CaptureError::WindowNotFound(selector.describe()));
+        let arc_target = Arc::new(target);
+        let res = capture_window_instance_with_options(&arc_target, region, options);
+        if res.is_ok() && id != 0 {
+            let mut guard = lock_window_cache();
+            guard.insert_entry(id, selector.clone(), arc_target, Instant::now());
         }
-
-        return capture_window_instance_with_options(&target, region, options);
+        return res;
     }
 
     let windows = get_windows()?;
@@ -2231,10 +2332,22 @@ mod tests {
         use crate::capture::types::WindowState;
 
         // Linux xcap 0.9.10 bug guard: minimized takes precedence and forces is_maximized=false.
-        assert_eq!(normalize_window_state(true, true), (false, WindowState::Minimized));
-        assert_eq!(normalize_window_state(true, false), (false, WindowState::Minimized));
-        assert_eq!(normalize_window_state(false, true), (true, WindowState::Maximized));
-        assert_eq!(normalize_window_state(false, false), (false, WindowState::Normal));
+        assert_eq!(
+            normalize_window_state(true, true),
+            (false, WindowState::Minimized)
+        );
+        assert_eq!(
+            normalize_window_state(true, false),
+            (false, WindowState::Minimized)
+        );
+        assert_eq!(
+            normalize_window_state(false, true),
+            (true, WindowState::Maximized)
+        );
+        assert_eq!(
+            normalize_window_state(false, false),
+            (false, WindowState::Normal)
+        );
 
         // Backward-compatible deserialization from legacy JSON without new fields
         let legacy_json = r#"{
@@ -2282,7 +2395,10 @@ mod tests {
         assert_eq!(infos[0].pid, 5000);
         assert!(infos[0].is_focused);
         assert!(infos[0].is_maximized);
-        assert_eq!(infos[0].state, crate::capture::types::WindowState::Maximized);
+        assert_eq!(
+            infos[0].state,
+            crate::capture::types::WindowState::Maximized
+        );
         assert_eq!(infos[1].id, 11);
         assert_eq!(infos[1].app_name, "Code");
 
@@ -2397,7 +2513,10 @@ mod tests {
         };
         let err = select_window_index_generic(&windows, &sel_unique).unwrap_err();
         let api_err = crate::api::ApiError::from(err);
-        assert_eq!(api_err.error_code, crate::api::ErrorCode::AmbiguousWindowMatch);
+        assert_eq!(
+            api_err.error_code,
+            crate::api::ErrorCode::AmbiguousWindowMatch
+        );
         assert_eq!(api_err.exit_code, 13);
         assert_eq!(api_err.stage.as_deref(), Some("window_selection"));
         let details = api_err.details.expect("details must include candidates");
@@ -2418,7 +2537,9 @@ mod tests {
         assert_eq!(min_err.error_code, crate::api::ErrorCode::WindowMinimized);
         assert_eq!(min_err.exit_code, 15);
         assert_eq!(min_err.stage.as_deref(), Some("window_capture"));
-        let min_details = min_err.details.expect("WindowMinimized must include details");
+        let min_details = min_err
+            .details
+            .expect("WindowMinimized must include details");
         assert_eq!(min_details["id"], 0x000B_0CAC);
         assert_eq!(min_details["title"], "Notepad");
         assert_eq!(min_details["state"], "minimized");
@@ -2427,8 +2548,192 @@ mod tests {
 
         let timeout_err =
             crate::api::ApiError::from(CaptureError::CaptureTimeout { timeout_ms: 1500 });
-        assert_eq!(timeout_err.error_code, crate::api::ErrorCode::CaptureTimeout);
+        assert_eq!(
+            timeout_err.error_code,
+            crate::api::ErrorCode::CaptureTimeout
+        );
         assert_eq!(timeout_err.exit_code, 14);
         assert_eq!(timeout_err.details.unwrap()["timeoutMs"], 1500);
+    }
+
+    #[test]
+    fn test_direct_target_id_rejects_composite_selectors() {
+        // Pure HWND or pure ID query is a direct target.
+        assert_eq!(
+            WindowSelector {
+                hwnd: Some(0x1234),
+                ..Default::default()
+            }
+            .direct_target_id(),
+            Some(0x1234)
+        );
+        assert_eq!(
+            WindowSelector::from_query("0x00001234").direct_target_id(),
+            Some(0x1234)
+        );
+        // HWND + matching query ID is still a direct target.
+        assert_eq!(
+            WindowSelector {
+                hwnd: Some(0x1234),
+                query: Some("0x1234".to_string()),
+                ..Default::default()
+            }
+            .direct_target_id(),
+            Some(0x1234)
+        );
+        // HWND + whitespace-only process/query is still a direct target.
+        assert_eq!(
+            WindowSelector {
+                hwnd: Some(42),
+                process: Some("   ".to_string()),
+                query: Some("  ".to_string()),
+                ..Default::default()
+            }
+            .direct_target_id(),
+            Some(42)
+        );
+
+        // Composite selectors MUST NOT return Some(id) so they cannot bypass filtering in cache.
+        assert_eq!(
+            WindowSelector {
+                hwnd: Some(0x1234),
+                pid: Some(9999),
+                ..Default::default()
+            }
+            .direct_target_id(),
+            None
+        );
+        assert_eq!(
+            WindowSelector {
+                hwnd: Some(0x1234),
+                process: Some("notepad".to_string()),
+                ..Default::default()
+            }
+            .direct_target_id(),
+            None
+        );
+        assert_eq!(
+            WindowSelector {
+                hwnd: Some(0x1234),
+                query: Some("Notepad".to_string()),
+                ..Default::default()
+            }
+            .direct_target_id(),
+            None
+        );
+        assert_eq!(
+            WindowSelector {
+                hwnd: Some(0x1234),
+                query: Some("9999".to_string()),
+                ..Default::default()
+            }
+            .direct_target_id(),
+            None
+        );
+        assert_eq!(
+            WindowSelector {
+                pid: Some(9999),
+                query: Some("0x1234".to_string()),
+                ..Default::default()
+            }
+            .direct_target_id(),
+            None
+        );
+    }
+
+    #[test]
+    fn test_window_handle_cache_bounds_and_composite_selector_isolation() {
+        let mut cache: WindowHandleCache<u32> = WindowHandleCache::default();
+        let base = Instant::now();
+
+        // Insert window 100 under pure HWND selector; composite selector with pid must NOT hit it.
+        cache.insert_entry(
+            100,
+            WindowSelector {
+                hwnd: Some(100),
+                ..Default::default()
+            },
+            Arc::new(100),
+            base,
+        );
+        assert_eq!(
+            cache.resolve_cached_id(
+                &WindowSelector {
+                    hwnd: Some(100),
+                    ..Default::default()
+                },
+                base
+            ),
+            Some(100)
+        );
+        assert_eq!(
+            cache.resolve_cached_id(
+                &WindowSelector {
+                    hwnd: Some(100),
+                    pid: Some(12345),
+                    ..Default::default()
+                },
+                base
+            ),
+            None
+        );
+
+        // Non-direct selector evicted on WindowMinimized while direct ID stays intact.
+        let title_sel = WindowSelector::from_query("SharedTitle");
+        cache.insert_entry(100, title_sel.clone(), Arc::new(100), base);
+        assert_eq!(cache.resolve_cached_id(&title_sel, base), Some(100));
+        cache.evict_selector_on_minimized(&title_sel);
+        assert_eq!(cache.resolve_cached_id(&title_sel, base), None);
+        assert_eq!(
+            cache.resolve_cached_id(
+                &WindowSelector {
+                    hwnd: Some(100),
+                    ..Default::default()
+                },
+                base
+            ),
+            Some(100)
+        );
+
+        // Verify window handle capacity bound (MAX_CACHED_WINDOWS) evicts oldest entries.
+        let mut cap_cache: WindowHandleCache<u32> = WindowHandleCache::default();
+        for i in 0..(MAX_CACHED_WINDOWS + 10) {
+            let id = (i + 1) as u32;
+            let ts = base + Duration::from_millis(i as u64);
+            cap_cache.insert_entry(
+                id,
+                WindowSelector::from_query(format!("win-{id}")),
+                Arc::new(id),
+                ts,
+            );
+        }
+        assert_eq!(cap_cache.windows.len(), MAX_CACHED_WINDOWS);
+        assert!(!cap_cache.windows.contains_key(&1));
+        assert!(cap_cache
+            .windows
+            .contains_key(&((MAX_CACHED_WINDOWS + 10) as u32)));
+
+        // Verify selector_to_id capacity bound (MAX_SELECTOR_CACHE_ENTRIES) evicts oldest mappings.
+        let mut sel_cache: WindowHandleCache<u32> = WindowHandleCache::default();
+        for i in 0..(MAX_SELECTOR_CACHE_ENTRIES + 15) {
+            let ts = base + Duration::from_millis(i as u64);
+            sel_cache.insert_entry(
+                1,
+                WindowSelector::from_query(format!("alias-{i}")),
+                Arc::new(1),
+                ts,
+            );
+        }
+        assert_eq!(sel_cache.windows.len(), 1);
+        assert_eq!(sel_cache.selector_to_id.len(), MAX_SELECTOR_CACHE_ENTRIES);
+        assert!(!sel_cache
+            .selector_to_id
+            .contains_key(&WindowSelector::from_query("alias-0")));
+        assert!(sel_cache
+            .selector_to_id
+            .contains_key(&WindowSelector::from_query(format!(
+                "alias-{}",
+                MAX_SELECTOR_CACHE_ENTRIES + 14
+            ))));
     }
 }

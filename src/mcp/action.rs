@@ -13,8 +13,9 @@ use crate::mcp::tools::capture_error_to_tool_result;
 use crate::mcp::types::{ToolCallResult, ToolContent, ToolDefinition};
 use crate::mcp::validation::{
     parse_mcp_capture_timeout_ms, parse_mcp_png_compression, parse_mcp_window_selector,
+    parse_optional_u32_range, parse_optional_u8_range,
 };
-use crate::output::{self, ImageFormat};
+use crate::output::{self, ImageFormat, OutputDestination};
 
 /// Returns the MCP tool definition for `verify_action`.
 pub fn get_verify_action_tool_definition() -> ToolDefinition {
@@ -108,6 +109,10 @@ pub fn get_verify_action_tool_definition() -> ToolDefinition {
                     "type": "string",
                     "description": "Optional file path to save the annotated verification screenshot."
                 },
+                "allowOverwrite": {
+                    "type": "boolean",
+                    "description": "Whether to allow overwriting an existing file at outputPath. Defaults to false."
+                },
                 "returnBase64": {
                     "type": "boolean",
                     "description": "Whether to return the annotated screenshot as base64 image data in the response. Defaults to true if outputPath is omitted."
@@ -196,53 +201,90 @@ fn capture_single_target(
     Ok(res.image)
 }
 
+/// Parse a required non-negative `u32` coordinate parameter without lossy `as` truncation.
+fn parse_required_u32_coord(arguments: &serde_json::Value, key: &str) -> Result<u32, String> {
+    let Some(val) = arguments.get(key) else {
+        return Err(format!("Missing or invalid '{key}' coordinate parameter"));
+    };
+    let Some(raw) = val.as_u64() else {
+        return Err(format!(
+            "Missing or invalid '{key}' coordinate parameter: expected non-negative integer (got {val})"
+        ));
+    };
+    u32::try_from(raw).map_err(|_| {
+        format!("Missing or invalid '{key}' coordinate parameter: value {raw} exceeds u32 range")
+    })
+}
+
+/// Infer the output image format for `verify_action` from `outputPath`.
+fn infer_verify_action_output_format(
+    path: &std::path::Path,
+) -> Result<ImageFormat, output::OutputError> {
+    let dest = OutputDestination::File(path.to_path_buf());
+    output::validate_and_infer_format(&dest, None)
+}
+
 /// Execute the `verify_action` MCP tool.
 pub fn execute_verify_action_tool(arguments: &serde_json::Value) -> ToolCallResult {
-    let target_x = match arguments.get("x").and_then(|v| v.as_u64()) {
-        Some(x) => x as u32,
-        None => {
+    let target_x = match parse_required_u32_coord(arguments, "x") {
+        Ok(x) => x,
+        Err(e) => {
             return ToolCallResult {
-                content: vec![ToolContent::Text {
-                    text: "Missing or invalid 'x' coordinate parameter".to_string(),
-                }],
+                content: vec![ToolContent::Text { text: e }],
                 is_error: true,
             };
         }
     };
 
-    let target_y = match arguments.get("y").and_then(|v| v.as_u64()) {
-        Some(y) => y as u32,
-        None => {
+    let target_y = match parse_required_u32_coord(arguments, "y") {
+        Ok(y) => y,
+        Err(e) => {
             return ToolCallResult {
-                content: vec![ToolContent::Text {
-                    text: "Missing or invalid 'y' coordinate parameter".to_string(),
-                }],
+                content: vec![ToolContent::Text { text: e }],
                 is_error: true,
             };
         }
     };
 
-    let radius = arguments
-        .get("radius")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(100) as u32;
+    let radius = match parse_optional_u32_range(arguments, "radius", 0, 16384) {
+        Ok(r) => r.unwrap_or(100),
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
 
-    let timeout_ms = arguments
-        .get("timeoutMs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(500)
-        .clamp(10, 10000);
+    let timeout_ms = match parse_optional_u32_range(arguments, "timeoutMs", 10, 10_000) {
+        Ok(ms) => u64::from(ms.unwrap_or(500)),
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
 
-    let threshold = arguments
-        .get("threshold")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(10)
-        .clamp(1, 255) as u8;
+    let threshold = match parse_optional_u8_range(arguments, "threshold", 1, 255) {
+        Ok(t) => t.unwrap_or(10),
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
 
-    let monitor = arguments
-        .get("monitor")
-        .and_then(|v| v.as_u64())
-        .map(|v| v as usize);
+    let monitor = match parse_optional_u32_range(arguments, "monitor", 0, u32::MAX) {
+        Ok(m) => m.map(|v| v as usize),
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
     let all_monitors = arguments
         .get("allMonitors")
         .and_then(|v| v.as_bool())
@@ -299,23 +341,48 @@ pub fn execute_verify_action_tool(arguments: &serde_json::Value) -> ToolCallResu
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let output_path = match arguments.get("outputPath").and_then(|v| v.as_str()) {
-        Some(s) => match crate::mcp::tools::validate_mcp_output_path(
-            s,
-            &["png", "jpg", "jpeg", "webp"],
-            allow_overwrite,
-        ) {
-            Ok(pb) => Some(pb),
-            Err(e) => {
+    let output_path = match arguments.get("outputPath") {
+        None => None,
+        Some(v) if v.is_null() => None,
+        Some(v) => match v.as_str() {
+            Some(s) => match crate::mcp::tools::validate_mcp_output_path(
+                s,
+                &["png", "jpg", "jpeg", "webp"],
+                allow_overwrite,
+            ) {
+                Ok(pb) => Some(pb),
+                Err(e) => {
+                    return ToolCallResult {
+                        content: vec![ToolContent::Text {
+                            text: format!("Invalid outputPath: {e}"),
+                        }],
+                        is_error: true,
+                    };
+                }
+            },
+            None => {
                 return ToolCallResult {
                     content: vec![ToolContent::Text {
-                        text: format!("Invalid outputPath: {e}"),
+                        text: format!("Invalid outputPath '{v}': expected a string file path"),
                     }],
                     is_error: true,
                 };
             }
         },
-        None => None,
+    };
+    let output_format = match output_path.as_deref() {
+        Some(p) => match infer_verify_action_output_format(p) {
+            Ok(fmt) => fmt,
+            Err(e) => {
+                return ToolCallResult {
+                    content: vec![ToolContent::Text {
+                        text: format!("Invalid outputPath format: {e}"),
+                    }],
+                    is_error: true,
+                };
+            }
+        },
+        None => ImageFormat::Png,
     };
     let return_base64 = arguments
         .get("returnBase64")
@@ -368,10 +435,12 @@ pub fn execute_verify_action_tool(arguments: &serde_json::Value) -> ToolCallResu
         let w = after_img.width();
         let h = after_img.height();
         let padding = 16u32;
-        let crop_x = target_x.saturating_sub(radius + padding).min(w);
-        let crop_y = target_y.saturating_sub(radius + padding).min(h);
-        let crop_w = (radius * 2 + padding * 2).min(w.saturating_sub(crop_x));
-        let crop_h = (radius * 2 + padding * 2).min(h.saturating_sub(crop_y));
+        let extent = radius.saturating_add(padding);
+        let crop_x = target_x.saturating_sub(extent).min(w);
+        let crop_y = target_y.saturating_sub(extent).min(h);
+        let diameter = extent.saturating_mul(2);
+        let crop_w = diameter.min(w.saturating_sub(crop_x));
+        let crop_h = diameter.min(h.saturating_sub(crop_y));
 
         if crop_w > 0 && crop_h > 0 {
             let cropped = after_img.crop_imm(crop_x, crop_y, crop_w, crop_h);
@@ -404,13 +473,14 @@ pub fn execute_verify_action_tool(arguments: &serde_json::Value) -> ToolCallResu
 
     // 6. Handle output file saving if requested
     if let Some(ref out_p) = output_path {
-        let dest = output::OutputDestination::File(out_p.clone());
-        if let Err(e) = output::save_image_with_options(
+        let dest = OutputDestination::File(out_p.clone());
+        if let Err(e) = output::save_image_with_policy(
             &annotated_img,
             &dest,
-            ImageFormat::Png,
+            output_format,
             None,
             png_compression,
+            allow_overwrite,
         ) {
             return ToolCallResult {
                 content: vec![ToolContent::Text {
@@ -477,5 +547,93 @@ pub fn execute_verify_action_tool(arguments: &serde_json::Value) -> ToolCallResu
     ToolCallResult {
         content,
         is_error: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn test_verify_action_schema_includes_allow_overwrite() {
+        let def = get_verify_action_tool_definition();
+        let props = def
+            .input_schema
+            .get("properties")
+            .expect("properties should exist");
+        let allow_overwrite = props
+            .get("allowOverwrite")
+            .expect("allowOverwrite must be in verify_action schema");
+        assert_eq!(allow_overwrite["type"], "boolean");
+    }
+
+    #[test]
+    fn test_verify_action_rejects_invalid_and_overflowing_params() {
+        // Overflowing x (> u32::MAX) must NOT truncate
+        let res_x = execute_verify_action_tool(&serde_json::json!({
+            "x": (u32::MAX as u64) + 10,
+            "y": 50
+        }));
+        assert!(res_x.is_error);
+
+        // Negative y must be rejected
+        let res_y = execute_verify_action_tool(&serde_json::json!({
+            "x": 50,
+            "y": -10
+        }));
+        assert!(res_y.is_error);
+
+        // Overflowing radius (> u32::MAX or > 16384) must be rejected
+        let res_rad = execute_verify_action_tool(&serde_json::json!({
+            "x": 50,
+            "y": 50,
+            "radius": (1u64 << 32) + 50
+        }));
+        assert!(res_rad.is_error);
+
+        // Out-of-range threshold (257 must NOT wrap to 1)
+        let res_thr = execute_verify_action_tool(&serde_json::json!({
+            "x": 50,
+            "y": 50,
+            "threshold": 257
+        }));
+        assert!(res_thr.is_error);
+
+        // Out-of-range timeoutMs
+        let res_to = execute_verify_action_tool(&serde_json::json!({
+            "x": 50,
+            "y": 50,
+            "timeoutMs": 999_999
+        }));
+        assert!(res_to.is_error);
+
+        // Overflowing monitor index
+        let res_mon = execute_verify_action_tool(&serde_json::json!({
+            "x": 50,
+            "y": 50,
+            "monitor": -1
+        }));
+        assert!(res_mon.is_error);
+    }
+
+    #[test]
+    fn test_verify_action_format_inference_from_extension() {
+        assert_eq!(
+            infer_verify_action_output_format(Path::new("verify.png")).unwrap(),
+            ImageFormat::Png
+        );
+        assert_eq!(
+            infer_verify_action_output_format(Path::new("verify.jpg")).unwrap(),
+            ImageFormat::Jpeg
+        );
+        assert_eq!(
+            infer_verify_action_output_format(Path::new("verify.jpeg")).unwrap(),
+            ImageFormat::Jpeg
+        );
+        assert_eq!(
+            infer_verify_action_output_format(Path::new("verify.webp")).unwrap(),
+            ImageFormat::Webp
+        );
     }
 }

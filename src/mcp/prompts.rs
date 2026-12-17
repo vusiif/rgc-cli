@@ -80,7 +80,15 @@ pub fn handle_prompts_get(params: &serde_json::Value) -> Result<GetPromptResult,
             let action = arguments
                 .and_then(|args| args.get("action"))
                 .and_then(|v| v.as_str())
-                .unwrap_or("UI action");
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| JsonRpcError {
+                    code: -32602,
+                    message:
+                        "Missing or empty required argument 'action' for prompt 'verify_ui_action'"
+                            .to_string(),
+                    data: None,
+                })?;
             Ok(GetPromptResult {
                 description: Some("Verify visual state transition".to_string()),
                 messages: vec![PromptMessage {
@@ -109,5 +117,44 @@ pub fn handle_prompts_get(params: &serde_json::Value) -> Result<GetPromptResult,
             message: format!("Prompt '{unknown}' not found"),
             data: None,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_verify_ui_action_requires_non_empty_action_argument() {
+        // Missing arguments entirely -> -32602
+        let err1 = handle_prompts_get(&serde_json::json!({
+            "name": "verify_ui_action"
+        }))
+        .unwrap_err();
+        assert_eq!(err1.code, -32602);
+
+        // Missing 'action' key -> -32602
+        let err2 = handle_prompts_get(&serde_json::json!({
+            "name": "verify_ui_action",
+            "arguments": {}
+        }))
+        .unwrap_err();
+        assert_eq!(err2.code, -32602);
+
+        // Empty / whitespace 'action' -> -32602
+        let err3 = handle_prompts_get(&serde_json::json!({
+            "name": "verify_ui_action",
+            "arguments": { "action": "   " }
+        }))
+        .unwrap_err();
+        assert_eq!(err3.code, -32602);
+
+        // Valid 'action' succeeds
+        let ok = handle_prompts_get(&serde_json::json!({
+            "name": "verify_ui_action",
+            "arguments": { "action": "Clicked Save" }
+        }))
+        .unwrap();
+        assert_eq!(ok.messages.len(), 1);
     }
 }

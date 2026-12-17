@@ -8,6 +8,7 @@
 //! main thread and unresponsive target applications can never stall capture.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,6 +29,42 @@ const MAX_VISITED: usize = 2000;
 pub(crate) const WALK_BUDGET: Duration = Duration::from_millis(150);
 /// Outer thread guard timeout so a hung COM/UIA provider cannot stall capture.
 pub(crate) const OUTER_TIMEOUT: Duration = Duration::from_millis(250);
+/// Maximum concurrent in-flight Windows UIA worker threads allowed across queries.
+pub(crate) const MAX_INFLIGHT_UIA_WORKERS: usize = 2;
+
+/// Number of Windows UIA worker threads currently in flight (including detached timed-out threads).
+static INFLIGHT_UIA_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII guard that tracks an in-flight UIA worker slot and releases it automatically on drop/panic.
+pub(crate) struct InflightUiaGuard {
+    counter: &'static AtomicUsize,
+}
+
+impl InflightUiaGuard {
+    pub(crate) fn try_acquire(counter: &'static AtomicUsize, max: usize) -> Option<Self> {
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            if current >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self { counter }),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for InflightUiaGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Release);
+    }
+}
 
 /// Convert Win32 UIA half-open `[left, right) x [top, bottom)` edges into `(x, y, width, height)`.
 ///
@@ -401,11 +438,21 @@ pub(super) fn query_windows_uia_nodes(
     screen_bounds: Option<(i32, i32, u32, u32)>,
     target_window_id: Option<u32>,
 ) -> Vec<AccessibilityNode> {
+    let Some(guard) =
+        InflightUiaGuard::try_acquire(&INFLIGHT_UIA_WORKERS, MAX_INFLIGHT_UIA_WORKERS)
+    else {
+        debug!(
+            "In-flight Windows UIA worker cap ({MAX_INFLIGHT_UIA_WORKERS}) reached; using xcap fallback"
+        );
+        return super::query_xcap_fallback_nodes(screen_bounds, target_window_id);
+    };
+
     let (tx, rx) = mpsc::sync_channel::<Result<Vec<AccessibilityNode>, String>>(1);
 
     let spawn_result = thread::Builder::new()
         .name("rgc-uia-query".to_string())
         .spawn(move || {
+            let _guard = guard;
             let result = query_windows_uia_worker(screen_bounds, target_window_id);
             let _ = tx.try_send(result);
         });

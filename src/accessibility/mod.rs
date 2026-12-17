@@ -11,6 +11,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::api::UiElement;
+use crate::cli::MaskEffect;
 use crate::coords::CoordinateTransform;
 
 #[cfg(target_os = "windows")]
@@ -75,27 +76,28 @@ impl AccessibilityNode {
 
     /// Whether this node represents a typical interactive control eligible for click automation.
     pub fn is_interactive(&self) -> bool {
-        let role = self.role.to_lowercase();
-        matches!(
-            role.as_str(),
-            "button"
-                | "edit"
-                | "textbox"
-                | "combobox"
-                | "checkbox"
-                | "radiobutton"
-                | "menuitem"
-                | "hyperlink"
-                | "link"
-                | "tabitem"
-                | "splitbutton"
-                | "slider"
-                | "spinner"
-                | "listitem"
-                | "treeitem"
-                | "dataitem"
-                | "toggle"
-        )
+        const INTERACTIVE_ROLES: &[&str] = &[
+            "button",
+            "edit",
+            "textbox",
+            "combobox",
+            "checkbox",
+            "radiobutton",
+            "menuitem",
+            "hyperlink",
+            "link",
+            "tabitem",
+            "splitbutton",
+            "slider",
+            "spinner",
+            "listitem",
+            "treeitem",
+            "dataitem",
+            "toggle",
+        ];
+        INTERACTIVE_ROLES
+            .iter()
+            .any(|role| self.role.eq_ignore_ascii_case(role))
     }
 }
 
@@ -159,6 +161,83 @@ pub fn containment_ratio(inner: (i32, i32, u32, u32), outer: (i32, i32, u32, u32
     (intersection_area / inner_area) as f32
 }
 
+/// Check if two `(x, y, width, height)` rectangles have a non-empty intersection.
+fn rects_intersect_screen(a: (i32, i32, u32, u32), b: (i32, i32, u32, u32)) -> bool {
+    let (ax, ay, aw, ah) = a;
+    let (bx, by, bw, bh) = b;
+    if aw == 0 || ah == 0 || bw == 0 || bh == 0 {
+        return false;
+    }
+    let a_right = (ax as i64) + (aw as i64);
+    let a_bottom = (ay as i64) + (ah as i64);
+    let b_right = (bx as i64) + (bw as i64);
+    let b_bottom = (by as i64) + (bh as i64);
+    (ax as i64) < b_right
+        && a_right > (bx as i64)
+        && (ay as i64) < b_bottom
+        && a_bottom > (by as i64)
+}
+
+/// Remove any accessibility node whose screen bounds intersect a redacted canvas region (mapped
+/// to OS screen space via `transform`) or whose label/title matches an excluded window rule
+/// (case-insensitive substring).
+pub fn filter_redacted_a11y_nodes(
+    nodes: Vec<AccessibilityNode>,
+    redactions: &[(u32, u32, u32, u32, MaskEffect)],
+    transform: &CoordinateTransform,
+    excluded_window_titles: &[String],
+) -> Vec<AccessibilityNode> {
+    let excluded_lower: Vec<String> = excluded_window_titles
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if redactions.is_empty() && excluded_lower.is_empty() {
+        return nodes;
+    }
+
+    let screen_redactions: Vec<(i32, i32, u32, u32)> = redactions
+        .iter()
+        .filter_map(|&(rx, ry, rw, rh, _)| {
+            if rw == 0 || rh == 0 {
+                return None;
+            }
+            let (sx0, sy0) = transform.canvas_to_screen(rx as i32, ry as i32);
+            let (sx1, sy1) = transform
+                .canvas_to_screen(rx.saturating_add(rw) as i32, ry.saturating_add(rh) as i32);
+            let left = sx0.min(sx1);
+            let top = sy0.min(sy1);
+            let w = (sx1 as i64 - sx0 as i64)
+                .unsigned_abs()
+                .clamp(1, u32::MAX as u64) as u32;
+            let h = (sy1 as i64 - sy0 as i64)
+                .unsigned_abs()
+                .clamp(1, u32::MAX as u64) as u32;
+            Some((left, top, w, h))
+        })
+        .collect();
+
+    nodes
+        .into_iter()
+        .filter(|node| {
+            if !excluded_lower.is_empty() {
+                if let Some(ref label) = node.label {
+                    let label_lower = label.to_lowercase();
+                    if excluded_lower.iter().any(|rule| label_lower.contains(rule)) {
+                        return false;
+                    }
+                }
+            }
+
+            let bounds = node.bounds();
+            !screen_redactions
+                .iter()
+                .any(|&red| rects_intersect_screen(bounds, red))
+        })
+        .collect()
+}
+
 /// Fuse detected visual UI elements with accessibility nodes.
 ///
 /// Modifies visual elements in place by attaching `role`, `label`, and `enabled` attributes.
@@ -210,6 +289,13 @@ pub fn fuse_accessibility_and_vision(
         for (idx, node) in a11y_nodes.iter().enumerate() {
             let node_rect = node.bounds();
             let iou = calculate_rect_iou(elem_rect, node_rect);
+
+            // Prevent giant non-interactive containers (Window, Pane, Group, etc.) from hijacking
+            // small visual controls purely via center-containment without genuine geometric overlap.
+            if !node.is_interactive() && iou < 0.4 {
+                continue;
+            }
+
             let contains_center = point_in_rect(elem_screen_cx, elem_screen_cy, node_rect);
             let contain_ratio = containment_ratio(elem_rect, node_rect);
 
@@ -646,6 +732,227 @@ mod tests {
         assert!(windows_uia::should_emit_node("Pane", Some("Toolbar Host")));
         assert!(windows_uia::should_emit_node("Button", None));
         assert!(windows_uia::should_emit_node("Window", None));
+    }
+
+    #[test]
+    fn test_fuse_does_not_hijack_small_button_with_giant_container() {
+        let transform = CoordinateTransform::identity((1920, 1080));
+
+        // Small visual button at (100, 100, 80, 30) and a visual text badge at (300, 300, 100, 40)
+        let mut elements = vec![
+            UiElement::new(1, 100, 100, 80, 30),
+            UiElement::new(2, 300, 300, 100, 40),
+        ];
+        for e in &mut elements {
+            e.screen_center_x = Some(e.center_x as i32);
+            e.screen_center_y = Some(e.center_y as i32);
+            e.screen_x = Some(e.x as i32);
+            e.screen_y = Some(e.y as i32);
+        }
+
+        // Giant root Window and Pane contain element 1 completely (contains_center=true, contain_ratio=1.0),
+        // while a tightly matching non-interactive Text node overlaps element 2 with IoU > 0.4.
+        let a11y_nodes = vec![
+            AccessibilityNode::new(
+                0,
+                0,
+                1920,
+                1080,
+                "Window",
+                Some("App Root".to_string()),
+                true,
+            ),
+            AccessibilityNode::new(
+                50,
+                50,
+                800,
+                600,
+                "Pane",
+                Some("Content Host".to_string()),
+                true,
+            ),
+            AccessibilityNode::new(
+                302,
+                302,
+                96,
+                36,
+                "Text",
+                Some("Status Label".to_string()),
+                true,
+            ),
+        ];
+
+        let count = fuse_accessibility_and_vision(&mut elements, &a11y_nodes, &transform, false);
+        assert_eq!(count, 1, "Only closely matching Text node should fuse");
+
+        // Element 1 must NOT be hijacked by giant Window/Pane
+        assert!(elements[0].role.is_none());
+        assert!(elements[0].label.is_none());
+        assert_eq!(elements[0].source.as_deref(), Some("vision"));
+
+        // Element 2 matches closely overlapping Text node (IoU >= 0.4)
+        assert_eq!(elements[1].role.as_deref(), Some("Text"));
+        assert_eq!(elements[1].label.as_deref(), Some("Status Label"));
+        assert_eq!(elements[1].source.as_deref(), Some("hybrid"));
+    }
+
+    #[test]
+    fn test_filter_redacted_a11y_nodes_by_bounds_and_excluded_titles() {
+        use crate::coords::ScreenCoordSpace;
+
+        // Physical 1.5x with origin (100, 50), crop (20, 30), image_scale 0.5
+        // Canvas redaction (100, 80, 120, 40) -> screen (100+20+100, 50+30+80) = (220, 160, 120, 40)
+        let phys_tf = CoordinateTransform::new(
+            (100, 50),
+            1.5,
+            (20, 30),
+            0.5,
+            (0, 0),
+            (800, 600),
+            (400, 300),
+        )
+        .with_screen_coord_space(ScreenCoordSpace::Physical);
+
+        let nodes = vec![
+            // Inside redacted area (screen 220..340, 160..200) -> MUST be removed
+            AccessibilityNode::new(
+                230,
+                170,
+                50,
+                20,
+                "Button",
+                Some("Copy Password".to_string()),
+                true,
+            ),
+            // Partially intersecting redacted area -> MUST be removed
+            AccessibilityNode::new(
+                330,
+                190,
+                40,
+                30,
+                "Edit",
+                Some("Secret Token".to_string()),
+                true,
+            ),
+            // Edge-adjacent outside redacted area (starts at x=340) -> MUST be kept
+            AccessibilityNode::new(
+                340,
+                160,
+                60,
+                30,
+                "Button",
+                Some("Public Save".to_string()),
+                true,
+            ),
+            // Outside redacted area, but label matches excluded window title (case-insensitive) -> MUST be removed
+            AccessibilityNode::new(
+                500,
+                400,
+                120,
+                40,
+                "Window",
+                Some("1PASSWORD Vault".to_string()),
+                true,
+            ),
+            // Outside redacted area and non-excluded -> MUST be kept
+            AccessibilityNode::new(500, 500, 80, 30, "Button", Some("OK".to_string()), true),
+        ];
+
+        let redactions = vec![(100, 80, 120, 40, MaskEffect::Blackout)];
+        let excluded = vec!["1password".to_string()];
+
+        let filtered = filter_redacted_a11y_nodes(nodes, &redactions, &phys_tf, &excluded);
+        let labels: Vec<Option<&str>> = filtered.iter().map(|n| n.label.as_deref()).collect();
+        assert_eq!(labels, vec![Some("Public Save"), Some("OK")]);
+
+        // Logical 2.0x (macOS Retina): origin (100, 50), crop (16, 64), canvas redaction (200, 100, 160, 80)
+        // -> screen logical (100 + 216/2, 50 + 164/2) = (208, 132), size (80, 40)
+        let logical_tf = CoordinateTransform::new(
+            (100, 50),
+            2.0,
+            (16, 64),
+            0.5,
+            (0, 0),
+            (1600, 1000),
+            (800, 500),
+        )
+        .with_screen_coord_space(ScreenCoordSpace::Logical);
+
+        let logical_nodes = vec![
+            AccessibilityNode::new(
+                220,
+                140,
+                30,
+                20,
+                "Button",
+                Some("Redacted".to_string()),
+                true,
+            ),
+            AccessibilityNode::new(
+                300,
+                140,
+                30,
+                20,
+                "Button",
+                Some("Visible".to_string()),
+                true,
+            ),
+        ];
+        let logical_filtered = filter_redacted_a11y_nodes(
+            logical_nodes,
+            &[(200, 100, 160, 80, MaskEffect::Blur)],
+            &logical_tf,
+            &[],
+        );
+        assert_eq!(logical_filtered.len(), 1);
+        assert_eq!(logical_filtered[0].label.as_deref(), Some("Visible"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_windows_uia_inflight_worker_cap_and_raii_release() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static TEST_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+        let g1 = windows_uia::InflightUiaGuard::try_acquire(
+            &TEST_INFLIGHT,
+            windows_uia::MAX_INFLIGHT_UIA_WORKERS,
+        )
+        .expect("First slot should succeed");
+        let g2 = windows_uia::InflightUiaGuard::try_acquire(
+            &TEST_INFLIGHT,
+            windows_uia::MAX_INFLIGHT_UIA_WORKERS,
+        )
+        .expect("Second slot should succeed");
+        assert_eq!(TEST_INFLIGHT.load(Ordering::Acquire), 2);
+
+        // Cap reached -> must refuse 3rd acquire
+        assert!(windows_uia::InflightUiaGuard::try_acquire(
+            &TEST_INFLIGHT,
+            windows_uia::MAX_INFLIGHT_UIA_WORKERS,
+        )
+        .is_none());
+
+        // Dropping one guard releases its slot
+        drop(g1);
+        assert_eq!(TEST_INFLIGHT.load(Ordering::Acquire), 1);
+
+        // Panic while holding a guard still releases its slot via RAII Drop
+        let panic_res = std::panic::catch_unwind(|| {
+            let _g3 = windows_uia::InflightUiaGuard::try_acquire(
+                &TEST_INFLIGHT,
+                windows_uia::MAX_INFLIGHT_UIA_WORKERS,
+            )
+            .expect("Slot should be available after drop");
+            assert_eq!(TEST_INFLIGHT.load(Ordering::Acquire), 2);
+            panic!("simulated UIA worker panic");
+        });
+        assert!(panic_res.is_err());
+        assert_eq!(TEST_INFLIGHT.load(Ordering::Acquire), 1);
+
+        drop(g2);
+        assert_eq!(TEST_INFLIGHT.load(Ordering::Acquire), 0);
     }
 
     #[cfg(target_os = "windows")]

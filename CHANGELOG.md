@@ -7,7 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security & Hardening
+- **Dependency CVE Remediation**: Upgraded `serde_json` to `>= 1.0.157`, resolving `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659`.
+- **Complete Privacy Redaction & Side-Channel Prevention**:
+  - Updated `build_redactions` to mask all visible matching windows per rule instead of stopping at the top-1 match.
+  - Added `pipeline::sanitize_raw_frame` and applied privacy masking before wait-loop diffing, template waiting, and click verification across CLI, `--stdio`, and MCP (`capture_screen` / `capture_session`).
+  - Filtered `--som --a11y` accessibility nodes against Stage 2 redaction regions and excluded windows before fusion/JSON output.
+- **Fail-Closed Config & CWD Hijack Protection**:
+  - Added `RgcConfig::load_checked` to fail closed on unreadable/invalid auto-discovered configs and safely merge user-level and CWD configs without allowing CWD to weaken user privacy/security policies.
+  - Locked `ACTIVE_CONFIG` once at startup, prevented `allow_missing_mask = false` from being weakened by requests, and enforced `security.max_dimension` as an unbypassable hard cap across CLI, `--stdio`, and MCP.
+- **Path Safety, UNC Blocking & Exclusive File Output**:
+  - Blocked UNC network paths (`\\server\...`, `//server/...`) and Windows device/extended prefixes (`\\.\`, `\\?\`) across MCP output and untrusted image input validation, canonicalizing parent ancestors even when directory whitelists are empty.
+  - Added `output::save_image_with_policy` using exclusive `create_new(true)` temp files and atomic no-clobber commits when `allowOverwrite=false`; added `image::Limits` bounds to CLI reference/template loading (`--diff-with`, `--find-template`, `--wait-template`).
+- **DoS / OOM & Resource Bounds**:
+  - Capped `templateMaxMatches` (`1..=100` at API boundaries, `<= 256` inside `src/template.rs`), `waitTimeoutMs` (`<= 60_000`), `--tile-size` (`1..=1024`), `record_screen` `scale`/`maxDimension` and streaming memory size, `resources/subscribe` count (`<= 32` with URI whitelist), and in-flight Windows UIA worker threads (`<= 2`).
+
 ### Fixed
+- **Window Handle Cache Concurrency & Selector Integrity**:
+  - Stored `Arc<Window>` in `WindowHandleCache` so the global `Mutex` is released before executing OS window capture; tightened `WindowSelector::direct_target_id()` so composite `--hwnd` + `--pid`/`--process`/`-w` filters cannot be bypassed; bounded `selector_to_id` capacity and added retry backoff in timeout loops.
+- **MCP Protocol, Recording, Diff & Coordinate Correctness**:
+  - Added `allowOverwrite` to `verify_action` JSON schema and inferred output format from `outputPath` instead of hardcoding PNG.
+  - Fixed `read_bounded_line` multi-byte UTF-8 boundary splitting and stopped `resources/subscribe` from emitting notifications when resource fingerprinting returns `None`.
+  - Fixed `--tile-diff` in CLI (`src/main.rs`) to compare against Stage 3 pre-transform image instead of post-Stage 8 scaled/annotated output; fixed `panorama.rs` `i64 -> u32` clamping truncation; fixed `GifStreamEncoder::finish()` trailer flushing and Windows temp-file cleanup order in recordings; fixed `SessionManager` eviction byte accounting and partially cropped SoM screen coordinates; prevented non-interactive accessibility containers from hijacking visual SoM elements and eliminated per-iteration `to_lowercase()` allocations.
+  - Hardened `TEMPLATE_CACHE` with full-buffer + color-type fingerprinting and a 64 MiB LRU byte budget.
+- **CI & Release Workflows**:
+  - Enforced `--locked` builds/tests, MSRV `1.88` checks, and release pre-flight `fmt`/`clippy`/`test`/tag-version verification in `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
+
 - **Windows Per-Monitor V2 DPI Awareness & WGC 3s Timeout Elimination**:
   - Embedded a Windows `PerMonitorV2` DPI awareness manifest via `winres::WindowsResource::set_manifest` in `build.rs` (preserving `#![forbid(unsafe_code)]`), eliminating `xcap` WGC `ROI out of bounds` double-scaling and the resulting 3000 ms frame-arrival channel timeout on High-DPI displays.
 - **Physical vs. Logical Window Coordinate Alignment**:

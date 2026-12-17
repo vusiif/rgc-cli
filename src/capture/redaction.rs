@@ -2,8 +2,85 @@ use log::{debug, warn};
 use xcap::Window;
 
 use crate::capture::types::CaptureError;
-use crate::capture::window::{find_window, platform_window_coord_space, WindowCoordSpace};
+use crate::capture::window::{parse_window_id, platform_window_coord_space, WindowCoordSpace};
 use crate::cli::{CoordMode, MaskEffect, MaskRegion, MaskWindow, Region};
+
+/// Internal abstraction over `xcap::Window` so multi-window redaction logic can be unit-tested
+/// headlessly without OS window handles.
+trait RedactableWindow {
+    fn win_id(&self) -> Result<u32, String>;
+    fn win_title(&self) -> Result<String, String>;
+    fn win_app_name(&self) -> Result<String, String>;
+    fn win_is_minimized(&self) -> Result<bool, String>;
+    fn win_x(&self) -> Result<i32, String>;
+    fn win_y(&self) -> Result<i32, String>;
+    fn win_width(&self) -> Result<u32, String>;
+    fn win_height(&self) -> Result<u32, String>;
+}
+
+impl RedactableWindow for Window {
+    fn win_id(&self) -> Result<u32, String> {
+        self.id().map_err(|e| e.to_string())
+    }
+
+    fn win_title(&self) -> Result<String, String> {
+        self.title().map_err(|e| e.to_string())
+    }
+
+    fn win_app_name(&self) -> Result<String, String> {
+        self.app_name().map_err(|e| e.to_string())
+    }
+
+    fn win_is_minimized(&self) -> Result<bool, String> {
+        self.is_minimized().map_err(|e| e.to_string())
+    }
+
+    fn win_x(&self) -> Result<i32, String> {
+        self.x().map_err(|e| e.to_string())
+    }
+
+    fn win_y(&self) -> Result<i32, String> {
+        self.y().map_err(|e| e.to_string())
+    }
+
+    fn win_width(&self) -> Result<u32, String> {
+        self.width().map_err(|e| e.to_string())
+    }
+
+    fn win_height(&self) -> Result<u32, String> {
+        self.height().map_err(|e| e.to_string())
+    }
+}
+
+/// Check whether a window matches a mask query (by exact parsed numeric/hex ID if `parse_window_id`
+/// succeeds, otherwise by case-insensitive substring match against window title or app name).
+fn window_matches_mask_query<W: RedactableWindow>(
+    win: &W,
+    parsed_id: Option<u32>,
+    query_lower: &str,
+) -> bool {
+    if let Some(target_id) = parsed_id {
+        return win.win_id().ok() == Some(target_id);
+    }
+
+    if query_lower.is_empty() {
+        return false;
+    }
+
+    if let Ok(title) = win.win_title() {
+        if title.to_lowercase().contains(query_lower) {
+            return true;
+        }
+    }
+
+    if let Ok(app_name) = win.win_app_name() {
+        if app_name.to_lowercase().contains(query_lower) {
+            return true;
+        }
+    }
+
+    false
+}
 
 /// Status of window privacy mask resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +198,33 @@ pub fn build_redactions(
     windows: Option<&[Window]>,
     allow_missing_window: bool,
 ) -> Result<Vec<(u32, u32, u32, u32, MaskEffect)>, CaptureError> {
+    build_redactions_generic(
+        canvas_w,
+        canvas_h,
+        scale_factor,
+        crop_offset,
+        monitor_origin,
+        coords,
+        manual_masks,
+        window_masks,
+        windows,
+        allow_missing_window,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn build_redactions_generic<W: RedactableWindow>(
+    canvas_w: u32,
+    canvas_h: u32,
+    scale_factor: f32,
+    crop_offset: (u32, u32),
+    monitor_origin: Option<(i32, i32)>,
+    coords: CoordMode,
+    manual_masks: &[MaskRegion],
+    window_masks: &[MaskWindow],
+    windows: Option<&[W]>,
+    allow_missing_window: bool,
+) -> Result<Vec<(u32, u32, u32, u32, MaskEffect)>, CaptureError> {
     let mut redactions = Vec::new();
 
     // 1. Process manual mask regions
@@ -166,7 +270,7 @@ pub fn build_redactions(
         }
     }
 
-    // 2. Process window masks
+    // 2. Process window masks (match ALL matching windows, never only the single top-scored one)
     if !window_masks.is_empty() {
         let (mon_x, mon_y) = match monitor_origin {
             Some(orig) => orig,
@@ -196,141 +300,147 @@ pub fn build_redactions(
             }
         };
 
+        let mask_scale = match platform_window_coord_space() {
+            WindowCoordSpace::Physical => 1.0,
+            WindowCoordSpace::Logical => scale_factor,
+        };
+
         for wm in window_masks {
-            match find_window(win_list, &wm.query) {
-                Ok(target_win) => {
-                    // Check minimization state
-                    match target_win.is_minimized() {
-                        Ok(true) => {
+            let query_trimmed = wm.query.trim();
+            let parsed_id = parse_window_id(query_trimmed);
+            let query_lower = query_trimmed.to_lowercase();
+            let mut matched_count = 0usize;
+
+            for target_win in win_list {
+                if !window_matches_mask_query(target_win, parsed_id, &query_lower) {
+                    continue;
+                }
+                matched_count += 1;
+
+                // Check minimization state
+                match target_win.win_is_minimized() {
+                    Ok(true) => {
+                        warn!(
+                            "Mask window target '{}' is confirmed minimized (not visible on screen)",
+                            wm.query
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        if !allow_missing_window {
+                            return Err(CaptureError::MaskWindowResolutionFailed {
+                                query: wm.query.clone(),
+                                reason: format!(
+                                    "Failed to determine window minimization state: {e}"
+                                ),
+                            });
+                        } else {
                             warn!(
-                                "Mask window target '{}' is confirmed minimized (not visible on screen)",
+                                "Failed to query minimization state for mask target '{}': {e}",
+                                wm.query
+                            );
+                        }
+                    }
+                    Ok(false) => {}
+                }
+
+                let win_x = match target_win.win_x() {
+                    Ok(x) => x,
+                    Err(e) => {
+                        if !allow_missing_window {
+                            return Err(CaptureError::MaskWindowResolutionFailed {
+                                query: wm.query.clone(),
+                                reason: format!("Failed to query window X coordinate: {e}"),
+                            });
+                        } else {
+                            warn!(
+                                "Failed to query window X coordinate for '{}': {e}",
                                 wm.query
                             );
                             continue;
                         }
-                        Err(e) => {
-                            if !allow_missing_window {
-                                return Err(CaptureError::MaskWindowResolutionFailed {
-                                    query: wm.query.clone(),
-                                    reason: format!(
-                                        "Failed to determine window minimization state: {e}"
-                                    ),
-                                });
-                            } else {
-                                warn!(
-                                    "Failed to query minimization state for mask target '{}': {e}",
-                                    wm.query
-                                );
-                            }
-                        }
-                        Ok(false) => {}
                     }
+                };
 
-                    let win_x = match target_win.x() {
-                        Ok(x) => x,
-                        Err(e) => {
-                            if !allow_missing_window {
-                                return Err(CaptureError::MaskWindowResolutionFailed {
-                                    query: wm.query.clone(),
-                                    reason: format!("Failed to query window X coordinate: {e}"),
-                                });
-                            } else {
-                                warn!(
-                                    "Failed to query window X coordinate for '{}': {e}",
-                                    wm.query
-                                );
-                                continue;
-                            }
+                let win_y = match target_win.win_y() {
+                    Ok(y) => y,
+                    Err(e) => {
+                        if !allow_missing_window {
+                            return Err(CaptureError::MaskWindowResolutionFailed {
+                                query: wm.query.clone(),
+                                reason: format!("Failed to query window Y coordinate: {e}"),
+                            });
+                        } else {
+                            warn!(
+                                "Failed to query window Y coordinate for '{}': {e}",
+                                wm.query
+                            );
+                            continue;
                         }
-                    };
-
-                    let win_y = match target_win.y() {
-                        Ok(y) => y,
-                        Err(e) => {
-                            if !allow_missing_window {
-                                return Err(CaptureError::MaskWindowResolutionFailed {
-                                    query: wm.query.clone(),
-                                    reason: format!("Failed to query window Y coordinate: {e}"),
-                                });
-                            } else {
-                                warn!(
-                                    "Failed to query window Y coordinate for '{}': {e}",
-                                    wm.query
-                                );
-                                continue;
-                            }
-                        }
-                    };
-
-                    let win_w = match target_win.width() {
-                        Ok(w) => w,
-                        Err(e) => {
-                            if !allow_missing_window {
-                                return Err(CaptureError::MaskWindowResolutionFailed {
-                                    query: wm.query.clone(),
-                                    reason: format!("Failed to query window width: {e}"),
-                                });
-                            } else {
-                                warn!("Failed to query window width for '{}': {e}", wm.query);
-                                continue;
-                            }
-                        }
-                    };
-
-                    let win_h = match target_win.height() {
-                        Ok(h) => h,
-                        Err(e) => {
-                            if !allow_missing_window {
-                                return Err(CaptureError::MaskWindowResolutionFailed {
-                                    query: wm.query.clone(),
-                                    reason: format!("Failed to query window height: {e}"),
-                                });
-                            } else {
-                                warn!("Failed to query window height for '{}': {e}", wm.query);
-                                continue;
-                            }
-                        }
-                    };
-
-                    let mask_scale = match platform_window_coord_space() {
-                        WindowCoordSpace::Physical => 1.0,
-                        WindowCoordSpace::Logical => scale_factor,
-                    };
-
-                    if let Some((x, y, w, h)) = resolve_window_mask_bounds(
-                        win_x,
-                        win_y,
-                        win_w,
-                        win_h,
-                        mon_x,
-                        mon_y,
-                        mask_scale,
-                        crop_offset.0,
-                        crop_offset.1,
-                        canvas_w,
-                        canvas_h,
-                    ) {
-                        debug!(
-                            "Resolved window mask '{}' [bounds {},{} {}x{}]: x={}, y={}, w={}, h={}, effect={:?}",
-                            wm.query, win_x, win_y, win_w, win_h, x, y, w, h, wm.effect
-                        );
-                        redactions.push((x, y, w, h, wm.effect));
-                    } else {
-                        warn!(
-                            "Window mask target '{}' at ({},{}) {}x{} does not intersect captured screen area",
-                            wm.query, win_x, win_y, win_w, win_h
-                        );
                     }
+                };
+
+                let win_w = match target_win.win_width() {
+                    Ok(w) => w,
+                    Err(e) => {
+                        if !allow_missing_window {
+                            return Err(CaptureError::MaskWindowResolutionFailed {
+                                query: wm.query.clone(),
+                                reason: format!("Failed to query window width: {e}"),
+                            });
+                        } else {
+                            warn!("Failed to query window width for '{}': {e}", wm.query);
+                            continue;
+                        }
+                    }
+                };
+
+                let win_h = match target_win.win_height() {
+                    Ok(h) => h,
+                    Err(e) => {
+                        if !allow_missing_window {
+                            return Err(CaptureError::MaskWindowResolutionFailed {
+                                query: wm.query.clone(),
+                                reason: format!("Failed to query window height: {e}"),
+                            });
+                        } else {
+                            warn!("Failed to query window height for '{}': {e}", wm.query);
+                            continue;
+                        }
+                    }
+                };
+
+                if let Some((x, y, w, h)) = resolve_window_mask_bounds(
+                    win_x,
+                    win_y,
+                    win_w,
+                    win_h,
+                    mon_x,
+                    mon_y,
+                    mask_scale,
+                    crop_offset.0,
+                    crop_offset.1,
+                    canvas_w,
+                    canvas_h,
+                ) {
+                    debug!(
+                        "Resolved window mask '{}' [bounds {},{} {}x{}]: x={}, y={}, w={}, h={}, effect={:?}",
+                        wm.query, win_x, win_y, win_w, win_h, x, y, w, h, wm.effect
+                    );
+                    redactions.push((x, y, w, h, wm.effect));
+                } else {
+                    warn!(
+                        "Window mask target '{}' at ({},{}) {}x{} does not intersect captured screen area",
+                        wm.query, win_x, win_y, win_w, win_h
+                    );
                 }
-                Err(e) => {
-                    if !allow_missing_window {
-                        return Err(CaptureError::MaskWindowNotFound(wm.query.clone()));
-                    } else {
-                        warn!(
-                            "Window mask target '{}' not found on desktop: {}",
-                            wm.query, e
-                        );
-                    }
+            }
+
+            if matched_count == 0 {
+                if !allow_missing_window {
+                    return Err(CaptureError::MaskWindowNotFound(wm.query.clone()));
+                } else {
+                    warn!("Window mask target '{}' not found on desktop", wm.query);
                 }
             }
         }
@@ -511,5 +621,226 @@ mod tests {
         ));
         assert_eq!(not_found, MaskResolutionStatus::NotFound);
         assert!(matches!(err, MaskResolutionStatus::Error(_)));
+    }
+
+    #[derive(Clone)]
+    struct MockWindow {
+        id: Result<u32, String>,
+        title: Result<String, String>,
+        app_name: Result<String, String>,
+        minimized: Result<bool, String>,
+        x: Result<i32, String>,
+        y: Result<i32, String>,
+        width: Result<u32, String>,
+        height: Result<u32, String>,
+    }
+
+    impl MockWindow {
+        fn visible(id: u32, title: &str, app_name: &str, x: i32, y: i32, w: u32, h: u32) -> Self {
+            Self {
+                id: Ok(id),
+                title: Ok(title.to_string()),
+                app_name: Ok(app_name.to_string()),
+                minimized: Ok(false),
+                x: Ok(x),
+                y: Ok(y),
+                width: Ok(w),
+                height: Ok(h),
+            }
+        }
+    }
+
+    impl RedactableWindow for MockWindow {
+        fn win_id(&self) -> Result<u32, String> {
+            self.id.clone()
+        }
+        fn win_title(&self) -> Result<String, String> {
+            self.title.clone()
+        }
+        fn win_app_name(&self) -> Result<String, String> {
+            self.app_name.clone()
+        }
+        fn win_is_minimized(&self) -> Result<bool, String> {
+            self.minimized.clone()
+        }
+        fn win_x(&self) -> Result<i32, String> {
+            self.x.clone()
+        }
+        fn win_y(&self) -> Result<i32, String> {
+            self.y.clone()
+        }
+        fn win_width(&self) -> Result<u32, String> {
+            self.width.clone()
+        }
+        fn win_height(&self) -> Result<u32, String> {
+            self.height.clone()
+        }
+    }
+
+    #[test]
+    fn test_build_redactions_masks_all_matching_windows() {
+        let windows = vec![
+            MockWindow::visible(
+                101,
+                "1Password - Vault A",
+                "1Password.exe",
+                10,
+                20,
+                300,
+                200,
+            ),
+            MockWindow::visible(102, "Notes", "notepad.exe", 400, 20, 300, 200),
+            MockWindow::visible(
+                103,
+                "1PASSWORD - Quick Access",
+                "1Password.exe",
+                800,
+                100,
+                250,
+                180,
+            ),
+            MockWindow::visible(104, "Settings", "1password-helper", 1100, 50, 200, 150),
+        ];
+        let masks = vec![MaskWindow {
+            query: "1Password".to_string(),
+            effect: MaskEffect::Blackout,
+        }];
+
+        let redactions = build_redactions_generic(
+            1920,
+            1080,
+            1.0,
+            (0, 0),
+            Some((0, 0)),
+            CoordMode::Physical,
+            &[],
+            &masks,
+            Some(&windows),
+            false,
+        )
+        .expect("All matching windows should be redacted");
+
+        assert_eq!(redactions.len(), 3);
+        assert_eq!(redactions[0], (10, 20, 300, 200, MaskEffect::Blackout));
+        assert_eq!(redactions[1], (800, 100, 250, 180, MaskEffect::Blackout));
+        assert_eq!(redactions[2], (1100, 50, 200, 150, MaskEffect::Blackout));
+    }
+
+    #[test]
+    fn test_build_redactions_matches_numeric_and_hex_window_id() {
+        let windows = vec![
+            MockWindow::visible(0x000B_0CAC, "Vault 1", "app", 50, 60, 200, 100),
+            MockWindow::visible(0x000B_0CAD, "Vault 2", "app", 300, 60, 200, 100),
+        ];
+        let masks = vec![
+            MaskWindow {
+                query: "0x000B0CAC".to_string(),
+                effect: MaskEffect::Blur,
+            },
+            MaskWindow {
+                query: "724141".to_string(), // 0x000B0CAD in decimal
+                effect: MaskEffect::Pixelate,
+            },
+        ];
+
+        let redactions = build_redactions_generic(
+            1920,
+            1080,
+            1.0,
+            (0, 0),
+            Some((0, 0)),
+            CoordMode::Physical,
+            &[],
+            &masks,
+            Some(&windows),
+            false,
+        )
+        .expect("Hex and decimal IDs should match exact windows");
+
+        assert_eq!(redactions.len(), 2);
+        assert_eq!(redactions[0], (50, 60, 200, 100, MaskEffect::Blur));
+        assert_eq!(redactions[1], (300, 60, 200, 100, MaskEffect::Pixelate));
+    }
+
+    #[test]
+    fn test_build_redactions_skips_minimized_and_fails_closed_on_property_error() {
+        let mut minimized = MockWindow::visible(201, "Secret Chat", "chat", 10, 10, 100, 100);
+        minimized.minimized = Ok(true);
+        let visible_sibling =
+            MockWindow::visible(202, "Secret Chat - DM", "chat", 200, 10, 120, 80);
+
+        let masks = vec![MaskWindow {
+            query: "Secret Chat".to_string(),
+            effect: MaskEffect::Blackout,
+        }];
+
+        // Minimized sibling skipped, visible sibling redacted
+        let redactions = build_redactions_generic(
+            1920,
+            1080,
+            1.0,
+            (0, 0),
+            Some((0, 0)),
+            CoordMode::Physical,
+            &[],
+            &masks,
+            Some(&[minimized.clone(), visible_sibling]),
+            false,
+        )
+        .expect("Minimized sibling should be skipped while visible sibling is masked");
+        assert_eq!(redactions, vec![(200, 10, 120, 80, MaskEffect::Blackout)]);
+
+        // Only a minimized match -> no MaskWindowNotFound error (window confirmed not visible)
+        let redactions_only_min = build_redactions_generic(
+            1920,
+            1080,
+            1.0,
+            (0, 0),
+            Some((0, 0)),
+            CoordMode::Physical,
+            &[],
+            &masks,
+            Some(&[minimized]),
+            false,
+        )
+        .expect("Confirmed minimized matching window should not trigger MaskWindowNotFound");
+        assert!(redactions_only_min.is_empty());
+
+        // Property error on a matched window fails closed when allow_missing_window = false
+        let mut broken = MockWindow::visible(203, "Secret Chat", "chat", 0, 0, 100, 100);
+        broken.width = Err("XCap width query failed".to_string());
+
+        let err = build_redactions_generic(
+            1920,
+            1080,
+            1.0,
+            (0, 0),
+            Some((0, 0)),
+            CoordMode::Physical,
+            &[],
+            &masks,
+            Some(&[broken.clone()]),
+            false,
+        );
+        assert!(matches!(
+            err,
+            Err(CaptureError::MaskWindowResolutionFailed { .. })
+        ));
+
+        // Same error skipped when allow_missing_window = true
+        let ok = build_redactions_generic(
+            1920,
+            1080,
+            1.0,
+            (0, 0),
+            Some((0, 0)),
+            CoordMode::Physical,
+            &[],
+            &masks,
+            Some(&[broken]),
+            true,
+        )
+        .expect("Tolerant mode should skip property error");
+        assert!(ok.is_empty());
     }
 }

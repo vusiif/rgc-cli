@@ -25,7 +25,7 @@ use crate::capture::{
 use crate::cli::{
     CoordMode, ImageFormat, MaskEffect, MaskRegion, MaskWindow, PngCompression, Region,
 };
-use crate::config::{get_active_config, PrivacyPolicy};
+use crate::config::{get_active_config, PrivacyPolicy, RgcConfig};
 use crate::doctor::{self, DoctorReport};
 use crate::mcp::read_bounded_line;
 use crate::mcp::validation::{load_untrusted_image_input, validate_mcp_output_path};
@@ -36,6 +36,9 @@ use crate::template;
 const MAX_STDIO_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STDIO_CACHE_SLOTS: usize = 16;
 const MAX_STDIO_CACHE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_STDIO_TEMPLATE_MATCHES: usize = 100;
+const MAX_STDIO_WAIT_TIMEOUT_MS: u64 = 60_000;
+const MAX_STDIO_TILE_SIZE: u32 = 1024;
 
 /// Abstraction over desktop capture and query subsystems to enable deterministic unit testing.
 pub trait StdioBackend {
@@ -117,7 +120,10 @@ impl StdioFrameCache {
     }
 
     fn total_bytes(slots: &HashMap<String, CachedStdioFrame>) -> usize {
-        slots.values().map(|entry| entry.image.as_bytes().len()).sum()
+        slots
+            .values()
+            .map(|entry| entry.image.as_bytes().len())
+            .sum()
     }
 
     pub fn get(&mut self, key: &str) -> Option<Arc<DynamicImage>> {
@@ -372,8 +378,11 @@ impl MaskWindowInput {
     fn into_mask_window(self) -> Result<MaskWindow, ApiError> {
         match self {
             MaskWindowInput::Str(s) => MaskWindow::from_str(&s).map_err(|e| {
-                ApiError::new(ErrorCode::BadArgs, format!("Invalid mask_window '{s}': {e}"))
-                    .with_stage("stdio_args")
+                ApiError::new(
+                    ErrorCode::BadArgs,
+                    format!("Invalid mask_window '{s}': {e}"),
+                )
+                .with_stage("stdio_args")
             }),
             MaskWindowInput::Obj { window, effect } => {
                 let query = window.trim().to_string();
@@ -758,10 +767,36 @@ fn resolve_target(
     }
 }
 
+fn sanitize_captured_for_wait(
+    mut captured: UnifiedCaptured,
+    coords: CoordMode,
+    privacy_policy: &PrivacyPolicy,
+) -> Result<UnifiedCaptured, ApiError> {
+    captured.image = pipeline::sanitize_raw_frame(
+        captured.image,
+        captured.scale_factor,
+        captured.crop_offset,
+        Some(captured.origin),
+        coords,
+        privacy_policy,
+    )?;
+    Ok(captured)
+}
+
 fn execute_stdio_capture<B: StdioBackend>(
+    params: StdioCaptureParams,
+    cache: &mut StdioFrameCache,
+    backend: &mut B,
+) -> Result<CaptureResultJson, ApiError> {
+    let cfg = get_active_config();
+    execute_stdio_capture_with_config(params, cache, backend, &cfg)
+}
+
+fn execute_stdio_capture_with_config<B: StdioBackend>(
     mut params: StdioCaptureParams,
     cache: &mut StdioFrameCache,
     backend: &mut B,
+    cfg: &RgcConfig,
 ) -> Result<CaptureResultJson, ApiError> {
     if params.scale.is_some() && params.max_dimension.is_some() {
         return Err(bad_args("Cannot combine 'scale' and 'max_dimension'"));
@@ -812,6 +847,27 @@ fn execute_stdio_capture<B: StdioBackend>(
     if params.highlight_template && params.find_template.is_none() {
         return Err(bad_args("'highlight_template' requires 'find_template'"));
     }
+    if let Some(max_matches) = params.template_max_matches {
+        if !(1..=MAX_STDIO_TEMPLATE_MATCHES).contains(&max_matches) {
+            return Err(bad_args(format!(
+                "Invalid template_max_matches '{max_matches}': must be between 1 and {MAX_STDIO_TEMPLATE_MATCHES}"
+            )));
+        }
+    }
+    if let Some(wait_ms) = params.wait_timeout {
+        if wait_ms > MAX_STDIO_WAIT_TIMEOUT_MS {
+            return Err(bad_args(format!(
+                "Invalid wait_timeout_ms '{wait_ms}': must be at most {MAX_STDIO_WAIT_TIMEOUT_MS}"
+            )));
+        }
+    }
+    if let Some(ts) = params.tile_size {
+        if !(1..=MAX_STDIO_TILE_SIZE).contains(&ts) {
+            return Err(bad_args(format!(
+                "Invalid tile_size '{ts}': must be between 1 and {MAX_STDIO_TILE_SIZE}"
+            )));
+        }
+    }
 
     let capture_timeout_ms = match params.capture_timeout_ms {
         Some(ms) => {
@@ -831,11 +887,26 @@ fn execute_stdio_capture<B: StdioBackend>(
         None => PngCompression::Fast,
     };
     let parsed_hwnd = params.hwnd.take().map(HwndInput::into_u32).transpose()?;
-    let region = params.region.take().map(RegionInput::into_region).transpose()?;
+    let region = params
+        .region
+        .take()
+        .map(RegionInput::into_region)
+        .transpose()?;
     let coords = parse_coords(params.coords.as_deref())?;
     let explicit_format = parse_image_format(params.format.as_deref())?;
-    let grid = params.grid.take().map(GridInput::resolve).transpose()?.flatten();
-    let target = resolve_target(&params, parsed_hwnd, capture_timeout_ms, coords, region.is_some())?;
+    let grid = params
+        .grid
+        .take()
+        .map(GridInput::resolve)
+        .transpose()?
+        .flatten();
+    let target = resolve_target(
+        &params,
+        parsed_hwnd,
+        capture_timeout_ms,
+        coords,
+        region.is_some(),
+    )?;
 
     let validated_output_path = match params.output_path.as_deref() {
         Some(raw_path) => {
@@ -871,7 +942,6 @@ fn execute_stdio_capture<B: StdioBackend>(
         req_mask_windows.push(mw.into_mask_window()?);
     }
 
-    let cfg = get_active_config();
     let privacy_policy = PrivacyPolicy::from_config_and_request(
         &cfg.privacy,
         &req_mask_windows,
@@ -880,11 +950,16 @@ fn execute_stdio_capture<B: StdioBackend>(
         params.allow_missing_mask,
     );
 
-    let effective_scale = params.scale.or(cfg.defaults.scale);
-    let effective_max_dimension = if effective_scale.is_some() {
+    let effective_scale = if params.max_dimension.is_some() {
         None
     } else {
-        params.max_dimension.or(cfg.security.max_dimension)
+        params.scale.or(cfg.defaults.scale)
+    };
+    let effective_max_dimension = match (params.max_dimension, cfg.security.max_dimension) {
+        (Some(req), Some(limit)) => Some(req.min(limit)),
+        (Some(req), None) => Some(req),
+        (None, Some(limit)) => Some(limit),
+        (None, None) => None,
     };
     let effective_cursor = params.cursor || cfg.defaults.cursor.unwrap_or(false);
     let effective_som = params.som || cfg.defaults.som.unwrap_or(false);
@@ -904,16 +979,15 @@ fn execute_stdio_capture<B: StdioBackend>(
     }
 
     let explicit_diff_ref = match params.diff_with.as_deref() {
-        Some(diff_str) => Some(
-            load_untrusted_image_input(diff_str, "diff_with").map_err(bad_args)?,
-        ),
+        Some(diff_str) => {
+            Some(load_untrusted_image_input(diff_str, "diff_with").map_err(bad_args)?)
+        }
         None => None,
     };
 
     let template_match = match params.find_template.as_deref() {
         Some(tpl_str) => {
-            let tpl_img =
-                load_untrusted_image_input(tpl_str, "find_template").map_err(bad_args)?;
+            let tpl_img = load_untrusted_image_input(tpl_str, "find_template").map_err(bad_args)?;
             Some(template::TemplateMatchOptions {
                 template: tpl_img,
                 threshold: params.template_threshold.unwrap_or(0.85),
@@ -950,7 +1024,10 @@ fn execute_stdio_capture<B: StdioBackend>(
     } else if let Some(ref tpl_str) = params.wait_template {
         let tpl_img = load_untrusted_image_input(tpl_str, "wait_template").map_err(bad_args)?;
         let (captured, matches) = template::wait_for_template_matches(
-            || backend.capture_target(target.clone(), region.as_ref(), coords),
+            || {
+                let raw = backend.capture_target(target.clone(), region.as_ref(), coords)?;
+                sanitize_captured_for_wait(raw, coords, &privacy_policy)
+            },
             &tpl_img,
             params.template_threshold.unwrap_or(0.85),
             params.template_max_matches.unwrap_or(1),
@@ -964,7 +1041,10 @@ fn execute_stdio_capture<B: StdioBackend>(
         captured
     } else if let Some(stable_ms) = params.wait_stable {
         let (captured, _) = capture::wait_for_visual_stability(
-            || backend.capture_target(target.clone(), region.as_ref(), coords),
+            || {
+                let raw = backend.capture_target(target.clone(), region.as_ref(), coords)?;
+                sanitize_captured_for_wait(raw, coords, &privacy_policy)
+            },
             diff_threshold,
             Duration::from_millis(stable_ms),
             wait_timeout,
@@ -973,7 +1053,10 @@ fn execute_stdio_capture<B: StdioBackend>(
         captured
     } else if params.wait_change {
         let (captured, _) = capture::wait_for_visual_change(
-            || backend.capture_target(target.clone(), region.as_ref(), coords),
+            || {
+                let raw = backend.capture_target(target.clone(), region.as_ref(), coords)?;
+                sanitize_captured_for_wait(raw, coords, &privacy_policy)
+            },
             diff_threshold,
             wait_timeout,
             wait_interval,
@@ -1065,12 +1148,13 @@ fn execute_stdio_capture<B: StdioBackend>(
     let mut saved_path_str = None;
     let mut size_bytes = None;
     if let Some(ref path) = validated_output_path {
-        let saved_path = output::save_image_with_options(
+        let saved_path = output::save_image_with_policy(
             &final_image_arc,
             &OutputDestination::File(path.clone()),
             format,
             params.quality,
             png_compression,
+            params.allow_overwrite,
         )?;
         if let Ok(meta) = std::fs::metadata(&saved_path) {
             size_bytes = Some(meta.len());
@@ -1138,11 +1222,8 @@ pub fn handle_stdio_line<B: StdioBackend>(
     let req: StdioEnvelope = match serde_json::from_str(line) {
         Ok(r) => r,
         Err(e) => {
-            let err = ApiError::new(
-                ErrorCode::BadArgs,
-                format!("Invalid JSONL command: {e}"),
-            )
-            .with_stage("stdio_parse");
+            let err = ApiError::new(ErrorCode::BadArgs, format!("Invalid JSONL command: {e}"))
+                .with_stage("stdio_parse");
             let resp = StdioResponse::<()>::failure(None, err);
             return (
                 serde_json::to_string(&resp)
@@ -1534,7 +1615,10 @@ mod tests {
         assert_eq!(r2["data"]["width"], 36);
         assert_eq!(r2["data"]["height"], 36);
         assert_eq!(r2["data"]["mimeType"], "image/png");
-        assert_eq!(r2["data"]["coordinates"]["diffCropOffset"], serde_json::json!([42, 42]));
+        assert_eq!(
+            r2["data"]["coordinates"]["diffCropOffset"],
+            serde_json::json!([42, 42])
+        );
         let decoded_2 = base64_decode(r2["data"]["imageBase64"].as_str().unwrap()).unwrap();
         let img_2 = image::load_from_memory(&decoded_2).unwrap();
         assert_eq!((img_2.width(), img_2.height()), (36, 36));
@@ -1606,11 +1690,16 @@ mod tests {
         // 1. Cache LRU eviction beyond MAX_STDIO_CACHE_SLOTS
         let mut cache = StdioFrameCache::new();
         for i in 0..(MAX_STDIO_CACHE_SLOTS + 4) {
-            cache.store(format!("s-{i}"), Arc::new(solid_rgba(8, 8, [i as u8, 0, 0, 255])));
+            cache.store(
+                format!("s-{i}"),
+                Arc::new(solid_rgba(8, 8, [i as u8, 0, 0, 255])),
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(cache.get("s-0").is_none());
-        assert!(cache.get(&format!("s-{}", MAX_STDIO_CACHE_SLOTS + 3)).is_some());
+        assert!(cache
+            .get(&format!("s-{}", MAX_STDIO_CACHE_SLOTS + 3))
+            .is_some());
 
         // 2. Failure mid-session does not overwrite prev frame, and tile_diff works with crop_changed
         let f1 = solid_rgba(128, 128, [0, 0, 0, 255]);
@@ -1700,5 +1789,137 @@ mod tests {
         );
         let err3: serde_json::Value = serde_json::from_str(&err3_str).unwrap();
         assert_eq!(err3["ok"], false);
+    }
+
+    #[test]
+    fn test_stdio_template_max_matches_and_wait_timeout_caps() {
+        let mut backend = MockBackend::new(vec![solid_rgba(32, 32, [10, 20, 30, 255])]);
+        let mut cache = StdioFrameCache::new();
+
+        // template_max_matches == 0 rejected with BAD_ARGS
+        let (e0, _) = handle_stdio_line(
+            r#"{"id":20,"op":"capture","template_max_matches":0}"#,
+            &mut cache,
+            &mut backend,
+        );
+        let v0: serde_json::Value = serde_json::from_str(&e0).unwrap();
+        assert_eq!(v0["ok"], false);
+        assert_eq!(v0["error"]["errorCode"], "BAD_ARGS");
+
+        // template_max_matches > 100 rejected with BAD_ARGS
+        let (e1, _) = handle_stdio_line(
+            r#"{"id":21,"op":"capture","templateMaxMatches":101}"#,
+            &mut cache,
+            &mut backend,
+        );
+        let v1: serde_json::Value = serde_json::from_str(&e1).unwrap();
+        assert_eq!(v1["ok"], false);
+        assert_eq!(v1["error"]["errorCode"], "BAD_ARGS");
+
+        // template_max_matches == 100 accepted
+        let (ok1, _) = handle_stdio_line(
+            r#"{"id":22,"op":"capture","template_max_matches":100,"include_image":false}"#,
+            &mut cache,
+            &mut backend,
+        );
+        let vok1: serde_json::Value = serde_json::from_str(&ok1).unwrap();
+        assert_eq!(vok1["ok"], true, "unexpected error: {vok1}");
+
+        // wait_timeout_ms > 60_000 rejected with BAD_ARGS
+        let (e2, _) = handle_stdio_line(
+            r#"{"id":23,"op":"capture","wait_timeout_ms":60001}"#,
+            &mut cache,
+            &mut backend,
+        );
+        let v2: serde_json::Value = serde_json::from_str(&e2).unwrap();
+        assert_eq!(v2["ok"], false);
+        assert_eq!(v2["error"]["errorCode"], "BAD_ARGS");
+
+        // wait_timeout_ms == 60_000 accepted
+        let (ok2, _) = handle_stdio_line(
+            r#"{"id":24,"op":"capture","waitTimeoutMs":60000,"include_image":false}"#,
+            &mut cache,
+            &mut backend,
+        );
+        let vok2: serde_json::Value = serde_json::from_str(&ok2).unwrap();
+        assert_eq!(vok2["ok"], true, "unexpected error: {vok2}");
+
+        // tile_size == 0 or > 1024 rejected with BAD_ARGS
+        let (e3, _) = handle_stdio_line(
+            r#"{"id":25,"op":"capture","tile_size":0}"#,
+            &mut cache,
+            &mut backend,
+        );
+        let v3: serde_json::Value = serde_json::from_str(&e3).unwrap();
+        assert_eq!(v3["ok"], false);
+        assert_eq!(v3["error"]["errorCode"], "BAD_ARGS");
+    }
+
+    #[test]
+    fn test_stdio_security_max_dimension_hard_cap() {
+        let mut cfg = RgcConfig::default();
+        cfg.security.max_dimension = Some(64);
+
+        let mut backend = MockBackend::new(vec![solid_rgba(128, 128, [10, 20, 30, 255])]);
+        let mut cache = StdioFrameCache::new();
+
+        // Request exceeding security.max_dimension (200 > 64) must be clamped to 64
+        let params_over: StdioCaptureParams =
+            serde_json::from_str(r#"{"max_dimension":200,"include_image":false}"#).unwrap();
+        let res_over =
+            execute_stdio_capture_with_config(params_over, &mut cache, &mut backend, &cfg).unwrap();
+        assert_eq!((res_over.width, res_over.height), (64, 64));
+
+        // Request stricter than security.max_dimension (32 < 64) keeps 32
+        let params_under: StdioCaptureParams =
+            serde_json::from_str(r#"{"max_dimension":32,"include_image":false}"#).unwrap();
+        let res_under =
+            execute_stdio_capture_with_config(params_under, &mut cache, &mut backend, &cfg)
+                .unwrap();
+        assert_eq!((res_under.width, res_under.height), (32, 32));
+
+        // Request omitting max_dimension inherits security.max_dimension (64)
+        let params_none: StdioCaptureParams =
+            serde_json::from_str(r#"{"include_image":false}"#).unwrap();
+        let res_none =
+            execute_stdio_capture_with_config(params_none, &mut cache, &mut backend, &cfg).unwrap();
+        assert_eq!((res_none.width, res_none.height), (64, 64));
+    }
+
+    #[test]
+    fn test_stdio_wait_change_sanitizes_masked_regions() {
+        // Frame 1: solid black 64x64
+        let f1 = solid_rgba(64, 64, [0, 0, 0, 255]);
+        // Frame 2: changes ONLY inside masked region (0,0,32,32)
+        let mut f2_rgba = f1.to_rgba8();
+        for y in 0..32 {
+            for x in 0..32 {
+                f2_rgba.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+            }
+        }
+        let f2 = DynamicImage::ImageRgba8(f2_rgba);
+
+        // Frame 3: changes OUTSIDE masked region (32..64, 32..64)
+        let mut f3_rgba = f2.to_rgba8();
+        for y in 32..64 {
+            for x in 32..64 {
+                f3_rgba.put_pixel(x, y, image::Rgba([0, 255, 0, 255]));
+            }
+        }
+        let f3 = DynamicImage::ImageRgba8(f3_rgba);
+
+        let mut backend = MockBackend::new(vec![f1, f2, f3]);
+        let mut cache = StdioFrameCache::new();
+        let cfg = RgcConfig::default();
+
+        let params: StdioCaptureParams = serde_json::from_str(
+            r#"{"wait_change":true,"wait_timeout_ms":500,"wait_interval_ms":10,"masks":["0,0,32,32:blackout"],"include_image":false}"#,
+        )
+        .unwrap();
+        let res =
+            execute_stdio_capture_with_config(params, &mut cache, &mut backend, &cfg).unwrap();
+        assert_eq!((res.width, res.height), (64, 64));
+        // Frame 2 change was completely masked, so wait_change had to advance to Frame 3!
+        assert_eq!(backend.call_count, 3);
     }
 }

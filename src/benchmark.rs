@@ -130,14 +130,9 @@ pub fn run_benchmark(runs: u32, is_json: bool) -> Result<(), String> {
         ..Default::default()
     };
     for _ in 0..runs {
+        let frame = sample_img.clone();
         let t0 = Instant::now();
-        let _ = pipeline::execute_image_pipeline(
-            sample_img.clone(),
-            1.0,
-            (0, 0),
-            Some((0, 0)),
-            &pipeline_opts,
-        );
+        let _ = pipeline::execute_image_pipeline(frame, 1.0, (0, 0), Some((0, 0)), &pipeline_opts);
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         pipeline_samples.push(elapsed_ms);
     }

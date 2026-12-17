@@ -13,6 +13,75 @@ use crate::cli::{MaskEffect, MaskRegion, MaskWindow, PngCompression, Region};
 use crate::config::{get_active_config, PrivacyPolicy};
 use crate::mcp::base64::base64_decode;
 
+/// Reject Windows device namespaces (`\\.\`, `//./`), extended-length prefixes (`\\?\`, `//?/`),
+/// and UNC network paths (`\\server\...`, `//server/...`, or any mixed leading double separator).
+pub fn reject_unsafe_windows_path(trimmed: &str, label: &str) -> Result<(), String> {
+    let bytes = trimmed.as_bytes();
+    let is_sep = |b: u8| b == b'\\' || b == b'/';
+
+    if bytes.len() >= 2 && is_sep(bytes[0]) && is_sep(bytes[1]) {
+        if bytes.len() >= 4 && bytes[2] == b'.' && is_sep(bytes[3]) {
+            return Err(format!(
+                "Device paths are not permitted in '{label}': '{trimmed}'"
+            ));
+        }
+        if bytes.len() >= 4 && bytes[2] == b'?' && is_sep(bytes[3]) {
+            return Err(format!(
+                "Extended device paths are not permitted in '{label}': '{trimmed}'"
+            ));
+        }
+        return Err(format!(
+            "UNC network paths are not permitted in '{label}': '{trimmed}'"
+        ));
+    }
+
+    Ok(())
+}
+
+/// Collect configured allowed directories from active config and `RGC_ALLOWED_OUTPUT_DIRS`.
+fn get_configured_allowed_dirs() -> Vec<String> {
+    let active_cfg = get_active_config();
+    let mut configured_allowed: Vec<String> = active_cfg.security.allowed_output_dirs.clone();
+    if let Ok(allowed_dirs_var) = std::env::var("RGC_ALLOWED_OUTPUT_DIRS") {
+        for part in allowed_dirs_var.split([',', ';']) {
+            let t = part.trim();
+            if !t.is_empty() {
+                configured_allowed.push(t.to_string());
+            }
+        }
+    }
+    configured_allowed
+}
+
+/// Build strict reader limits protecting against image decompression bombs (16384x16384, 256MB).
+fn bounded_image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits
+}
+
+/// Safely open and decode an image file with decompression-bomb limits (16384x16384, 256MB).
+pub fn load_bounded_image_file(path: &Path) -> Result<DynamicImage, String> {
+    let mut reader = image::ImageReader::open(path)
+        .map_err(|e| format!("Failed to open image from '{}': {e}", path.display()))?;
+    reader.limits(bounded_image_limits());
+    let img = reader
+        .decode()
+        .map_err(|e| format!("Failed to decode image from '{}': {e}", path.display()))?;
+
+    if img.width() > 16384 || img.height() > 16384 {
+        return Err(format!(
+            "Image dimensions ({}x{}) exceed maximum allowed size (16384x16384)",
+            img.width(),
+            img.height()
+        ));
+    }
+
+    Ok(img)
+}
+
 /// Resolve a potentially non-existent target path to a canonicalized path by canonicalizing
 /// its nearest existing ancestor directory and re-attaching trailing components.
 fn resolve_canonical_target_path(abs_path: &Path) -> Result<PathBuf, String> {
@@ -65,11 +134,7 @@ pub fn validate_mcp_output_path(
         return Err("Output path contains illegal null bytes".to_string());
     }
 
-    if trimmed.starts_with(r"\\.\") || trimmed.starts_with("//./") {
-        return Err(format!(
-            "Device paths are not permitted in outputPath: '{trimmed}'"
-        ));
-    }
+    reject_unsafe_windows_path(trimmed, "outputPath")?;
 
     let p = Path::new(trimmed);
 
@@ -101,8 +166,8 @@ pub fn validate_mcp_output_path(
 
     let abs_path = if p.is_relative() {
         std::env::current_dir()
-            .map(|cwd| cwd.join(p))
-            .unwrap_or_else(|_| p.to_path_buf())
+            .map_err(|e| format!("Failed to resolve current working directory: {e}"))?
+            .join(p)
     } else {
         p.to_path_buf()
     };
@@ -128,17 +193,27 @@ pub fn validate_mcp_output_path(
         ));
     }
 
-    // Allowed directories check (from active config and RGC_ALLOWED_OUTPUT_DIRS environment variable)
-    let active_cfg = get_active_config();
-    let mut configured_allowed: Vec<String> = active_cfg.security.allowed_output_dirs.clone();
-    if let Ok(allowed_dirs_var) = std::env::var("RGC_ALLOWED_OUTPUT_DIRS") {
-        for part in allowed_dirs_var.split([',', ';']) {
-            let t = part.trim();
-            if !t.is_empty() {
-                configured_allowed.push(t.to_string());
-            }
+    // Always resolve/canonicalize the nearest existing ancestor to neutralize parent symlink escapes
+    let resolved_target = resolve_canonical_target_path(&abs_path)?;
+
+    // Re-check symlink and overwrite constraints on the canonicalized target path
+    if let Ok(meta) = std::fs::symlink_metadata(&resolved_target) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to write to symbolic link target '{}'",
+                trimmed
+            ));
+        }
+        if !allow_overwrite {
+            return Err(format!(
+                "Target file already exists: '{}'. Set allowOverwrite=true to permit overwriting.",
+                p.display()
+            ));
         }
     }
+
+    // Allowed directories check (from active config and RGC_ALLOWED_OUTPUT_DIRS environment variable)
+    let configured_allowed = get_configured_allowed_dirs();
 
     if !configured_allowed.is_empty() {
         let allowed_dirs: Vec<PathBuf> = configured_allowed
@@ -153,13 +228,6 @@ pub fn validate_mcp_output_path(
             ));
         }
 
-        let resolved_target = resolve_canonical_target_path(&abs_path).map_err(|_| {
-            format!(
-                "Target outputPath '{}' cannot be resolved within allowed directories: {:?}",
-                trimmed, configured_allowed
-            )
-        })?;
-
         let is_allowed = allowed_dirs
             .iter()
             .any(|allowed| resolved_target.starts_with(allowed));
@@ -172,7 +240,7 @@ pub fn validate_mcp_output_path(
         }
     }
 
-    Ok(p.to_path_buf())
+    Ok(resolved_target)
 }
 
 /// Validate and safely load an untrusted image input from a base64 string or filesystem path.
@@ -191,10 +259,7 @@ pub fn load_untrusted_image_input(
         return Err(format!("Parameter '{param_name}' cannot be empty"));
     }
 
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(16384);
-    limits.max_image_height = Some(16384);
-    limits.max_alloc = Some(256 * 1024 * 1024);
+    let limits = bounded_image_limits();
 
     let is_base64 = trimmed.starts_with("data:image/")
         || (!trimmed.contains('/')
@@ -227,11 +292,13 @@ pub fn load_untrusted_image_input(
             .decode()
             .map_err(|e| format!("Failed to decode image from memory in '{param_name}': {e}"))?
     } else {
-        if trimmed.starts_with(r"\\.\") || trimmed.starts_with("//./") {
+        if trimmed.contains('\0') {
             return Err(format!(
-                "Device paths are not permitted in '{param_name}': '{trimmed}'"
+                "Path in '{param_name}' contains illegal null bytes"
             ));
         }
+
+        reject_unsafe_windows_path(trimmed, param_name)?;
 
         let p = Path::new(trimmed);
         for comp in p.components() {
@@ -242,7 +309,66 @@ pub fn load_untrusted_image_input(
             }
         }
 
-        let mut reader = image::ImageReader::open(p)
+        let configured_allowed = get_configured_allowed_dirs();
+        let read_path = if !configured_allowed.is_empty() {
+            let allowed_dirs: Vec<PathBuf> = configured_allowed
+                .iter()
+                .map(PathBuf::from)
+                .filter_map(|pb| pb.canonicalize().ok())
+                .collect();
+
+            if allowed_dirs.is_empty() {
+                return Err(format!(
+                    "Allowed directories configured ({configured_allowed:?}) but none are valid or accessible; refusing file read in '{param_name}' for security."
+                ));
+            }
+
+            let abs_path = if p.is_relative() {
+                std::env::current_dir()
+                    .map_err(|e| format!("Failed to resolve current working directory: {e}"))?
+                    .join(p)
+            } else {
+                p.to_path_buf()
+            };
+
+            if let Ok(meta) = std::fs::symlink_metadata(&abs_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing to read symbolic link target '{trimmed}' in '{param_name}'"
+                    ));
+                }
+            }
+
+            let resolved_target = resolve_canonical_target_path(&abs_path).map_err(|_| {
+                format!(
+                    "Target path '{trimmed}' in '{param_name}' cannot be resolved within allowed directories: {configured_allowed:?}"
+                )
+            })?;
+
+            if let Ok(meta) = std::fs::symlink_metadata(&resolved_target) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing to read symbolic link target '{trimmed}' in '{param_name}'"
+                    ));
+                }
+            }
+
+            let is_allowed = allowed_dirs
+                .iter()
+                .any(|allowed| resolved_target.starts_with(allowed));
+
+            if !is_allowed {
+                return Err(format!(
+                    "Target path '{trimmed}' in '{param_name}' is outside allowed directories: {configured_allowed:?}"
+                ));
+            }
+
+            resolved_target
+        } else {
+            p.to_path_buf()
+        };
+
+        let mut reader = image::ImageReader::open(&read_path)
             .map_err(|e| format!("Failed to open image from '{trimmed}' in '{param_name}': {e}"))?;
         reader.limits(limits);
         reader.decode().map_err(|e| {
@@ -319,8 +445,7 @@ pub fn parse_mcp_hwnd(arguments: &serde_json::Value) -> Result<Option<u32>, Stri
         return Ok(None);
     }
     if let Some(n) = val.as_u64() {
-        let id = u32::try_from(n)
-            .map_err(|_| format!("Invalid hwnd '{n}': exceeds u32 range"))?;
+        let id = u32::try_from(n).map_err(|_| format!("Invalid hwnd '{n}': exceeds u32 range"))?;
         return Ok(Some(id));
     }
     if let Some(s) = val.as_str() {
@@ -400,7 +525,9 @@ pub fn parse_mcp_window_selector(
                 return Err("Invalid 'process' parameter: must be a non-empty string".to_string());
             }
             None => {
-                return Err("Invalid 'process' parameter: expected a process name string".to_string());
+                return Err(
+                    "Invalid 'process' parameter: expected a process name string".to_string(),
+                );
             }
         },
     };
@@ -601,8 +728,91 @@ mod tests {
         let res_dev = validate_mcp_output_path(r"\\.\pipe\evil.png", &["png"], true);
         assert!(res_dev.is_err());
 
+        // Extended prefix and UNC paths must fail
+        assert!(validate_mcp_output_path(r"\\?\C:\temp\shot.png", &["png"], true).is_err());
+        assert!(validate_mcp_output_path("//?/C:/temp/shot.png", &["png"], true).is_err());
+        assert!(validate_mcp_output_path(r"\\server\share\shot.png", &["png"], true).is_err());
+        assert!(validate_mcp_output_path("//server/share/shot.png", &["png"], true).is_err());
+
         std::env::remove_var("RGC_ALLOWED_OUTPUT_DIRS");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_reject_unsafe_windows_path_and_unc_blocking() {
+        for bad in [
+            r"\\.\pipe\foo",
+            "//./pipe/foo",
+            r"\\?\C:\Windows\System32\a.png",
+            "//?/C:/Windows/a.png",
+            r"\\192.168.1.1\share\a.png",
+            "//fileserver/share/a.png",
+            r"\/server\share\a.png",
+            r"/\server/share/a.png",
+        ] {
+            assert!(
+                reject_unsafe_windows_path(bad, "test").is_err(),
+                "Expected unsafe Windows/UNC path '{bad}' to be rejected"
+            );
+            assert!(
+                load_untrusted_image_input(bad, "template").is_err(),
+                "Expected load_untrusted_image_input to reject '{bad}'"
+            );
+        }
+        assert!(reject_unsafe_windows_path("relative/shot.png", "test").is_ok());
+        assert!(reject_unsafe_windows_path(r"C:\temp\shot.png", "test").is_ok());
+    }
+
+    #[test]
+    fn test_validate_mcp_output_path_always_returns_canonicalized_path() {
+        let _guard = ENV_TEST_LOCK.lock().unwrap();
+        std::env::remove_var("RGC_ALLOWED_OUTPUT_DIRS");
+        let base = std::env::temp_dir().join(format!("rgc_canon_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&base);
+        let canonical_base = base.canonicalize().unwrap();
+
+        let target = base.join("sub").join("shot.png");
+        let resolved =
+            validate_mcp_output_path(target.to_string_lossy().as_ref(), &["png"], true).unwrap();
+        assert_eq!(resolved, canonical_base.join("sub").join("shot.png"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_load_untrusted_image_input_respects_allowed_dirs_and_bounded_helper() {
+        let _guard = ENV_TEST_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("rgc_read_allow_{}", std::process::id()));
+        let outside_dir =
+            std::env::temp_dir().join(format!("rgc_read_outside_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&base);
+        let _ = std::fs::create_dir_all(&outside_dir);
+
+        let img = image::RgbaImage::new(4, 4);
+        let inside_file = base.join("ok.png");
+        let outside_file = outside_dir.join("nope.png");
+        img.save(&inside_file).unwrap();
+        img.save(&outside_file).unwrap();
+
+        // Direct bounded helper loads valid image cleanly
+        let direct = load_bounded_image_file(&inside_file).unwrap();
+        assert_eq!((direct.width(), direct.height()), (4, 4));
+
+        std::env::set_var("RGC_ALLOWED_OUTPUT_DIRS", base.to_string_lossy().as_ref());
+
+        // Inside allowed dir succeeds
+        let loaded =
+            load_untrusted_image_input(inside_file.to_string_lossy().as_ref(), "template").unwrap();
+        assert_eq!((loaded.width(), loaded.height()), (4, 4));
+
+        // Outside allowed dir fails
+        let err = load_untrusted_image_input(outside_file.to_string_lossy().as_ref(), "template")
+            .unwrap_err();
+        assert!(err.contains("outside allowed directories"));
+
+        std::env::remove_var("RGC_ALLOWED_OUTPUT_DIRS");
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&outside_dir);
     }
 
     #[test]

@@ -245,6 +245,19 @@ pub fn parse_record_duration(s: &str) -> Result<f32, String> {
     Ok(secs)
 }
 
+/// Parses and validates `--template-max-matches` within `1..=100`.
+pub fn parse_template_max_matches(s: &str) -> Result<usize, String> {
+    let count: usize = s.trim().parse().map_err(|_| {
+        format!("Invalid template-max-matches '{s}': expected an integer between 1 and 100")
+    })?;
+    if !(1..=100).contains(&count) {
+        return Err(format!(
+            "template-max-matches must be between 1 and 100 (got {count})"
+        ));
+    }
+    Ok(count)
+}
+
 /// Cross-platform command-line screen capture utility.
 #[derive(Parser, Debug)]
 #[command(
@@ -613,8 +626,13 @@ pub struct Cli {
     #[arg(long = "tile-diff", requires = "diff_with")]
     pub tile_diff: bool,
 
-    /// Tile size in pixels for spatial tile diff calculation (default: 32)
-    #[arg(long = "tile-size", value_name = "PIXELS", default_value_t = 32)]
+    /// Tile size in pixels for spatial tile diff calculation (1-1024, default: 32)
+    #[arg(
+        long = "tile-size",
+        value_name = "PIXELS",
+        default_value_t = 32,
+        value_parser = clap::value_parser!(u32).range(1..=1024)
+    )]
     pub tile_size: u32,
 
     /// Burn a discrete UTC/local timestamp watermark badge onto the output screenshot
@@ -711,11 +729,12 @@ pub struct Cli {
     )]
     pub template_threshold: f32,
 
-    /// Maximum number of matching template occurrences to locate (default: 1)
+    /// Maximum number of matching template occurrences to locate (1-100, default: 1)
     #[arg(
         long = "template-max-matches",
         value_name = "COUNT",
-        default_value_t = 1
+        default_value_t = 1,
+        value_parser = parse_template_max_matches
     )]
     pub template_max_matches: usize,
 
@@ -1575,7 +1594,8 @@ mod tests {
         assert!(cli.stdio);
         assert!(!cli.mcp);
 
-        let cli_cfg = Cli::try_parse_from(["rgc-cli", "--stdio", "--config", "rgc.toml", "-v"]).unwrap();
+        let cli_cfg =
+            Cli::try_parse_from(["rgc-cli", "--stdio", "--config", "rgc.toml", "-v"]).unwrap();
         assert!(cli_cfg.stdio);
         assert!(cli_cfg.verbose);
         assert_eq!(cli_cfg.config, Some(PathBuf::from("rgc.toml")));
@@ -1594,11 +1614,13 @@ mod tests {
         assert!(cli_win.no_fallback);
         assert_eq!(cli_win.window.as_deref(), Some("Code"));
 
-        let cli_active = Cli::try_parse_from(["rgc-cli", "--active-window", "--no-fallback"]).unwrap();
+        let cli_active =
+            Cli::try_parse_from(["rgc-cli", "--active-window", "--no-fallback"]).unwrap();
         assert!(cli_active.no_fallback);
         assert!(cli_active.active_window);
 
-        let cli_wait = Cli::try_parse_from(["rgc-cli", "--wait-window", "Code", "--no-fallback"]).unwrap();
+        let cli_wait =
+            Cli::try_parse_from(["rgc-cli", "--wait-window", "Code", "--no-fallback"]).unwrap();
         assert!(cli_wait.no_fallback);
 
         // Conflicts with non-capture commands
@@ -1661,5 +1683,31 @@ mod tests {
         assert!(Cli::try_parse_from(["rgc-cli", "--hwnd", "not-hex"]).is_err());
         assert!(Cli::try_parse_from(["rgc-cli", "--capture-timeout-ms", "50"]).is_err());
         assert!(Cli::try_parse_from(["rgc-cli", "--capture-timeout-ms", "70000"]).is_err());
+    }
+
+    #[test]
+    fn test_cli_tile_size_and_template_max_matches_bounds() {
+        // Valid tile-size boundaries: 1..=1024
+        let cli_min_tile = Cli::try_parse_from(["rgc-cli", "--tile-size", "1"]).unwrap();
+        assert_eq!(cli_min_tile.tile_size, 1);
+        let cli_max_tile = Cli::try_parse_from(["rgc-cli", "--tile-size", "1024"]).unwrap();
+        assert_eq!(cli_max_tile.tile_size, 1024);
+
+        // Out-of-range tile-size rejected (0 and > 1024)
+        assert!(Cli::try_parse_from(["rgc-cli", "--tile-size", "0"]).is_err());
+        assert!(Cli::try_parse_from(["rgc-cli", "--tile-size", "1025"]).is_err());
+
+        // Valid template-max-matches boundaries: 1..=100
+        let cli_min_matches =
+            Cli::try_parse_from(["rgc-cli", "--template-max-matches", "1"]).unwrap();
+        assert_eq!(cli_min_matches.template_max_matches, 1);
+        let cli_max_matches =
+            Cli::try_parse_from(["rgc-cli", "--template-max-matches", "100"]).unwrap();
+        assert_eq!(cli_max_matches.template_max_matches, 100);
+
+        // Out-of-range template-max-matches rejected (0 and > 100)
+        assert!(Cli::try_parse_from(["rgc-cli", "--template-max-matches", "0"]).is_err());
+        assert!(Cli::try_parse_from(["rgc-cli", "--template-max-matches", "101"]).is_err());
+        assert!(Cli::try_parse_from(["rgc-cli", "--template-max-matches", "1000000"]).is_err());
     }
 }

@@ -516,25 +516,41 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
         _ => CoordMode::Logical,
     };
 
-    let format = match arguments.get("format").and_then(|v| v.as_str()) {
-        Some("jpeg") | Some("jpg") => ImageFormat::Jpeg,
-        Some("webp") => ImageFormat::Webp,
-        _ => ImageFormat::Png,
+    let explicit_format = match arguments.get("format") {
+        None => None,
+        Some(v) if v.is_null() => None,
+        Some(v) => match v.as_str() {
+            Some("png") => Some(ImageFormat::Png),
+            Some("jpeg") | Some("jpg") => Some(ImageFormat::Jpeg),
+            Some("webp") => Some(ImageFormat::Webp),
+            _ => {
+                return ToolCallResult {
+                    content: vec![ToolContent::Text {
+                        text: format!("Invalid format '{v}': expected 'png', 'jpeg', or 'webp'"),
+                    }],
+                    is_error: true,
+                };
+            }
+        },
     };
 
-    let scale = arguments.get("scale").and_then(|v| v.as_f64());
-    if let Some(s) = scale {
-        if !s.is_finite() || s <= 0.0 || s > 1.0 {
-            return ToolCallResult {
-                content: vec![ToolContent::Text {
-                    text: format!(
-                        "Invalid scale '{s}': expected a positive number between 0.01 and 1.0"
-                    ),
-                }],
-                is_error: true,
-            };
-        }
-    }
+    let scale = match arguments.get("scale") {
+        None => None,
+        Some(v) if v.is_null() => None,
+        Some(v) => match v.as_f64() {
+            Some(s) if s.is_finite() && (0.01..=1.0).contains(&s) => Some(s),
+            _ => {
+                return ToolCallResult {
+                    content: vec![ToolContent::Text {
+                        text: format!(
+                            "Invalid scale '{v}': expected a positive number between 0.01 and 1.0"
+                        ),
+                    }],
+                    is_error: true,
+                };
+            }
+        },
+    };
 
     let max_dimension = match parse_optional_u32_range(arguments, "maxDimension", 1, 16384) {
         Ok(d) => d,
@@ -581,21 +597,51 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let output_path = match arguments.get("outputPath").and_then(|v| v.as_str()) {
-        Some(s) => {
-            match validate_mcp_output_path(s, &["png", "jpg", "jpeg", "webp"], allow_overwrite) {
-                Ok(pb) => Some(pb),
-                Err(e) => {
-                    return ToolCallResult {
-                        content: vec![ToolContent::Text {
-                            text: format!("Invalid outputPath: {e}"),
-                        }],
-                        is_error: true,
-                    };
+    let output_path = match arguments.get("outputPath") {
+        None => None,
+        Some(v) if v.is_null() => None,
+        Some(v) => match v.as_str() {
+            Some(s) => {
+                match validate_mcp_output_path(s, &["png", "jpg", "jpeg", "webp"], allow_overwrite)
+                {
+                    Ok(pb) => Some(pb),
+                    Err(e) => {
+                        return ToolCallResult {
+                            content: vec![ToolContent::Text {
+                                text: format!("Invalid outputPath: {e}"),
+                            }],
+                            is_error: true,
+                        };
+                    }
                 }
             }
-        }
-        None => None,
+            None => {
+                return ToolCallResult {
+                    content: vec![ToolContent::Text {
+                        text: format!("Invalid outputPath '{v}': expected a string file path"),
+                    }],
+                    is_error: true,
+                };
+            }
+        },
+    };
+
+    let format = match &output_path {
+        Some(path) => match output::validate_and_infer_format(
+            &OutputDestination::File(path.clone()),
+            explicit_format,
+        ) {
+            Ok(fmt) => fmt,
+            Err(e) => {
+                return ToolCallResult {
+                    content: vec![ToolContent::Text {
+                        text: format!("Invalid format/outputPath combination: {e}"),
+                    }],
+                    is_error: true,
+                };
+            }
+        },
+        None => explicit_format.unwrap_or(ImageFormat::Png),
     };
 
     let return_base64 = arguments
@@ -612,15 +658,24 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
         };
     }
 
-    let grid = arguments
-        .get("grid")
-        .and_then(|v| v.as_u64())
-        .map(|g| g as u32);
-    let diff_threshold = arguments
-        .get("diffThreshold")
-        .and_then(|v| v.as_u64())
-        .map(|t| t as u8)
-        .unwrap_or(16);
+    let grid = match parse_optional_u32_range(arguments, "grid", 1, 4096) {
+        Ok(g) => g,
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
+    let diff_threshold = match parse_optional_u8_range(arguments, "diffThreshold", 0, 255) {
+        Ok(t) => t.unwrap_or(16),
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
     let crop_changed = arguments
         .get("cropChanged")
         .and_then(|v| v.as_bool())
@@ -638,16 +693,33 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
         .get("waitChange")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let wait_timeout_ms = arguments
-        .get("waitTimeoutMs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(5000)
-        .clamp(10, 60_000);
-    let wait_interval_ms = arguments
-        .get("waitIntervalMs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(100)
-        .clamp(10, 5000);
+    let wait_stable_ms = match parse_optional_u32_range(arguments, "waitStableMs", 0, 60_000) {
+        Ok(ms) => ms.filter(|&v| v > 0).map(u64::from),
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
+    let wait_timeout_ms = match parse_optional_u32_range(arguments, "waitTimeoutMs", 0, 60_000) {
+        Ok(ms) => ms.map(u64::from).unwrap_or(5000),
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
+    let wait_interval_ms = match parse_optional_u32_range(arguments, "waitIntervalMs", 10, 5000) {
+        Ok(ms) => ms.map(u64::from).unwrap_or(100),
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
     let cursor_flag = arguments
         .get("cursor")
         .and_then(|v| v.as_bool())
@@ -660,14 +732,24 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
         .get("som")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let som_threshold = arguments
-        .get("somThreshold")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(25) as u8;
-    let som_max_elements = arguments
-        .get("somMaxElements")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(50) as usize;
+    let som_threshold = match parse_optional_u8_range(arguments, "somThreshold", 5, 100) {
+        Ok(t) => t.unwrap_or(25),
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
+    let som_max_elements = match parse_optional_u32_range(arguments, "somMaxElements", 1, 500) {
+        Ok(m) => m.unwrap_or(50) as usize,
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
     let accessibility_flag = arguments
         .get("accessibility")
         .and_then(|v| v.as_bool())
@@ -696,10 +778,16 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
         .get("templateThreshold")
         .and_then(|v| v.as_f64())
         .unwrap_or(0.85) as f32;
-    let template_max_matches = arguments
-        .get("templateMaxMatches")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(1) as usize;
+    let template_max_matches =
+        match parse_optional_u32_range(arguments, "templateMaxMatches", 1, 100) {
+            Ok(m) => m.unwrap_or(1) as usize,
+            Err(e) => {
+                return ToolCallResult {
+                    content: vec![ToolContent::Text { text: e }],
+                    is_error: true,
+                };
+            }
+        };
     let highlight_template = arguments
         .get("highlightTemplate")
         .and_then(|v| v.as_bool())
@@ -803,12 +891,46 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
         capture::CaptureTarget::Monitor { .. } => "Capture failed",
     };
 
-    let mut capture_once = || capture::capture_unified(target.clone(), region.as_ref(), coords);
+    enum WaitCaptureErr {
+        Capture(capture::CaptureError),
+        Pipeline(crate::api::ApiError),
+    }
 
-    let wait_stable_ms = arguments
-        .get("waitStableMs")
-        .and_then(|v| v.as_u64())
-        .filter(|&ms| ms > 0);
+    let has_privacy_rules = !privacy_policy.mask_regions.is_empty()
+        || !privacy_policy.mask_windows.is_empty()
+        || !privacy_policy.exclude_windows.is_empty();
+    let use_wait_loop = wait_stable_ms.is_some() || wait_change;
+    let sanitize_in_wait = use_wait_loop && has_privacy_rules;
+
+    let mut capture_once = || -> Result<capture::UnifiedCaptured, WaitCaptureErr> {
+        let mut c = capture::capture_unified(target.clone(), region.as_ref(), coords)
+            .map_err(WaitCaptureErr::Capture)?;
+        if sanitize_in_wait {
+            c.image = crate::pipeline::sanitize_raw_frame(
+                c.image,
+                c.scale_factor,
+                c.crop_offset,
+                Some(c.origin),
+                coords,
+                &privacy_policy,
+            )
+            .map_err(WaitCaptureErr::Pipeline)?;
+        }
+        Ok(c)
+    };
+
+    let render_wait_err = |err: WaitCaptureErr| match err {
+        WaitCaptureErr::Capture(e) => capture_error_to_tool_result(err_prefix, e),
+        WaitCaptureErr::Pipeline(e) => {
+            let stage = e.stage.as_deref().unwrap_or("pipeline");
+            ToolCallResult {
+                content: vec![ToolContent::Text {
+                    text: format!("Image pipeline failed ({stage}): {}", e.message),
+                }],
+                is_error: true,
+            }
+        }
+    };
 
     let captured = if let Some(stable_ms) = wait_stable_ms {
         match capture::wait_for_visual_stability(
@@ -819,7 +941,7 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
             std::time::Duration::from_millis(wait_interval_ms),
         ) {
             Ok((c, _)) => c,
-            Err(err) => return capture_error_to_tool_result(err_prefix, err),
+            Err(err) => return render_wait_err(err),
         }
     } else if wait_change {
         match capture::wait_for_visual_change(
@@ -829,12 +951,12 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
             std::time::Duration::from_millis(wait_interval_ms),
         ) {
             Ok((c, _)) => c,
-            Err(err) => return capture_error_to_tool_result(err_prefix, err),
+            Err(err) => return render_wait_err(err),
         }
     } else {
         match capture_once() {
             Ok(c) => c,
-            Err(err) => return capture_error_to_tool_result(err_prefix, err),
+            Err(err) => return render_wait_err(err),
         }
     };
 
@@ -870,9 +992,21 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
     let pipeline_options = crate::pipeline::PipelineOptions {
         cursor: cursor_flag,
         highlight_cursor: highlight_cursor_flag,
-        manual_masks: privacy_policy.mask_regions,
-        mask_windows: privacy_policy.mask_windows,
-        exclude_windows: privacy_policy.exclude_windows,
+        manual_masks: if sanitize_in_wait {
+            Vec::new()
+        } else {
+            privacy_policy.mask_regions
+        },
+        mask_windows: if sanitize_in_wait {
+            Vec::new()
+        } else {
+            privacy_policy.mask_windows
+        },
+        exclude_windows: if sanitize_in_wait {
+            Vec::new()
+        } else {
+            privacy_policy.exclude_windows
+        },
         allow_missing_mask: privacy_policy.allow_missing_mask,
         coords_mode: coords,
         scale,
@@ -911,9 +1045,10 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
     ) {
         Ok(r) => r,
         Err(e) => {
+            let stage = e.stage.as_deref().unwrap_or("pipeline");
             return ToolCallResult {
                 content: vec![ToolContent::Text {
-                    text: format!("Privacy redaction failed: {}", e.message),
+                    text: format!("Image pipeline failed ({stage}): {}", e.message),
                 }],
                 is_error: true,
             };
@@ -967,12 +1102,13 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
 
     if let Some(ref path) = output_path {
         let destination = OutputDestination::File(path.clone());
-        let saved_path = match output::save_image_with_options(
+        let saved_path = match output::save_image_with_policy(
             &image,
             &destination,
             format,
             quality,
             png_compression,
+            allow_overwrite,
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -994,22 +1130,19 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
     }
 
     if return_base64 {
-        let bytes = match output::encode_image_bytes_with_options(
-            &image,
-            format,
-            quality,
-            png_compression,
-        ) {
-            Ok(b) => b,
-            Err(e) => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!("Failed to encode image as {format:?}: {e}"),
-                    }],
-                    is_error: true,
-                };
-            }
-        };
+        let bytes =
+            match output::encode_image_bytes_with_options(&image, format, quality, png_compression)
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    return ToolCallResult {
+                        content: vec![ToolContent::Text {
+                            text: format!("Failed to encode image as {format:?}: {e}"),
+                        }],
+                        is_error: true,
+                    };
+                }
+            };
 
         let b64 = base64_encode(&bytes);
         let mime_type = match format {
@@ -1069,14 +1202,24 @@ pub fn execute_find_template_tool(arguments: &serde_json::Value) -> ToolCallResu
         .get("threshold")
         .and_then(|v| v.as_f64())
         .unwrap_or(0.85) as f32;
-    let max_matches = arguments
-        .get("maxMatches")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(1) as usize;
-    let monitor = arguments
-        .get("monitor")
-        .and_then(|v| v.as_u64())
-        .map(|v| v as usize);
+    let max_matches = match parse_optional_u32_range(arguments, "maxMatches", 1, 100) {
+        Ok(m) => m.unwrap_or(1) as usize,
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
+    let monitor = match parse_optional_u32_range(arguments, "monitor", 0, u32::MAX) {
+        Ok(m) => m.map(|v| v as usize),
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
     let window_selector = match parse_mcp_window_selector(arguments) {
         Ok(sel) => sel,
         Err(e) => {
@@ -1099,10 +1242,43 @@ pub fn execute_find_template_tool(arguments: &serde_json::Value) -> ToolCallResu
             };
         }
     };
-    let wait_timeout_ms = arguments
-        .get("waitTimeoutMs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+    let wait_timeout_ms = match parse_optional_u32_range(arguments, "waitTimeoutMs", 0, 60_000) {
+        Ok(ms) => ms.map(u64::from).unwrap_or(0),
+        Err(e) => {
+            return ToolCallResult {
+                content: vec![ToolContent::Text { text: e }],
+                is_error: true,
+            };
+        }
+    };
+
+    let roi = match arguments.get("region").or_else(|| arguments.get("roi")) {
+        None => None,
+        Some(v) if v.is_null() => None,
+        Some(v) => match v.as_str() {
+            Some(s) => match s.parse::<Region>() {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    return ToolCallResult {
+                        content: vec![ToolContent::Text {
+                            text: format!("Invalid region '{s}': {e}"),
+                        }],
+                        is_error: true,
+                    };
+                }
+            },
+            None => {
+                return ToolCallResult {
+                    content: vec![ToolContent::Text {
+                        text: format!(
+                            "Invalid region parameter '{v}': expected a string in 'x,y,w,h' format"
+                        ),
+                    }],
+                    is_error: true,
+                };
+            }
+        },
+    };
 
     // Load template image (base64 or file path) safely
     let tpl_img = match load_untrusted_image_input(tpl_str, "template") {
@@ -1114,12 +1290,6 @@ pub fn execute_find_template_tool(arguments: &serde_json::Value) -> ToolCallResu
             };
         }
     };
-
-    let roi = arguments
-        .get("region")
-        .or_else(|| arguments.get("roi"))
-        .and_then(|v| v.as_str())
-        .and_then(|s| s.parse::<crate::cli::Region>().ok());
 
     enum FindTemplateErr {
         Capture(&'static str, capture::CaptureError),
@@ -1147,7 +1317,13 @@ pub fn execute_find_template_tool(arguments: &serde_json::Value) -> ToolCallResu
             }
         } else {
             match capture::capture_screen_with_details(monitor, None, CoordMode::Physical) {
-                Ok(c) => (c.image, c.scale_factor, c.crop_offset, c.monitor_origin, None),
+                Ok(c) => (
+                    c.image,
+                    c.scale_factor,
+                    c.crop_offset,
+                    c.monitor_origin,
+                    None,
+                ),
                 Err(e) => return Err(FindTemplateErr::Capture("Failed to capture screen", e)),
             }
         };
@@ -1155,31 +1331,48 @@ pub fn execute_find_template_tool(arguments: &serde_json::Value) -> ToolCallResu
         let (image, scale_factor, crop_offset, origin, target_window_id) = captured;
         let cfg = crate::config::get_active_config();
         let privacy_policy = crate::config::PrivacyPolicy::from_config(&cfg.privacy);
-        let pipeline_opts = crate::pipeline::PipelineOptions {
-            manual_masks: privacy_policy.mask_regions,
-            mask_windows: privacy_policy.mask_windows,
-            exclude_windows: privacy_policy.exclude_windows,
-            allow_missing_mask: privacy_policy.allow_missing_mask,
-            coords_mode: CoordMode::Physical,
-            target_window_id,
-            ..Default::default()
-        };
-        let sanitized_res = crate::pipeline::execute_image_pipeline(
-            image,
-            scale_factor,
-            crop_offset,
-            Some(origin),
-            &pipeline_opts,
-        )
-        .map_err(|e| {
-            FindTemplateErr::Message(format!(
-                "Privacy redaction failed during template search: {}",
-                e.message
-            ))
-        })?;
+        let has_privacy_rules = !privacy_policy.mask_regions.is_empty()
+            || !privacy_policy.mask_windows.is_empty()
+            || !privacy_policy.exclude_windows.is_empty();
 
-        let transform = sanitized_res.transform;
-        let rgba = sanitized_res.image.into_rgba8();
+        let (rgba, transform) = if has_privacy_rules {
+            let pipeline_opts = crate::pipeline::PipelineOptions {
+                manual_masks: privacy_policy.mask_regions,
+                mask_windows: privacy_policy.mask_windows,
+                exclude_windows: privacy_policy.exclude_windows,
+                allow_missing_mask: privacy_policy.allow_missing_mask,
+                coords_mode: CoordMode::Physical,
+                target_window_id,
+                ..Default::default()
+            };
+            let sanitized_res = crate::pipeline::execute_image_pipeline(
+                image,
+                scale_factor,
+                crop_offset,
+                Some(origin),
+                &pipeline_opts,
+            )
+            .map_err(|e| {
+                let stage = e.stage.as_deref().unwrap_or("pipeline");
+                FindTemplateErr::Message(format!(
+                    "Image pipeline failed ({stage}) during template search: {}",
+                    e.message
+                ))
+            })?;
+            (sanitized_res.image.into_rgba8(), sanitized_res.transform)
+        } else {
+            let dims = (image.width(), image.height());
+            let transform = crate::coords::CoordinateTransform::new(
+                origin,
+                scale_factor,
+                crop_offset,
+                1.0,
+                (0, 0),
+                dims,
+                dims,
+            );
+            (image.into_rgba8(), transform)
+        };
 
         let mut matches = crate::template::find_template_matches_in_roi(
             &rgba,

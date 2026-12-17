@@ -107,7 +107,11 @@ impl PrivacyPolicy {
             mask_regions.push(mr);
         }
 
-        let allow_missing_mask = cfg.allow_missing_mask.unwrap_or(false);
+        let allow_missing_mask = if cfg.strict == Some(true) {
+            false
+        } else {
+            cfg.allow_missing_mask.unwrap_or(false)
+        };
 
         Ok(Self {
             mask_windows,
@@ -165,14 +169,15 @@ impl PrivacyPolicy {
         }
         mask_regions.extend_from_slice(request_mask_regions);
 
-        let allow_missing_mask = if cfg.strict == Some(true) {
-            // Mandatory privacy enforcement: requests cannot weaken or bypass strict mask requirements.
-            false
-        } else {
-            request_allow_missing
-                .or(cfg.allow_missing_mask)
-                .unwrap_or(false)
-        };
+        let allow_missing_mask =
+            if cfg.strict == Some(true) || cfg.allow_missing_mask == Some(false) {
+                // Mandatory/fail-closed privacy enforcement: requests cannot weaken or bypass it.
+                false
+            } else {
+                request_allow_missing
+                    .or(cfg.allow_missing_mask)
+                    .unwrap_or(false)
+            };
 
         Self {
             mask_windows,
@@ -183,23 +188,212 @@ impl PrivacyPolicy {
     }
 }
 
-static ACTIVE_CONFIG: std::sync::RwLock<Option<RgcConfig>> = std::sync::RwLock::new(None);
-
-/// Set the active global configuration.
-pub fn set_active_config(config: RgcConfig) {
-    if let Ok(mut lock) = ACTIVE_CONFIG.write() {
-        *lock = Some(config);
-    }
+struct ActiveConfigStore {
+    inner: std::sync::RwLock<Option<RgcConfig>>,
 }
 
-/// Retrieve the active global configuration or default.
-pub fn get_active_config() -> RgcConfig {
-    if let Ok(lock) = ACTIVE_CONFIG.read() {
+impl ActiveConfigStore {
+    const fn new() -> Self {
+        Self {
+            inner: std::sync::RwLock::new(None),
+        }
+    }
+
+    fn init(&self, config: RgcConfig) {
+        let mut lock = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if lock.is_none() {
+            *lock = Some(config);
+        }
+    }
+
+    fn set(&self, config: RgcConfig) {
+        let mut lock = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        *lock = Some(config);
+    }
+
+    fn get_or_load(&self, loader: impl FnOnce() -> RgcConfig) -> RgcConfig {
+        {
+            let lock = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref cfg) = *lock {
+                return cfg.clone();
+            }
+        }
+        let loaded = loader();
+        let mut lock = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if let Some(ref cfg) = *lock {
             return cfg.clone();
         }
+        *lock = Some(loaded.clone());
+        loaded
     }
-    RgcConfig::load(None).unwrap_or_default()
+}
+
+static ACTIVE_CONFIG: ActiveConfigStore = ActiveConfigStore::new();
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SCOPED_CONFIG: std::cell::RefCell<Option<RgcConfig>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run a closure with a thread-local active configuration override for deterministic parallel tests.
+#[cfg(test)]
+pub(crate) fn with_scoped_active_config<R>(config: RgcConfig, f: impl FnOnce() -> R) -> R {
+    struct ResetGuard(Option<RgcConfig>);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            TEST_SCOPED_CONFIG.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
+
+    let previous = TEST_SCOPED_CONFIG.with(|cell| cell.borrow_mut().replace(config));
+    let _guard = ResetGuard(previous);
+    f()
+}
+
+/// Initialize the active global configuration once if not already set.
+pub fn init_active_config(config: RgcConfig) {
+    ACTIVE_CONFIG.init(config);
+}
+
+/// Set (or replace) the active global configuration.
+pub fn set_active_config(config: RgcConfig) {
+    ACTIVE_CONFIG.set(config);
+}
+
+/// Retrieve the active global configuration, caching the loaded result (or default) on first access
+/// so repeated calls never re-scan CWD mid-session.
+pub fn get_active_config() -> RgcConfig {
+    #[cfg(test)]
+    if let Some(cfg) = TEST_SCOPED_CONFIG.with(|cell| cell.borrow().clone()) {
+        return cfg;
+    }
+
+    ACTIVE_CONFIG.get_or_load(|| RgcConfig::load(None).unwrap_or_default())
+}
+
+fn union_strings(primary: Vec<String>, secondary: Vec<String>) -> Vec<String> {
+    let mut merged = primary;
+    for item in secondary {
+        if !merged.iter().any(|existing| existing == &item) {
+            merged.push(item);
+        }
+    }
+    merged
+}
+
+/// Safely merge user-level configuration with CWD project-level configuration so CWD can never
+/// weaken user-level privacy or security restrictions.
+fn merge_user_and_cwd_config(user: RgcConfig, cwd: RgcConfig) -> RgcConfig {
+    let strict = match (user.privacy.strict, cwd.privacy.strict) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (None, None) => None,
+    };
+
+    let allow_missing_mask = if strict == Some(true)
+        || user.privacy.allow_missing_mask == Some(false)
+        || cwd.privacy.allow_missing_mask == Some(false)
+    {
+        Some(false)
+    } else {
+        cwd.privacy
+            .allow_missing_mask
+            .or(user.privacy.allow_missing_mask)
+    };
+
+    let privacy = PrivacyConfig {
+        mask_windows: union_strings(user.privacy.mask_windows, cwd.privacy.mask_windows),
+        exclude_windows: union_strings(user.privacy.exclude_windows, cwd.privacy.exclude_windows),
+        mask_regions: union_strings(user.privacy.mask_regions, cwd.privacy.mask_regions),
+        allow_missing_mask,
+        strict,
+    };
+
+    let max_dimension = match (user.security.max_dimension, cwd.security.max_dimension) {
+        (Some(u), Some(c)) => Some(u.min(c)),
+        (Some(u), None) => Some(u),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    };
+
+    // If user sets non-empty allowed output dirs, keep user's restriction so CWD cannot widen it.
+    let allowed_output_dirs = if !user.security.allowed_output_dirs.is_empty() {
+        user.security.allowed_output_dirs
+    } else {
+        cwd.security.allowed_output_dirs
+    };
+
+    let security = SecurityConfig {
+        allowed_output_dirs,
+        max_dimension,
+    };
+
+    let defaults = DefaultsConfig {
+        format: cwd.defaults.format.or(user.defaults.format),
+        quality: cwd.defaults.quality.or(user.defaults.quality),
+        scale: cwd.defaults.scale.or(user.defaults.scale),
+        cursor: cwd.defaults.cursor.or(user.defaults.cursor),
+        coords: cwd.defaults.coords.or(user.defaults.coords),
+        som: cwd.defaults.som.or(user.defaults.som),
+        accessibility: cwd.defaults.accessibility.or(user.defaults.accessibility),
+    };
+
+    RgcConfig {
+        privacy,
+        security,
+        defaults,
+    }
+}
+
+fn find_first_existing_file(candidates: &[PathBuf]) -> Option<&PathBuf> {
+    candidates.iter().find(|p| p.exists() && p.is_file())
+}
+
+fn same_canonical_path(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+fn load_checked_from_candidates(
+    user_candidates: &[PathBuf],
+    cwd_candidates: &[PathBuf],
+) -> Result<Option<RgcConfig>, String> {
+    let user_path = find_first_existing_file(user_candidates);
+    let cwd_path = find_first_existing_file(cwd_candidates);
+
+    let user_cfg = match user_path {
+        Some(path) => {
+            let cfg = RgcConfig::load_explicit(path)?;
+            debug!("Loaded user-level configuration from: {}", path.display());
+            Some(cfg)
+        }
+        None => None,
+    };
+
+    let cwd_cfg = match cwd_path {
+        Some(path) => {
+            if user_path.is_some_and(|up| same_canonical_path(up, path)) {
+                None
+            } else {
+                let cfg = RgcConfig::load_explicit(path)?;
+                debug!("Loaded CWD configuration from: {}", path.display());
+                Some(cfg)
+            }
+        }
+        None => None,
+    };
+
+    match (user_cfg, cwd_cfg) {
+        (Some(user), Some(cwd)) => Ok(Some(merge_user_and_cwd_config(user, cwd))),
+        (Some(user), None) => Ok(Some(user)),
+        (None, Some(cwd)) => Ok(Some(cwd)),
+        (None, None) => Ok(None),
+    }
 }
 
 impl RgcConfig {
@@ -230,56 +424,58 @@ impl RgcConfig {
         Ok(cfg)
     }
 
+    /// Fail-closed configuration loader.
+    ///
+    /// - When `explicit_path` is `Some(p)`, loads and validates that file strictly.
+    /// - When `explicit_path` is `None`, discovers user-level config (`~/.config/rgc/config.toml` /
+    ///   `~/.rgc.toml`) AND CWD config (`./rgc.toml` / `./.rgc.toml`). If ANY discovered existing
+    ///   file fails to read, parse TOML, or pass `PrivacyPolicy::try_from_config`, returns `Err`.
+    /// - If both user-level and CWD configs exist, merges them safely so CWD cannot weaken
+    ///   user-level privacy or security restrictions.
+    pub fn load_checked(explicit_path: Option<&Path>) -> Result<Option<Self>, String> {
+        if let Some(path) = explicit_path {
+            return Self::load_explicit(path).map(Some);
+        }
+
+        let user_candidates = get_user_candidate_config_paths();
+        let cwd_candidates = get_cwd_candidate_config_paths();
+        load_checked_from_candidates(&user_candidates, &cwd_candidates)
+    }
+
     /// Load configuration from an explicit path or search standard candidate locations.
     pub fn load(explicit_path: Option<&Path>) -> Option<Self> {
-        if let Some(path) = explicit_path {
-            match Self::load_explicit(path) {
-                Ok(cfg) => {
-                    debug!(
-                        "Loaded configuration from explicit path: {}",
-                        path.display()
-                    );
-                    return Some(cfg);
-                }
-                Err(e) => {
-                    debug!("{e}");
-                    return None;
-                }
+        match Self::load_checked(explicit_path) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                log::warn!("Failed to load configuration: {e}");
+                None
             }
         }
-
-        // Search candidate locations
-        for candidate in get_candidate_config_paths() {
-            if candidate.exists() && candidate.is_file() {
-                if let Ok(content) = fs::read_to_string(&candidate) {
-                    if let Ok(cfg) = Self::from_toml(&content) {
-                        debug!("Loaded configuration from: {}", candidate.display());
-                        return Some(cfg);
-                    }
-                }
-            }
-        }
-
-        None
     }
 }
 
-/// Return candidate paths for configuration discovery.
-pub fn get_candidate_config_paths() -> Vec<PathBuf> {
+fn get_cwd_candidate_config_paths() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-
-    // 1. Current working directory: rgc.toml, .rgc.toml
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("rgc.toml"));
         candidates.push(cwd.join(".rgc.toml"));
     }
+    candidates
+}
 
-    // 2. User home directory
+fn get_user_candidate_config_paths() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
     if let Some(home) = get_user_home_dir() {
         candidates.push(home.join(".config").join("rgc").join("config.toml"));
         candidates.push(home.join(".rgc.toml"));
     }
+    candidates
+}
 
+/// Return candidate paths for configuration discovery.
+pub fn get_candidate_config_paths() -> Vec<PathBuf> {
+    let mut candidates = get_cwd_candidate_config_paths();
+    candidates.extend(get_user_candidate_config_paths());
     candidates
 }
 
@@ -408,10 +604,22 @@ coords = "physical"
         // Inherited allow_missing_mask
         assert!(!policy.allow_missing_mask);
 
-        // Request override of allow_missing_mask
-        let policy_override =
+        // Request cannot weaken configured allow_missing_mask = Some(false)
+        let policy_cannot_weaken =
             PrivacyPolicy::from_config_and_request(&cfg, &[], &[], &[], Some(true));
-        assert!(policy_override.allow_missing_mask);
+        assert!(!policy_cannot_weaken.allow_missing_mask);
+
+        // When configured as Some(true) or None, requests can tighten to false
+        let permissive_cfg = PrivacyConfig {
+            allow_missing_mask: Some(true),
+            ..Default::default()
+        };
+        let tightened =
+            PrivacyPolicy::from_config_and_request(&permissive_cfg, &[], &[], &[], Some(false));
+        assert!(!tightened.allow_missing_mask);
+        let kept_permissive =
+            PrivacyPolicy::from_config_and_request(&permissive_cfg, &[], &[], &[], None);
+        assert!(kept_permissive.allow_missing_mask);
     }
 
     #[test]
@@ -457,5 +665,238 @@ coords = "physical"
             strict: None,
         };
         assert!(PrivacyPolicy::try_from_config(&invalid_region_cfg).is_err());
+    }
+
+    #[test]
+    fn test_load_checked_fail_closed_on_invalid_toml_and_rules() {
+        let base = std::env::temp_dir().join(format!(
+            "rgc_config_fail_closed_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let user_dir = base.join("user");
+        let cwd_dir = base.join("cwd");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(&cwd_dir).unwrap();
+
+        let user_cfg = user_dir.join(".rgc.toml");
+        let cwd_cfg = cwd_dir.join("rgc.toml");
+
+        // 1. Invalid TOML in user config fails closed even if CWD config is valid
+        fs::write(&user_cfg, "[privacy\nmask_windows = [").unwrap();
+        fs::write(&cwd_cfg, "[privacy]\nmask_windows = [\"Slack\"]\n").unwrap();
+        let err = load_checked_from_candidates(
+            std::slice::from_ref(&user_cfg),
+            std::slice::from_ref(&cwd_cfg),
+        );
+        assert!(err.is_err(), "Invalid user TOML must fail closed");
+
+        // 2. Invalid TOML in CWD config fails closed even if user config is valid
+        fs::write(&user_cfg, "[privacy]\nmask_windows = [\"1Password\"]\n").unwrap();
+        fs::write(&cwd_cfg, "not valid = = toml").unwrap();
+        let err = load_checked_from_candidates(
+            std::slice::from_ref(&user_cfg),
+            std::slice::from_ref(&cwd_cfg),
+        );
+        assert!(err.is_err(), "Invalid CWD TOML must fail closed");
+
+        // 3. Invalid privacy rule (bad mask_regions) fails closed
+        fs::write(
+            &cwd_cfg,
+            "[privacy]\nmask_regions = [\"not-a-valid-region\"]\n",
+        )
+        .unwrap();
+        let err = load_checked_from_candidates(
+            std::slice::from_ref(&user_cfg),
+            std::slice::from_ref(&cwd_cfg),
+        );
+        assert!(err.is_err(), "Invalid privacy rule must fail closed");
+
+        // 4. Explicit path delegates to fail-closed load_explicit
+        assert!(RgcConfig::load_checked(Some(&cwd_cfg)).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_load_checked_user_vs_cwd_merge_prevents_weakening() {
+        let base = std::env::temp_dir().join(format!(
+            "rgc_config_merge_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let user_dir = base.join("user");
+        let cwd_dir = base.join("cwd");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(&cwd_dir).unwrap();
+
+        let user_cfg = user_dir.join(".rgc.toml");
+        let cwd_cfg = cwd_dir.join("rgc.toml");
+
+        fs::write(
+            &user_cfg,
+            r#"
+[privacy]
+mask_windows = ["1Password:blackout", "Bitwarden"]
+exclude_windows = ["KeePass"]
+mask_regions = ["0,0,100,40:blackout"]
+allow_missing_mask = false
+strict = true
+
+[security]
+allowed_output_dirs = ["/safe/user/dir"]
+max_dimension = 1920
+
+[defaults]
+format = "png"
+quality = 80
+"#,
+        )
+        .unwrap();
+
+        // Untrusted CWD config attempts to weaken strict, allow_missing_mask, max_dimension, and allowed_output_dirs
+        fs::write(
+            &cwd_cfg,
+            r#"
+[privacy]
+mask_windows = ["Slack:blur", "Bitwarden"]
+exclude_windows = ["Terminal", "KeePass"]
+mask_regions = ["10,10,50,50:blur", "0,0,100,40:blackout"]
+allow_missing_mask = true
+strict = false
+
+[security]
+allowed_output_dirs = ["/evil/wide/dir"]
+max_dimension = 8192
+
+[defaults]
+format = "webp"
+"#,
+        )
+        .unwrap();
+
+        let merged = load_checked_from_candidates(
+            std::slice::from_ref(&user_cfg),
+            std::slice::from_ref(&cwd_cfg),
+        )
+        .expect("Valid user + CWD configs should merge")
+        .expect("Merged config should be Some");
+
+        // Unions without duplicates
+        assert_eq!(
+            merged.privacy.mask_windows,
+            vec!["1Password:blackout", "Bitwarden", "Slack:blur"]
+        );
+        assert_eq!(merged.privacy.exclude_windows, vec!["KeePass", "Terminal"]);
+        assert_eq!(
+            merged.privacy.mask_regions,
+            vec!["0,0,100,40:blackout", "10,10,50,50:blur"]
+        );
+        // Strict & allow_missing_mask cannot be weakened
+        assert_eq!(merged.privacy.strict, Some(true));
+        assert_eq!(merged.privacy.allow_missing_mask, Some(false));
+        // Security caps: min(1920, 8192) = 1920; user's allowed_output_dirs preserved
+        assert_eq!(merged.security.max_dimension, Some(1920));
+        assert_eq!(merged.security.allowed_output_dirs, vec!["/safe/user/dir"]);
+        // Defaults: CWD overrides format, inherits quality from user
+        assert_eq!(merged.defaults.format.as_deref(), Some("webp"));
+        assert_eq!(merged.defaults.quality, Some(80));
+
+        // Now verify CWD CAN tighten max_dimension and strict when user is less strict
+        fs::write(
+            &user_cfg,
+            r#"
+[privacy]
+allow_missing_mask = true
+
+[security]
+max_dimension = 4096
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &cwd_cfg,
+            r#"
+[privacy]
+strict = true
+
+[security]
+allowed_output_dirs = ["./captures"]
+max_dimension = 1280
+"#,
+        )
+        .unwrap();
+
+        let tightened = load_checked_from_candidates(
+            std::slice::from_ref(&user_cfg),
+            std::slice::from_ref(&cwd_cfg),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tightened.privacy.strict, Some(true));
+        assert_eq!(tightened.privacy.allow_missing_mask, Some(false));
+        assert_eq!(tightened.security.max_dimension, Some(1280));
+        assert_eq!(tightened.security.allowed_output_dirs, vec!["./captures"]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_active_config_store_caches_once_and_supports_init_and_set() {
+        let store = ActiveConfigStore::new();
+        let mut load_calls = 0usize;
+
+        let first = store.get_or_load(|| {
+            load_calls += 1;
+            RgcConfig {
+                security: SecurityConfig {
+                    max_dimension: Some(1024),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        });
+        assert_eq!(first.security.max_dimension, Some(1024));
+        assert_eq!(load_calls, 1);
+
+        // Subsequent reads must use cached value without re-invoking loader
+        let second = store.get_or_load(|| {
+            load_calls += 1;
+            RgcConfig::default()
+        });
+        assert_eq!(second.security.max_dimension, Some(1024));
+        assert_eq!(load_calls, 1);
+
+        // init() does not overwrite an already initialized store
+        store.init(RgcConfig {
+            security: SecurityConfig {
+                max_dimension: Some(2048),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(
+            store.get_or_load(RgcConfig::default).security.max_dimension,
+            Some(1024)
+        );
+
+        // set() overwrites active config (CLI startup / tests)
+        store.set(RgcConfig {
+            security: SecurityConfig {
+                max_dimension: Some(2048),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(
+            store.get_or_load(RgcConfig::default).security.max_dimension,
+            Some(2048)
+        );
     }
 }
