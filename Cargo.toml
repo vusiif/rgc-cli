@@ -34,3 +34,19 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+
+# Optimize startup-only CLI/config parser crates for size without touching image hot paths.
+[profile.release.package.clap_builder]
+opt-level = "s"
+
+[profile.release.package.clap_complete]
+opt-level = "s"
+
+[profile.release.package.toml]
+opt-level = "s"
+
+[profile.release.package.toml_parser]
+opt-level = "s"
+
+[profile.release.package.winnow]
+opt-level = "s"

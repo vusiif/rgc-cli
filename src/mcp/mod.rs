@@ -511,6 +511,7 @@ mod tests {
 
     #[test]
     fn test_handle_mcp_tool_call_validation_errors() {
+        let _env_guard = crate::mcp::validation::ENV_TEST_LOCK.lock().unwrap();
         assert_tool_call_error(
             "non_existent_tool",
             serde_json::json!({}),
