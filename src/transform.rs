@@ -731,6 +731,54 @@ pub fn crop_to_diff_bbox(image: DynamicImage, bbox: &DiffBBox, padding: u32) -> 
     image.crop_imm(px, py, pw, ph)
 }
 
+/// Draw a rectangular border of thickness `stroke` onto an RGBA canvas using 4 non-overlapping edge strips O(w + h).
+pub(crate) fn draw_rect_border_in_place(
+    rgba: &mut image::RgbaImage,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    stroke: u32,
+    color: image::Rgba<u8>,
+) -> Option<(u32, u32)> {
+    let img_w = rgba.width();
+    let img_h = rgba.height();
+    let x0 = x.min(img_w);
+    let y0 = y.min(img_h);
+    let x1 = x.saturating_add(width).min(img_w);
+    let y1 = y.saturating_add(height).min(img_h);
+
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+
+    let top_end = y0.saturating_add(stroke).min(y1);
+    let bottom_start = y1.saturating_sub(stroke).max(top_end);
+    let left_end = x0.saturating_add(stroke).min(x1);
+    let right_start = x1.saturating_sub(stroke).max(left_end);
+
+    for py in y0..top_end {
+        for px in x0..x1 {
+            rgba.put_pixel(px, py, color);
+        }
+    }
+    for py in bottom_start..y1 {
+        for px in x0..x1 {
+            rgba.put_pixel(px, py, color);
+        }
+    }
+    for py in top_end..bottom_start {
+        for px in x0..left_end {
+            rgba.put_pixel(px, py, color);
+        }
+        for px in right_start..x1 {
+            rgba.put_pixel(px, py, color);
+        }
+    }
+
+    Some((x0, y0))
+}
+
 /// Draw a prominent bounding box around visual differences on an RGBA image in-place.
 pub fn highlight_diff_bbox_in_place(
     rgba: &mut image::RgbaImage,
@@ -738,45 +786,16 @@ pub fn highlight_diff_bbox_in_place(
     stroke_width: u32,
     box_color: Option<image::Rgba<u8>>,
 ) {
-    let img_w = rgba.width();
-    let img_h = rgba.height();
-
     let stroke = stroke_width.clamp(1, 10);
     let color = box_color.unwrap_or(image::Rgba([255, 30, 30, 255])); // High-visibility red
     let label_bg = image::Rgba([0, 0, 0, 210]);
     let label_fg = image::Rgba([255, 255, 255, 255]);
 
-    let x0 = bbox.x.min(img_w);
-    let y0 = bbox.y.min(img_h);
-    let x1 = (bbox.x.saturating_add(bbox.width)).min(img_w);
-    let y1 = (bbox.y.saturating_add(bbox.height)).min(img_h);
-
-    if x0 >= x1 || y0 >= y1 {
+    let Some((x0, y0)) =
+        draw_rect_border_in_place(rgba, bbox.x, bbox.y, bbox.width, bbox.height, stroke, color)
+    else {
         return;
-    }
-
-    // Top and bottom borders
-    for py in y0..(y0 + stroke).min(y1) {
-        for px in x0..x1 {
-            rgba.put_pixel(px, py, color);
-        }
-    }
-    let b_top = y1.saturating_sub(stroke).max(y0);
-    for py in b_top..y1 {
-        for px in x0..x1 {
-            rgba.put_pixel(px, py, color);
-        }
-    }
-    // Left and right borders
-    let r_left = x1.saturating_sub(stroke).max(x0);
-    for py in y0..y1 {
-        for px in x0..(x0 + stroke).min(x1) {
-            rgba.put_pixel(px, py, color);
-        }
-        for px in r_left..x1 {
-            rgba.put_pixel(px, py, color);
-        }
-    }
+    };
 
     // Small label tag
     let label = format!("DIFF:{}x{}", bbox.width, bbox.height);
@@ -849,28 +868,11 @@ pub fn draw_cursor_overlay_in_place(
     cursor_y: i32,
     highlight: bool,
 ) {
-    let width = rgba.width() as i32;
-    let height = rgba.height() as i32;
-
-    // Helper closure to blend a pixel safely
+    // Helper closure to blend a pixel safely using shared integer alpha blending
     let mut blend_px = |x: i32, y: i32, color: image::Rgba<u8>| {
-        if x < 0 || y < 0 || x >= width || y >= height {
-            return;
+        if x >= 0 && y >= 0 {
+            blend_pixel(rgba, x as u32, y as u32, color);
         }
-        let alpha = color[3] as f32 / 255.0;
-        if alpha <= 0.0 {
-            return;
-        }
-        let px = rgba.get_pixel_mut(x as u32, y as u32);
-        if alpha >= 1.0 {
-            *px = color;
-            return;
-        }
-        let inv_alpha = 1.0 - alpha;
-        px[0] = (color[0] as f32 * alpha + px[0] as f32 * inv_alpha).round() as u8;
-        px[1] = (color[1] as f32 * alpha + px[1] as f32 * inv_alpha).round() as u8;
-        px[2] = (color[2] as f32 * alpha + px[2] as f32 * inv_alpha).round() as u8;
-        px[3] = (color[3] as f32 + px[3] as f32 * (1.0 - color[3] as f32 / 255.0)).min(255.0) as u8;
     };
 
     // 1. Draw highlight focus ring if requested

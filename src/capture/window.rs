@@ -36,26 +36,7 @@ const MAX_SELECTOR_CACHE_ENTRIES: usize = MAX_CACHED_WINDOWS * 2;
 /// Backoff sleep before retrying direct capture after an immediate timeout failure (prevents CPU busy-spin).
 const CAPTURE_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 
-/// Coordinate unit space reported by OS window and monitor geometry APIs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowCoordSpace {
-    /// Window and monitor coordinates are already in physical pixels (e.g. Windows xcap DWM/DEVMODEW).
-    Physical,
-    /// Window coordinates are in logical points that scale by `scale_factor` into physical pixels (e.g. macOS).
-    Logical,
-}
-
-/// Returns the native xcap window/monitor bounds coordinate unit for the current target platform.
-pub const fn platform_window_coord_space() -> WindowCoordSpace {
-    #[cfg(target_os = "macos")]
-    {
-        WindowCoordSpace::Logical
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        WindowCoordSpace::Physical
-    }
-}
+use crate::coords::{platform_screen_coord_space, ScreenCoordSpace};
 
 /// Options controlling single-window capture behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -705,9 +686,9 @@ pub fn select_window<'a>(
 
 /// Compute monitor-relative crop bounds `(x, y, width, height)` for a window in an explicit coordinate space.
 ///
-/// - In [`WindowCoordSpace::Physical`] (Windows), window and monitor bounds are already in physical pixels,
+/// - In [`ScreenCoordSpace::Physical`] (Windows), window and monitor bounds are already in physical pixels,
 ///   so `scale_factor` is NOT applied again (preventing DPI double-scaling).
-/// - In [`WindowCoordSpace::Logical`] (macOS), logical window coordinates are scaled by `scale_factor`
+/// - In [`ScreenCoordSpace::Logical`] (macOS), logical window coordinates are scaled by `scale_factor`
 ///   into physical monitor pixel bounds.
 ///
 /// Returns `None` if the window has zero area or does not overlap the monitor.
@@ -722,7 +703,7 @@ pub fn compute_monitor_relative_window_crop_in_space(
     mon_w: u32,
     mon_h: u32,
     scale_factor: f32,
-    coord_space: WindowCoordSpace,
+    coord_space: ScreenCoordSpace,
 ) -> Option<(u32, u32, u32, u32)> {
     if win_w == 0 || win_h == 0 || mon_w == 0 || mon_h == 0 {
         return None;
@@ -732,8 +713,8 @@ pub fn compute_monitor_relative_window_crop_in_space(
     let dy = (win_y as i64) - (mon_y as i64);
 
     let (rel_x, rel_y, crop_w, crop_h) = match coord_space {
-        WindowCoordSpace::Physical => (dx, dy, win_w as i64, win_h as i64),
-        WindowCoordSpace::Logical => {
+        ScreenCoordSpace::Physical => (dx, dy, win_w as i64, win_h as i64),
+        ScreenCoordSpace::Logical => {
             let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
                 scale_factor as f64
             } else {
@@ -791,7 +772,7 @@ fn compute_same_unit_monitor_relative_crop(
         mon_w,
         mon_h,
         1.0,
-        WindowCoordSpace::Physical,
+        ScreenCoordSpace::Physical,
     )
 }
 
@@ -838,9 +819,9 @@ fn capture_window_via_monitor_crop(
         .map_err(|e| format!("monitor.capture_region(): {e}"))?;
 
     // Track left/top clipping offset if the window extended past the monitor's origin edge.
-    let clip_scale = match platform_window_coord_space() {
-        WindowCoordSpace::Physical => 1.0,
-        WindowCoordSpace::Logical => {
+    let clip_scale = match platform_screen_coord_space() {
+        ScreenCoordSpace::Physical => 1.0,
+        ScreenCoordSpace::Logical => {
             if scale_factor.is_finite() && scale_factor > 0.0 {
                 scale_factor as f64
             } else {
@@ -1321,9 +1302,9 @@ pub struct MonitorBounds {
 
 /// Determine the most appropriate monitor DPI scale factor for a window in an explicit coordinate space.
 ///
-/// - In [`WindowCoordSpace::Physical`] (Windows), both window and monitor bounds are in physical pixels
+/// - In [`ScreenCoordSpace::Physical`] (Windows), both window and monitor bounds are in physical pixels
 ///   and overlap is computed directly without dividing `m.width` / `m.height` by `scale_factor`.
-/// - In [`WindowCoordSpace::Logical`] (macOS), monitor physical dimensions are divided by `scale_factor`
+/// - In [`ScreenCoordSpace::Logical`] (macOS), monitor physical dimensions are divided by `scale_factor`
 ///   to obtain logical desktop extents before intersecting with logical window coordinates.
 pub fn find_best_monitor_scale_factor_in_space(
     monitors: &[MonitorBounds],
@@ -1331,7 +1312,7 @@ pub fn find_best_monitor_scale_factor_in_space(
     win_y: i32,
     win_w: u32,
     win_h: u32,
-    coord_space: WindowCoordSpace,
+    coord_space: ScreenCoordSpace,
 ) -> f32 {
     if monitors.is_empty() {
         return 1.0;
@@ -1339,8 +1320,8 @@ pub fn find_best_monitor_scale_factor_in_space(
 
     let monitor_extent = |m: &MonitorBounds| -> (i64, i64) {
         match coord_space {
-            WindowCoordSpace::Physical => (m.width as i64, m.height as i64),
-            WindowCoordSpace::Logical => {
+            ScreenCoordSpace::Physical => (m.width as i64, m.height as i64),
+            ScreenCoordSpace::Logical => {
                 let scale = if m.scale_factor.is_finite() && m.scale_factor > 0.0 {
                     m.scale_factor as f64
                 } else {
@@ -1447,7 +1428,7 @@ pub fn find_best_monitor_scale_factor(
         win_y,
         win_w,
         win_h,
-        platform_window_coord_space(),
+        platform_screen_coord_space(),
     )
 }
 
@@ -1805,7 +1786,7 @@ mod tests {
                 1920,
                 1080,
                 1.0,
-                WindowCoordSpace::Physical
+                ScreenCoordSpace::Physical
             ),
             Some((100, 200, 800, 600))
         );
@@ -1823,7 +1804,7 @@ mod tests {
                 2560,
                 1440,
                 1.5,
-                WindowCoordSpace::Physical
+                ScreenCoordSpace::Physical
             ),
             Some((261, 10, 2228, 1417))
         );
@@ -1841,7 +1822,7 @@ mod tests {
                 2560,
                 1440,
                 1.5,
-                WindowCoordSpace::Physical
+                ScreenCoordSpace::Physical
             ),
             Some((261, 47, 2228, 1393))
         );
@@ -1858,7 +1839,7 @@ mod tests {
                 1920,
                 1080,
                 1.25,
-                WindowCoordSpace::Physical
+                ScreenCoordSpace::Physical
             ),
             Some((100, 120, 1200, 800))
         );
@@ -1873,7 +1854,7 @@ mod tests {
                 1920,
                 1080,
                 2.0,
-                WindowCoordSpace::Physical
+                ScreenCoordSpace::Physical
             ),
             Some((100, 50, 1000, 700))
         );
@@ -1890,7 +1871,7 @@ mod tests {
                 1920,
                 1080,
                 1.5,
-                WindowCoordSpace::Physical
+                ScreenCoordSpace::Physical
             ),
             Some((0, 0, 190, 80))
         );
@@ -1907,7 +1888,7 @@ mod tests {
                 1920,
                 1080,
                 1.5,
-                WindowCoordSpace::Physical
+                ScreenCoordSpace::Physical
             ),
             None
         );
@@ -1922,7 +1903,7 @@ mod tests {
                 1920,
                 1080,
                 1.5,
-                WindowCoordSpace::Physical
+                ScreenCoordSpace::Physical
             ),
             None
         );
@@ -1942,7 +1923,7 @@ mod tests {
                 2880,
                 1800,
                 2.0,
-                WindowCoordSpace::Logical
+                ScreenCoordSpace::Logical
             ),
             Some((200, 100, 1600, 1200))
         );
@@ -1959,7 +1940,7 @@ mod tests {
                 2560,
                 1440,
                 1.499_707_1,
-                WindowCoordSpace::Logical
+                ScreenCoordSpace::Logical
             ),
             Some((0, 0, 2560, 1440))
         );
@@ -1976,7 +1957,7 @@ mod tests {
                 1920,
                 1080,
                 2.0,
-                WindowCoordSpace::Logical
+                ScreenCoordSpace::Logical
             ),
             Some((0, 0, 380, 160))
         );
@@ -2023,7 +2004,7 @@ mod tests {
                 100,
                 700,
                 600,
-                WindowCoordSpace::Physical
+                ScreenCoordSpace::Physical
             ),
             1.5
         );
@@ -2036,7 +2017,7 @@ mod tests {
                 100,
                 800,
                 600,
-                WindowCoordSpace::Physical
+                ScreenCoordSpace::Physical
             ),
             1.0
         );
@@ -2049,7 +2030,7 @@ mod tests {
                 200,
                 1000,
                 800,
-                WindowCoordSpace::Physical
+                ScreenCoordSpace::Physical
             ),
             2.0
         );
@@ -2057,7 +2038,7 @@ mod tests {
 
     #[test]
     fn test_compute_monitor_relative_window_crop_platform_default() {
-        let space = platform_window_coord_space();
+        let space = platform_screen_coord_space();
         // Platform default space works cleanly at 1.0x on all OSes
         assert_eq!(
             compute_monitor_relative_window_crop_in_space(

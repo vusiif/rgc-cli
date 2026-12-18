@@ -87,22 +87,7 @@ pub(crate) fn rect_edges_to_bounds(
     Some((left, top, width, height))
 }
 
-/// Returns `true` if two `(x, y, width, height)` rectangles have a non-empty intersection.
-pub(crate) fn rects_intersect(a: (i32, i32, u32, u32), b: (i32, i32, u32, u32)) -> bool {
-    let (ax, ay, aw, ah) = a;
-    let (bx, by, bw, bh) = b;
-    if aw == 0 || ah == 0 || bw == 0 || bh == 0 {
-        return false;
-    }
-    let a_right = (ax as i64) + (aw as i64);
-    let a_bottom = (ay as i64) + (ah as i64);
-    let b_right = (bx as i64) + (bw as i64);
-    let b_bottom = (by as i64) + (bh as i64);
-    (ax as i64) < b_right
-        && a_right > (bx as i64)
-        && (ay as i64) < b_bottom
-        && a_bottom > (by as i64)
-}
+pub(crate) use super::rects_intersect;
 
 /// Decide whether a UIA element branch should be pruned (neither emitted nor descended into).
 pub(crate) fn should_prune_element(

@@ -424,25 +424,13 @@ pub fn execute_image_pipeline(
         }
     }
 
-    // Stage 6: Visual grounding grid overlay
-    if let Some(grid_step) = options.grid {
-        output::apply_grid_overlay_in_place(&mut rgba, grid_step);
-    }
-
-    // Stage 7: Watermark and tag badge overlay
-    if options.timestamp || options.tag.is_some() {
-        let ts_str = if options.timestamp {
-            Some(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string())
-        } else {
-            None
-        };
-        output::apply_watermark_and_tag_in_place(
-            &mut rgba,
-            ts_str.as_deref(),
-            options.tag.as_deref(),
-            output::WatermarkPosition::BottomRight,
-        );
-    }
+    // Stage 6-7: Visual grounding grid and watermark/tag badge overlays
+    apply_grid_and_watermark_in_place(
+        &mut rgba,
+        options.grid,
+        options.timestamp,
+        options.tag.as_deref(),
+    );
 
     // Construct final CoordinateTransform
     let transform = CoordinateTransform::new(
@@ -583,6 +571,28 @@ pub fn execute_image_pipeline(
     })
 }
 
+/// Apply shared post-resize visual overlays (grounding grid and timestamp/tag watermark) in-place.
+fn apply_grid_and_watermark_in_place(
+    rgba: &mut RgbaImage,
+    grid: Option<u32>,
+    timestamp: bool,
+    tag: Option<&str>,
+) {
+    if let Some(grid_step) = grid {
+        output::apply_grid_overlay_in_place(rgba, grid_step);
+    }
+    if timestamp || tag.is_some() {
+        let ts_str =
+            timestamp.then(|| chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
+        output::apply_watermark_and_tag_in_place(
+            rgba,
+            ts_str.as_deref(),
+            tag,
+            output::WatermarkPosition::BottomRight,
+        );
+    }
+}
+
 /// Process a single recording frame through cursor, redaction, scaling, grid, watermark, and SoM.
 pub fn process_recording_frame(
     raw_rgba: &mut RgbaImage,
@@ -598,12 +608,13 @@ pub fn process_recording_frame(
     // 1. Cursor overlay
     if options.cursor || options.highlight_cursor {
         let global_cursor = capture::get_global_cursor_position();
-        if let Some(cursor_info) = capture::resolve_cursor_on_canvas(
+        if let Some(cursor_info) = capture::resolve_cursor_on_canvas_in_space(
             global_cursor,
             origin,
             scale_factor,
             crop_offset,
             (canvas_w, canvas_h),
+            platform_screen_coord_space(),
         ) {
             transform::draw_cursor_overlay_in_place(
                 raw_rgba,
@@ -632,36 +643,24 @@ pub fn process_recording_frame(
     let effective_max_dim =
         resolve_effective_max_dimension(options.max_dimension, security_max_dim);
     let mut rgba = if options.scale.is_some() || effective_max_dim.is_some() {
-        let frame_img = apply_stage3_resize(
+        apply_stage3_resize(
             DynamicImage::ImageRgba8(std::mem::take(raw_rgba)),
             options.scale,
             options.max_dimension,
             security_max_dim,
-        );
-        frame_img.into_rgba8()
+        )
+        .into_rgba8()
     } else {
         std::mem::take(raw_rgba)
     };
 
-    // 4. Grid overlay
-    if let Some(grid_step) = options.grid {
-        output::apply_grid_overlay_in_place(&mut rgba, grid_step);
-    }
-
-    // 5. Watermark and tag badge
-    if options.timestamp || options.tag.is_some() {
-        let ts_str = if options.timestamp {
-            Some(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string())
-        } else {
-            None
-        };
-        output::apply_watermark_and_tag_in_place(
-            &mut rgba,
-            ts_str.as_deref(),
-            options.tag.as_deref(),
-            output::WatermarkPosition::BottomRight,
-        );
-    }
+    // 4-5. Grid overlay and watermark/tag badge
+    apply_grid_and_watermark_in_place(
+        &mut rgba,
+        options.grid,
+        options.timestamp,
+        options.tag.as_deref(),
+    );
 
     // 6. Set-of-Mark (SoM)
     if options.som {

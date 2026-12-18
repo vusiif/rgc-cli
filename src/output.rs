@@ -367,21 +367,15 @@ pub fn write_to_stdout_with_options(
 
     let mut out = stdout().lock();
     use std::io::Write;
-    if let Err(e) = out.write_all(&bytes) {
-        if e.kind() == ErrorKind::BrokenPipe {
+    let write_res = out.write_all(&bytes).and_then(|()| out.flush());
+    match write_res {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => {
             debug!("Downstream pipe closed early (BrokenPipe)");
-            return Ok(());
+            Ok(())
         }
-        return Err(OutputError::StdoutIoFailed(e));
+        Err(e) => Err(OutputError::StdoutIoFailed(e)),
     }
-    if let Err(e) = out.flush() {
-        if e.kind() == ErrorKind::BrokenPipe {
-            debug!("Downstream pipe closed early during flush (BrokenPipe)");
-            return Ok(());
-        }
-        return Err(OutputError::StdoutIoFailed(e));
-    }
-    Ok(())
 }
 
 /// Generates a millisecond-precision, collision-resistant screenshot filename.
@@ -472,11 +466,11 @@ pub fn resolve_output_path(
 }
 
 /// Atomically create a unique temporary file in `parent` using `create_new(true)` (never follows symlinks).
-fn create_unique_temp_file(
+pub fn create_unique_temp_file_io(
     parent: &Path,
-    ext: &str,
-    dest_path: &Path,
-) -> Result<(PathBuf, fs::File), OutputError> {
+    prefix: &str,
+    suffix: &str,
+) -> std::io::Result<(PathBuf, fs::File)> {
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = SEQUENCE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -484,8 +478,7 @@ fn create_unique_temp_file(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let temp_name = format!(".tmp_{pid}_{seq}_{nanos}.{ext}.tmp");
-        let temp_path = parent.join(temp_name);
+        let temp_path = parent.join(format!("{prefix}_{pid}_{seq}_{nanos}{suffix}"));
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -493,21 +486,70 @@ fn create_unique_temp_file(
         {
             Ok(file) => return Ok((temp_path, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(OutputError::SaveFailed {
-                    path: dest_path.to_path_buf(),
-                    source: image::ImageError::IoError(e),
-                });
+            Err(e) => return Err(e),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Failed to allocate a unique temporary file after 64 attempts",
+    ))
+}
+
+/// Atomically commit `temp_path` to `dest_path` honoring `allow_overwrite` (using `hard_link`
+/// or exclusive `create_new` copy when `!allow_overwrite` to eliminate TOCTOU races).
+pub fn commit_temp_file_with_policy(
+    temp_path: &Path,
+    dest_path: &Path,
+    allow_overwrite: bool,
+) -> std::io::Result<()> {
+    if !allow_overwrite {
+        match fs::hard_link(temp_path, dest_path) {
+            Ok(()) => {
+                let _ = fs::remove_file(temp_path);
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+            Err(_) => {
+                let mut dest_file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(dest_path)?;
+                let copy_res = (|| -> std::io::Result<()> {
+                    use std::io::Write;
+                    let mut src_file = fs::File::open(temp_path)?;
+                    std::io::copy(&mut src_file, &mut dest_file)?;
+                    dest_file.flush()?;
+                    Ok(())
+                })();
+                drop(dest_file);
+                if let Err(copy_err) = copy_res {
+                    let _ = fs::remove_file(dest_path);
+                    return Err(copy_err);
+                }
+                let _ = fs::remove_file(temp_path);
+                return Ok(());
             }
         }
     }
 
-    Err(OutputError::SaveFailed {
-        path: dest_path.to_path_buf(),
-        source: image::ImageError::IoError(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "Failed to allocate a unique temporary file after 64 attempts",
-        )),
+    fs::rename(temp_path, dest_path).or_else(|_| {
+        fs::copy(temp_path, dest_path).map(|_| {
+            let _ = fs::remove_file(temp_path);
+        })
+    })
+}
+
+fn create_unique_temp_file(
+    parent: &Path,
+    ext: &str,
+    dest_path: &Path,
+) -> Result<(PathBuf, fs::File), OutputError> {
+    create_unique_temp_file_io(parent, ".tmp", &format!(".{ext}.tmp")).map_err(|e| {
+        OutputError::SaveFailed {
+            path: dest_path.to_path_buf(),
+            source: image::ImageError::IoError(e),
+        }
     })
 }
 
@@ -594,71 +636,17 @@ pub fn save_image_with_policy(
         return Err(e);
     }
 
-    if !allow_overwrite && is_explicit_file {
-        // Atomic no-clobber publish: hard_link fails with AlreadyExists if target exists or races.
-        match fs::hard_link(&temp_path, &file_path) {
-            Ok(()) => {
-                let _ = fs::remove_file(&temp_path);
-                return Ok(file_path);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let _ = fs::remove_file(&temp_path);
-                return Err(OutputError::SaveFailed {
-                    path: file_path,
-                    source: image::ImageError::IoError(e),
-                });
-            }
-            Err(_) => {
-                // Fallback for filesystems without hard-link support: exclusive create_new + copy.
-                let mut dest_file = match fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&file_path)
-                {
-                    Ok(f) => f,
-                    Err(e) => {
-                        let _ = fs::remove_file(&temp_path);
-                        return Err(OutputError::SaveFailed {
-                            path: file_path,
-                            source: image::ImageError::IoError(e),
-                        });
-                    }
-                };
-                let copy_res = (|| -> std::io::Result<()> {
-                    use std::io::Write;
-                    let mut src_file = fs::File::open(&temp_path)?;
-                    std::io::copy(&mut src_file, &mut dest_file)?;
-                    dest_file.flush()?;
-                    Ok(())
-                })();
-                drop(dest_file);
-                let _ = fs::remove_file(&temp_path);
-                if let Err(copy_err) = copy_res {
-                    let _ = fs::remove_file(&file_path);
-                    return Err(OutputError::SaveFailed {
-                        path: file_path,
-                        source: image::ImageError::IoError(copy_err),
-                    });
-                }
-                return Ok(file_path);
-            }
-        }
-    }
-
-    // Atomic replace / commit when overwriting is permitted or replacing our own auto-reserved file
-    if let Err(_rename_err) = fs::rename(&temp_path, &file_path) {
-        // Fallback for cross-device filesystems or Windows replace restrictions
-        if let Err(copy_err) = fs::copy(&temp_path, &file_path) {
-            let _ = fs::remove_file(&temp_path);
-            if !is_explicit_file {
-                let _ = fs::remove_file(&file_path);
-            }
-            return Err(OutputError::SaveFailed {
-                path: file_path,
-                source: image::ImageError::IoError(copy_err),
-            });
-        }
+    let effective_allow_overwrite = allow_overwrite || !is_explicit_file;
+    if let Err(e) = commit_temp_file_with_policy(&temp_path, &file_path, effective_allow_overwrite)
+    {
         let _ = fs::remove_file(&temp_path);
+        if !is_explicit_file {
+            let _ = fs::remove_file(&file_path);
+        }
+        return Err(OutputError::SaveFailed {
+            path: file_path,
+            source: image::ImageError::IoError(e),
+        });
     }
 
     Ok(file_path)
@@ -811,25 +799,35 @@ impl<W: std::io::Write> GifStreamEncoder<W> {
     }
 }
 
+fn open_buffered_stream_file(
+    path: &Path,
+) -> Result<std::io::BufWriter<std::fs::File>, OutputError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent).map_err(|e| OutputError::CreateDirFailed {
+                path: parent.to_path_buf(),
+                source: e,
+            })?;
+        }
+    }
+    let file = fs::File::create(path).map_err(|e| OutputError::SaveFailed {
+        path: path.to_path_buf(),
+        source: image::ImageError::IoError(e),
+    })?;
+    Ok(std::io::BufWriter::with_capacity(128 * 1024, file))
+}
+
+#[inline]
+fn push_u24_le(buf: &mut Vec<u8>, value: u32) {
+    buf.push((value & 0xFF) as u8);
+    buf.push(((value >> 8) & 0xFF) as u8);
+    buf.push(((value >> 16) & 0xFF) as u8);
+}
+
 impl GifStreamEncoder<std::io::BufWriter<std::fs::File>> {
     /// Create a new streaming GIF encoder that writes directly to a file on disk.
     pub fn create_file(path: &Path, fps: u32) -> Result<Self, OutputError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                fs::create_dir_all(parent).map_err(|e| OutputError::CreateDirFailed {
-                    path: parent.to_path_buf(),
-                    source: e,
-                })?;
-            }
-        }
-
-        let file = fs::File::create(path).map_err(|e| OutputError::SaveFailed {
-            path: path.to_path_buf(),
-            source: image::ImageError::IoError(e),
-        })?;
-
-        let writer = std::io::BufWriter::with_capacity(128 * 1024, file);
-        Self::new(writer, fps)
+        Self::new(open_buffered_stream_file(path)?, fps)
     }
 }
 
@@ -926,14 +924,8 @@ impl<W: std::io::Write + std::io::Seek> WebpStreamEncoder<W> {
         vp8x.extend_from_slice(b"VP8X");
         vp8x.extend_from_slice(&10u32.to_le_bytes());
         vp8x.extend_from_slice(&[0x12, 0x00, 0x00, 0x00]); // Animation flag (0x02) | Alpha flag (0x10)
-        let w_minus_1 = w.saturating_sub(1);
-        let h_minus_1 = h.saturating_sub(1);
-        vp8x.push((w_minus_1 & 0xFF) as u8);
-        vp8x.push(((w_minus_1 >> 8) & 0xFF) as u8);
-        vp8x.push(((w_minus_1 >> 16) & 0xFF) as u8);
-        vp8x.push((h_minus_1 & 0xFF) as u8);
-        vp8x.push(((h_minus_1 >> 8) & 0xFF) as u8);
-        vp8x.push(((h_minus_1 >> 16) & 0xFF) as u8);
+        push_u24_le(&mut vp8x, w.saturating_sub(1));
+        push_u24_le(&mut vp8x, h.saturating_sub(1));
 
         self.writer
             .write_all(&vp8x)
@@ -966,23 +958,10 @@ impl<W: std::io::Write + std::io::Seek> WebpStreamEncoder<W> {
             // Frame Y (3 bytes, 24-bit little endian, Y / 2) -> 0
             anmf.extend_from_slice(&[0, 0, 0]);
 
-            // Frame Width - 1 (3 bytes)
-            let w_minus_1 = pending.w.saturating_sub(1);
-            anmf.push((w_minus_1 & 0xFF) as u8);
-            anmf.push(((w_minus_1 >> 8) & 0xFF) as u8);
-            anmf.push(((w_minus_1 >> 16) & 0xFF) as u8);
-
-            // Frame Height - 1 (3 bytes)
-            let h_minus_1 = pending.h.saturating_sub(1);
-            anmf.push((h_minus_1 & 0xFF) as u8);
-            anmf.push(((h_minus_1 >> 8) & 0xFF) as u8);
-            anmf.push(((h_minus_1 >> 16) & 0xFF) as u8);
-
-            // Frame Duration in ms (3 bytes, uint24 little endian, max 16,777,215 ms)
-            let duration = pending.duration_ms.min(0x00FF_FFFF);
-            anmf.push((duration & 0xFF) as u8);
-            anmf.push(((duration >> 8) & 0xFF) as u8);
-            anmf.push(((duration >> 16) & 0xFF) as u8);
+            // Frame Width - 1, Height - 1, and Duration in ms (each uint24 LE)
+            push_u24_le(&mut anmf, pending.w.saturating_sub(1));
+            push_u24_le(&mut anmf, pending.h.saturating_sub(1));
+            push_u24_le(&mut anmf, pending.duration_ms.min(0x00FF_FFFF));
 
             // Flags (1 byte): bit 1 = Blending (1 = Overwrite / Do not blend), bit 0 = Disposal (0 = Do not dispose)
             anmf.push(0x02);
@@ -1122,22 +1101,7 @@ impl<W: std::io::Write + std::io::Seek> Drop for WebpStreamEncoder<W> {
 impl WebpStreamEncoder<std::io::BufWriter<std::fs::File>> {
     /// Create a new streaming WebP encoder that writes directly to a file on disk.
     pub fn create_file(path: &Path, fps: u32) -> Result<Self, OutputError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                fs::create_dir_all(parent).map_err(|e| OutputError::CreateDirFailed {
-                    path: parent.to_path_buf(),
-                    source: e,
-                })?;
-            }
-        }
-
-        let file = fs::File::create(path).map_err(|e| OutputError::SaveFailed {
-            path: path.to_path_buf(),
-            source: image::ImageError::IoError(e),
-        })?;
-
-        let writer = std::io::BufWriter::with_capacity(128 * 1024, file);
-        Self::new(writer, fps)
+        Self::new(open_buffered_stream_file(path)?, fps)
     }
 }
 

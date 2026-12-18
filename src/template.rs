@@ -659,42 +659,13 @@ pub fn draw_template_matches_in_place(rgba: &mut RgbaImage, matches: &[TemplateM
 
     // High-contrast electric purple/violet color for template match bounding box
     let box_color = Rgba([224, 64, 251, 255]);
-    let border_thickness = 2u32;
 
     for m in matches {
         let x0 = m.x.min(img_w);
         let y0 = m.y.min(img_h);
-        let x1 = m.x.saturating_add(m.width).min(img_w);
-        let y1 = m.y.saturating_add(m.height).min(img_h);
-
-        if x0 < x1 && y0 < y1 {
-            let top_end = y0.saturating_add(border_thickness).min(y1);
-            let bottom_start = y1.saturating_sub(border_thickness).max(top_end);
-            let left_end = x0.saturating_add(border_thickness).min(x1);
-            let right_start = x1.saturating_sub(border_thickness).max(left_end);
-
-            // Top border
-            for py in y0..top_end {
-                for px in x0..x1 {
-                    rgba.put_pixel(px, py, box_color);
-                }
-            }
-            // Bottom border
-            for py in bottom_start..y1 {
-                for px in x0..x1 {
-                    rgba.put_pixel(px, py, box_color);
-                }
-            }
-            // Left and right borders (between top and bottom strips)
-            for py in top_end..bottom_start {
-                for px in x0..left_end {
-                    rgba.put_pixel(px, py, box_color);
-                }
-                for px in right_start..x1 {
-                    rgba.put_pixel(px, py, box_color);
-                }
-            }
-        }
+        crate::transform::draw_rect_border_in_place(
+            rgba, m.x, m.y, m.width, m.height, 2, box_color,
+        );
 
         // Draw confidence badge at top-left of the match box
         let pct = (m.confidence * 100.0).round() as u32;

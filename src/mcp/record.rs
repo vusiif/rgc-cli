@@ -98,68 +98,7 @@ impl std::io::Seek for RecordWriter {
 fn create_unique_record_temp_file(
     parent: &std::path::Path,
 ) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
-    static TEMP_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let pid = std::process::id();
-    for _ in 0..64 {
-        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let temp_name = format!(".tmp_rec_{pid}_{seq}_{nanos}.tmp");
-        let temp_path = parent.join(temp_name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-        {
-            Ok(file) => return Ok((temp_path, file)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "Failed to allocate a unique temporary recording file after 64 attempts",
-    ))
-}
-
-fn commit_temp_file_with_policy(
-    temp_path: &std::path::Path,
-    dest_path: &std::path::Path,
-    allow_overwrite: bool,
-) -> std::io::Result<()> {
-    if !allow_overwrite {
-        match std::fs::hard_link(temp_path, dest_path) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(temp_path);
-                return Ok(());
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(e);
-            }
-            Err(_) => {
-                let mut dest_file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(dest_path)?;
-                let mut src_file = std::fs::File::open(temp_path)?;
-                std::io::copy(&mut src_file, &mut dest_file)?;
-                use std::io::Write;
-                dest_file.flush()?;
-                drop(dest_file);
-                drop(src_file);
-                let _ = std::fs::remove_file(temp_path);
-                return Ok(());
-            }
-        }
-    }
-
-    std::fs::rename(temp_path, dest_path).or_else(|_| {
-        std::fs::copy(temp_path, dest_path).map(|_| {
-            let _ = std::fs::remove_file(temp_path);
-        })
-    })
+    output::create_unique_temp_file_io(parent, ".tmp_rec", ".tmp")
 }
 
 fn cleanup_temp_file(path: Option<&std::path::Path>) {
@@ -378,7 +317,9 @@ fn execute_record_tool_inner(
                 )));
             }
 
-            if let Err(e) = commit_temp_file_with_policy(&temp_path, &dest_path, allow_overwrite) {
+            if let Err(e) =
+                output::commit_temp_file_with_policy(&temp_path, &dest_path, allow_overwrite)
+            {
                 cleanup_temp_file(Some(&temp_path));
                 return Err(tool_error(format!(
                     "Failed to commit recorded {label} to '{}': {e}",
@@ -420,7 +361,8 @@ fn execute_record_tool_inner(
                     )));
                 }
 
-                if let Err(e) = commit_temp_file_with_policy(&temp_path, p, allow_overwrite) {
+                if let Err(e) = output::commit_temp_file_with_policy(&temp_path, p, allow_overwrite)
+                {
                     cleanup_temp_file(Some(&temp_path));
                     return Err(tool_error(format!(
                         "Failed to commit recorded {label} to '{}': {e}",

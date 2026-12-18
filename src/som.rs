@@ -245,39 +245,17 @@ pub fn draw_som_overlay_in_place(rgba: &mut image::RgbaImage, elements: &[UiElem
 
     for elem in elements {
         let color = PALETTE[((elem.id.saturating_sub(1)) as usize) % PALETTE.len()];
-        let border_thickness = 2u32;
-
         let x0 = elem.x.min(img_w);
         let y0 = elem.y.min(img_h);
-        let x1 = elem.x.saturating_add(elem.width).min(img_w);
-        let y1 = elem.y.saturating_add(elem.height).min(img_h);
-
-        // Draw 2px rectangular border using 4 non-overlapping edge strips O(w + h)
-        if x0 < x1 && y0 < y1 {
-            let top_end = y0.saturating_add(border_thickness).min(y1);
-            let bottom_start = y1.saturating_sub(border_thickness).max(top_end);
-            let left_end = x0.saturating_add(border_thickness).min(x1);
-            let right_start = x1.saturating_sub(border_thickness).max(left_end);
-
-            for py in y0..top_end {
-                for px in x0..x1 {
-                    rgba.put_pixel(px, py, color);
-                }
-            }
-            for py in bottom_start..y1 {
-                for px in x0..x1 {
-                    rgba.put_pixel(px, py, color);
-                }
-            }
-            for py in top_end..bottom_start {
-                for px in x0..left_end {
-                    rgba.put_pixel(px, py, color);
-                }
-                for px in right_start..x1 {
-                    rgba.put_pixel(px, py, color);
-                }
-            }
-        }
+        crate::transform::draw_rect_border_in_place(
+            rgba,
+            elem.x,
+            elem.y,
+            elem.width,
+            elem.height,
+            2,
+            color,
+        );
 
         // Draw numbered badge at top-left of the box
         let badge_text = format!("{}", elem.id);

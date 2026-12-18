@@ -1,7 +1,7 @@
 use mouse_position::mouse_position::Mouse;
 
 use crate::api::CursorInfo;
-use crate::coords::{platform_screen_coord_space, CoordinateTransform, ScreenCoordSpace};
+use crate::coords::{CoordinateTransform, ScreenCoordSpace};
 
 /// Retrieve the current global OS desktop coordinates of the mouse cursor.
 /// Returns `None` if the platform or environment cannot query the cursor position.
@@ -51,33 +51,21 @@ pub fn resolve_cursor_on_canvas_in_space(
     })
 }
 
-/// Project global cursor position onto a captured canvas given monitor/window origin,
-/// DPI scale factor, and crop offsets, using the current platform's native OS screen coordinate space.
-pub fn resolve_cursor_on_canvas(
-    cursor_global: Option<(i32, i32)>,
-    origin: (i32, i32),
-    scale_factor: f32,
-    crop_offset: (u32, u32),
-    canvas_size: (u32, u32),
-) -> Option<CursorInfo> {
-    resolve_cursor_on_canvas_in_space(
-        cursor_global,
-        origin,
-        scale_factor,
-        crop_offset,
-        canvas_size,
-        platform_screen_coord_space(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coords::platform_screen_coord_space;
 
     #[test]
     fn test_resolve_cursor_on_canvas_inside() {
-        let resolved =
-            resolve_cursor_on_canvas(Some((500, 300)), (100, 100), 1.0, (0, 0), (1920, 1080));
+        let resolved = resolve_cursor_on_canvas_in_space(
+            Some((500, 300)),
+            (100, 100),
+            1.0,
+            (0, 0),
+            (1920, 1080),
+            platform_screen_coord_space(),
+        );
         assert_eq!(
             resolved,
             Some(CursorInfo {
@@ -146,8 +134,14 @@ mod tests {
 
     #[test]
     fn test_resolve_cursor_on_canvas_outside() {
-        let resolved =
-            resolve_cursor_on_canvas(Some((50, 50)), (100, 100), 1.0, (0, 0), (800, 600));
+        let resolved = resolve_cursor_on_canvas_in_space(
+            Some((50, 50)),
+            (100, 100),
+            1.0,
+            (0, 0),
+            (800, 600),
+            platform_screen_coord_space(),
+        );
         assert_eq!(
             resolved,
             Some(CursorInfo {
@@ -165,7 +159,14 @@ mod tests {
     #[test]
     fn test_resolve_cursor_none() {
         assert_eq!(
-            resolve_cursor_on_canvas(None, (0, 0), 1.0, (0, 0), (100, 100)),
+            resolve_cursor_on_canvas_in_space(
+                None,
+                (0, 0),
+                1.0,
+                (0, 0),
+                (100, 100),
+                platform_screen_coord_space(),
+            ),
             None
         );
     }

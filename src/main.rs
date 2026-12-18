@@ -31,14 +31,11 @@ use std::fs;
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const MAX_RECORDING_FRAMES: u32 = 900;
 const MAX_RECORDING_BYTES: u64 = 100 * 1024 * 1024;
-
-static RECORDING_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Safely open and decode an image from disk with decompression-bomb protection limits.
 fn open_bounded_image(path: &Path) -> Result<DynamicImage, String> {
@@ -165,41 +162,15 @@ fn create_recording_temp_file(dest_path: &Path) -> Result<(PathBuf, fs::File), A
         })?;
     }
 
-    for _ in 0..100 {
-        let seq = RECORDING_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let temp_path = parent.join(format!(
-            ".tmp_rgc_rec_{}_{}_{}.tmp",
-            std::process::id(),
-            ts,
-            seq
-        ));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-        {
-            Ok(file) => return Ok((temp_path, file)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(ApiError::new(
-                    ErrorCode::SaveFailed,
-                    format!(
-                        "Failed to create temporary recording file '{}': {e}",
-                        temp_path.display()
-                    ),
-                ));
-            }
-        }
-    }
-
-    Err(ApiError::new(
-        ErrorCode::SaveFailed,
-        "Failed to allocate a unique temporary recording file after 100 attempts",
-    ))
+    output::create_unique_temp_file_io(parent, ".tmp_rgc_rec", ".tmp").map_err(|e| {
+        ApiError::new(
+            ErrorCode::SaveFailed,
+            format!(
+                "Failed to create temporary recording file in '{}': {e}",
+                parent.display()
+            ),
+        )
+    })
 }
 
 fn main() -> ExitCode {

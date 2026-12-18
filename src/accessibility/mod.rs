@@ -162,7 +162,7 @@ pub fn containment_ratio(inner: (i32, i32, u32, u32), outer: (i32, i32, u32, u32
 }
 
 /// Check if two `(x, y, width, height)` rectangles have a non-empty intersection.
-fn rects_intersect_screen(a: (i32, i32, u32, u32), b: (i32, i32, u32, u32)) -> bool {
+pub(crate) fn rects_intersect(a: (i32, i32, u32, u32), b: (i32, i32, u32, u32)) -> bool {
     let (ax, ay, aw, ah) = a;
     let (bx, by, bw, bh) = b;
     if aw == 0 || ah == 0 || bw == 0 || bh == 0 {
@@ -233,7 +233,7 @@ pub fn filter_redacted_a11y_nodes(
             let bounds = node.bounds();
             !screen_redactions
                 .iter()
-                .any(|&red| rects_intersect_screen(bounds, red))
+                .any(|&red| rects_intersect(bounds, red))
         })
         .collect()
 }
@@ -422,7 +422,7 @@ pub(crate) fn query_xcap_fallback_nodes(
 
             // Filter by screen capture area if bounded before reading title/app metadata
             if let Some((sx, sy, sw, sh)) = screen_bounds {
-                if calculate_rect_iou((x, y, width, height), (sx, sy, sw, sh)) <= 0.0 {
+                if !rects_intersect((x, y, width, height), (sx, sy, sw, sh)) {
                     continue;
                 }
             }

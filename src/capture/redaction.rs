@@ -2,8 +2,9 @@ use log::{debug, warn};
 use xcap::Window;
 
 use crate::capture::types::CaptureError;
-use crate::capture::window::{parse_window_id, platform_window_coord_space, WindowCoordSpace};
+use crate::capture::window::parse_window_id;
 use crate::cli::{CoordMode, MaskEffect, MaskRegion, MaskWindow};
+use crate::coords::{platform_screen_coord_space, ScreenCoordSpace};
 
 /// Internal abstraction over `xcap::Window` so multi-window redaction logic can be unit-tested
 /// headlessly without OS window handles.
@@ -240,9 +241,43 @@ fn build_redactions_generic<W: RedactableWindow>(
             }
         };
 
-        let mask_scale = match platform_window_coord_space() {
-            WindowCoordSpace::Physical => 1.0,
-            WindowCoordSpace::Logical => scale_factor,
+        let mask_scale = match platform_screen_coord_space() {
+            ScreenCoordSpace::Physical => 1.0,
+            ScreenCoordSpace::Logical => scale_factor,
+        };
+
+        let query_prop = |res: Result<i32, String>,
+                          query: &str,
+                          prop_label: &str|
+         -> Result<Option<i32>, CaptureError> {
+            match res {
+                Ok(v) => Ok(Some(v)),
+                Err(e) if !allow_missing_window => Err(CaptureError::MaskWindowResolutionFailed {
+                    query: query.to_string(),
+                    reason: format!("Failed to query window {prop_label}: {e}"),
+                }),
+                Err(e) => {
+                    warn!("Failed to query window {prop_label} for '{query}': {e}");
+                    Ok(None)
+                }
+            }
+        };
+
+        let query_dim = |res: Result<u32, String>,
+                         query: &str,
+                         prop_label: &str|
+         -> Result<Option<u32>, CaptureError> {
+            match res {
+                Ok(v) => Ok(Some(v)),
+                Err(e) if !allow_missing_window => Err(CaptureError::MaskWindowResolutionFailed {
+                    query: query.to_string(),
+                    reason: format!("Failed to query window {prop_label}: {e}"),
+                }),
+                Err(e) => {
+                    warn!("Failed to query window {prop_label} for '{query}': {e}");
+                    Ok(None)
+                }
+            }
         };
 
         for wm in window_masks {
@@ -284,70 +319,17 @@ fn build_redactions_generic<W: RedactableWindow>(
                     Ok(false) => {}
                 }
 
-                let win_x = match target_win.win_x() {
-                    Ok(x) => x,
-                    Err(e) => {
-                        if !allow_missing_window {
-                            return Err(CaptureError::MaskWindowResolutionFailed {
-                                query: wm.query.clone(),
-                                reason: format!("Failed to query window X coordinate: {e}"),
-                            });
-                        } else {
-                            warn!(
-                                "Failed to query window X coordinate for '{}': {e}",
-                                wm.query
-                            );
-                            continue;
-                        }
-                    }
+                let Some(win_x) = query_prop(target_win.win_x(), &wm.query, "X coordinate")? else {
+                    continue;
                 };
-
-                let win_y = match target_win.win_y() {
-                    Ok(y) => y,
-                    Err(e) => {
-                        if !allow_missing_window {
-                            return Err(CaptureError::MaskWindowResolutionFailed {
-                                query: wm.query.clone(),
-                                reason: format!("Failed to query window Y coordinate: {e}"),
-                            });
-                        } else {
-                            warn!(
-                                "Failed to query window Y coordinate for '{}': {e}",
-                                wm.query
-                            );
-                            continue;
-                        }
-                    }
+                let Some(win_y) = query_prop(target_win.win_y(), &wm.query, "Y coordinate")? else {
+                    continue;
                 };
-
-                let win_w = match target_win.win_width() {
-                    Ok(w) => w,
-                    Err(e) => {
-                        if !allow_missing_window {
-                            return Err(CaptureError::MaskWindowResolutionFailed {
-                                query: wm.query.clone(),
-                                reason: format!("Failed to query window width: {e}"),
-                            });
-                        } else {
-                            warn!("Failed to query window width for '{}': {e}", wm.query);
-                            continue;
-                        }
-                    }
+                let Some(win_w) = query_dim(target_win.win_width(), &wm.query, "width")? else {
+                    continue;
                 };
-
-                let win_h = match target_win.win_height() {
-                    Ok(h) => h,
-                    Err(e) => {
-                        if !allow_missing_window {
-                            return Err(CaptureError::MaskWindowResolutionFailed {
-                                query: wm.query.clone(),
-                                reason: format!("Failed to query window height: {e}"),
-                            });
-                        } else {
-                            warn!("Failed to query window height for '{}': {e}", wm.query);
-                            continue;
-                        }
-                    }
+                let Some(win_h) = query_dim(target_win.win_height(), &wm.query, "height")? else {
+                    continue;
                 };
 
                 if let Some((x, y, w, h)) = resolve_window_mask_bounds(

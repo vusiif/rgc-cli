@@ -107,6 +107,49 @@ pub fn wait_for_window_selector_capture(
     .map(Into::into)
 }
 
+fn wait_for_visual_condition<E>(
+    capture_fn: &mut dyn FnMut() -> Result<UnifiedCaptured, E>,
+    diff_threshold: u8,
+    stable_duration: Option<Duration>,
+    timeout: Duration,
+    interval: Duration,
+) -> Result<(UnifiedCaptured, bool), E> {
+    let mut baseline = capture_fn()?;
+    let start_time = Instant::now();
+    let poll_interval = interval.max(Duration::from_millis(10));
+    let mut last_change_time = Instant::now();
+
+    while start_time.elapsed() < timeout {
+        std::thread::sleep(poll_interval);
+        let next_captured = capture_fn()?;
+        let diff = crate::transform::calculate_image_diff(
+            &next_captured.image,
+            &baseline.image,
+            diff_threshold,
+        );
+        let significant_change =
+            diff.changed && (diff.changed_pixels >= 50 || diff.changed_percent >= 0.05);
+
+        match stable_duration {
+            None => {
+                if significant_change {
+                    return Ok((next_captured, true));
+                }
+            }
+            Some(required_stable) => {
+                if significant_change {
+                    last_change_time = Instant::now();
+                } else if last_change_time.elapsed() >= required_stable {
+                    return Ok((next_captured, true));
+                }
+            }
+        }
+        baseline = next_captured;
+    }
+
+    Ok((baseline, false))
+}
+
 /// Wait for a visual change between successive capture frames or until timeout.
 ///
 /// Returns the latest captured frame and whether a significant visual change was detected.
@@ -119,28 +162,7 @@ pub fn wait_for_visual_change<F, E>(
 where
     F: FnMut() -> Result<UnifiedCaptured, E>,
 {
-    let mut baseline = capture_fn()?;
-    let start_time = Instant::now();
-    let poll_interval = interval.max(Duration::from_millis(10));
-    let mut detected_change = false;
-
-    while start_time.elapsed() < timeout {
-        std::thread::sleep(poll_interval);
-        let next_captured = capture_fn()?;
-        let diff = crate::transform::calculate_image_diff(
-            &next_captured.image,
-            &baseline.image,
-            diff_threshold,
-        );
-        if diff.changed && (diff.changed_pixels >= 50 || diff.changed_percent >= 0.05) {
-            baseline = next_captured;
-            detected_change = true;
-            break;
-        }
-        baseline = next_captured;
-    }
-
-    Ok((baseline, detected_change))
+    wait_for_visual_condition(&mut capture_fn, diff_threshold, None, timeout, interval)
 }
 
 /// Wait until successive capture frames remain visually stable (no significant changes)
@@ -157,28 +179,13 @@ pub fn wait_for_visual_stability<F, E>(
 where
     F: FnMut() -> Result<UnifiedCaptured, E>,
 {
-    let mut baseline = capture_fn()?;
-    let start_time = Instant::now();
-    let poll_interval = interval.max(Duration::from_millis(10));
-    let mut last_change_time = Instant::now();
-
-    while start_time.elapsed() < timeout {
-        std::thread::sleep(poll_interval);
-        let next_captured = capture_fn()?;
-        let diff = crate::transform::calculate_image_diff(
-            &next_captured.image,
-            &baseline.image,
-            diff_threshold,
-        );
-        if diff.changed && (diff.changed_pixels >= 50 || diff.changed_percent >= 0.05) {
-            last_change_time = Instant::now();
-        } else if last_change_time.elapsed() >= stable_duration {
-            return Ok((next_captured, true));
-        }
-        baseline = next_captured;
-    }
-
-    Ok((baseline, false))
+    wait_for_visual_condition(
+        &mut capture_fn,
+        diff_threshold,
+        Some(stable_duration),
+        timeout,
+        interval,
+    )
 }
 
 #[cfg(test)]

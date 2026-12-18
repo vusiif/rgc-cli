@@ -266,6 +266,41 @@ pub fn parse_template_max_matches(s: &str) -> Result<usize, String> {
     about = "Cross-platform screen capture CLI utility written in Rust",
     long_about = "Fast, lightweight, and cross-platform screen capture utility supporting multi-monitor selection, high-DPI scaling, clipboard export, and stdout streaming.",
     group(
+        ArgGroup::new("standalone_mode")
+            .args([
+                "doctor",
+                "mcp",
+                "stdio",
+                "list_monitors",
+                "list_windows",
+                "completions",
+                "benchmark",
+            ])
+    ),
+    group(
+        ArgGroup::new("capture_common_opts")
+            .args([
+                "monitor", "window", "hwnd", "pid", "process", "exact", "require_unique",
+                "active_window", "client_only", "no_fallback", "capture_timeout_ms",
+                "all_monitors", "region", "around_cursor", "output", "output_file", "output_dir",
+                "clipboard", "delay", "coords", "scale", "max_dimension", "quality",
+                "png_compression", "open", "mask", "mask_window", "exclude_window", "grid",
+                "diff_with", "diff_threshold", "crop_changed", "highlight_diff", "tile_diff",
+                "tile_size", "timestamp", "tag", "wait_change", "wait_stable", "wait_window",
+                "wait_template", "wait_timeout", "wait_interval", "click_at", "drag",
+                "verify_click", "verify_radius", "verify_timeout", "verify_threshold",
+            ])
+            .multiple(true)
+    ),
+    group(
+        ArgGroup::new("capture_media_opts")
+            .args([
+                "cursor", "highlight_cursor", "record", "fps", "som", "som_threshold",
+                "som_max_elements", "accessibility", "find_template",
+            ])
+            .multiple(true)
+    ),
+    group(
         ArgGroup::new("window_target")
             .args(["window", "hwnd", "pid", "process", "active_window"])
             .multiple(true)
@@ -280,16 +315,7 @@ pub struct Cli {
     /// Run diagnostic environment check and inspect capture capabilities
     #[arg(
         long = "doctor",
-        conflicts_with_all = [
-            "mcp", "list_monitors", "list_windows", "completions", "benchmark", "monitor", "window", "hwnd", "pid", "process", "exact", "require_unique", "include_noise", "active_window", "client_only", "no_fallback", "capture_timeout_ms", "all_monitors", "region", "around_cursor", "output",
-            "output_file", "output_dir", "clipboard", "delay", "coords",
-            "scale", "max_dimension", "quality", "png_compression", "open", "mask", "mask_window", "exclude_window",
-            "grid", "diff_with", "diff_threshold", "crop_changed", "highlight_diff", "tile_diff", "tile_size",
-            "timestamp", "tag", "wait_change", "wait_stable", "wait_window", "wait_template", "wait_timeout", "wait_interval",
-            "cursor", "highlight_cursor", "record", "fps",
-            "som", "som_threshold", "som_max_elements", "accessibility", "find_template",
-            "click_at", "drag", "verify_click", "verify_radius", "verify_timeout", "verify_threshold"
-        ]
+        conflicts_with_all = ["capture_common_opts", "capture_media_opts", "include_noise"]
     )]
     pub doctor: bool,
 
@@ -297,14 +323,7 @@ pub struct Cli {
     #[arg(
         long = "mcp",
         conflicts_with_all = [
-            "doctor", "stdio", "list_monitors", "list_windows", "completions", "benchmark", "monitor", "window", "hwnd", "pid", "process", "exact", "require_unique", "include_noise", "active_window", "client_only", "no_fallback", "capture_timeout_ms", "all_monitors", "region", "around_cursor", "output",
-            "output_file", "output_dir", "clipboard", "delay", "format",
-            "coords", "json", "base64", "scale", "max_dimension", "quality", "png_compression", "open", "mask", "mask_window", "exclude_window",
-            "grid", "diff_with", "diff_threshold", "crop_changed", "highlight_diff", "tile_diff", "tile_size",
-            "timestamp", "tag", "wait_change", "wait_stable", "wait_window", "wait_template", "wait_timeout", "wait_interval",
-            "cursor", "highlight_cursor", "record", "fps",
-            "som", "som_threshold", "som_max_elements", "accessibility", "find_template",
-            "click_at", "drag", "verify_click", "verify_radius", "verify_timeout", "verify_threshold"
+            "capture_common_opts", "capture_media_opts", "include_noise", "format", "json", "base64"
         ]
     )]
     pub mcp: bool,
@@ -313,14 +332,7 @@ pub struct Cli {
     #[arg(
         long = "stdio",
         conflicts_with_all = [
-            "doctor", "mcp", "list_monitors", "list_windows", "completions", "benchmark", "monitor", "window", "hwnd", "pid", "process", "exact", "require_unique", "include_noise", "active_window", "client_only", "no_fallback", "capture_timeout_ms", "all_monitors", "region", "around_cursor", "output",
-            "output_file", "output_dir", "clipboard", "delay", "format",
-            "coords", "json", "base64", "scale", "max_dimension", "quality", "png_compression", "open", "mask", "mask_window", "exclude_window",
-            "grid", "diff_with", "diff_threshold", "crop_changed", "highlight_diff", "tile_diff", "tile_size",
-            "timestamp", "tag", "wait_change", "wait_stable", "wait_window", "wait_template", "wait_timeout", "wait_interval",
-            "cursor", "highlight_cursor", "record", "fps",
-            "som", "som_threshold", "som_max_elements", "accessibility", "find_template",
-            "click_at", "drag", "verify_click", "verify_radius", "verify_timeout", "verify_threshold", "watch"
+            "capture_common_opts", "capture_media_opts", "include_noise", "format", "json", "base64", "watch"
         ]
     )]
     pub stdio: bool,
@@ -329,29 +341,12 @@ pub struct Cli {
     #[arg(
         short = 'l',
         long = "list-monitors",
-        conflicts_with_all = [
-            "doctor", "mcp", "list_windows", "completions", "benchmark", "monitor", "window", "hwnd", "pid", "process", "exact", "require_unique", "include_noise", "active_window", "client_only", "no_fallback", "capture_timeout_ms", "all_monitors", "region", "around_cursor", "output",
-            "output_file", "output_dir", "clipboard", "delay", "coords",
-            "scale", "max_dimension", "quality", "png_compression", "open", "mask", "mask_window", "exclude_window",
-            "grid", "diff_with", "diff_threshold", "crop_changed", "highlight_diff", "tile_diff", "tile_size",
-            "timestamp", "tag", "wait_change", "wait_stable", "wait_window", "wait_template", "wait_timeout", "wait_interval",
-            "click_at", "drag", "verify_click", "verify_radius", "verify_timeout", "verify_threshold"
-        ]
+        conflicts_with_all = ["capture_common_opts", "include_noise"]
     )]
     pub list_monitors: bool,
 
     /// List all active application windows and exit
-    #[arg(
-        long = "list-windows",
-        conflicts_with_all = [
-            "doctor", "mcp", "list_monitors", "completions", "benchmark", "monitor", "window", "hwnd", "pid", "process", "exact", "require_unique", "active_window", "client_only", "no_fallback", "capture_timeout_ms", "all_monitors", "region", "around_cursor", "output",
-            "output_file", "output_dir", "clipboard", "delay", "coords",
-            "scale", "max_dimension", "quality", "png_compression", "open", "mask", "mask_window", "exclude_window",
-            "grid", "diff_with", "diff_threshold", "crop_changed", "highlight_diff", "tile_diff", "tile_size",
-            "timestamp", "tag", "wait_change", "wait_stable", "wait_window", "wait_template", "wait_timeout", "wait_interval",
-            "click_at", "drag", "verify_click", "verify_radius", "verify_timeout", "verify_threshold"
-        ]
-    )]
+    #[arg(long = "list-windows", conflicts_with = "capture_common_opts")]
     pub list_windows: bool,
 
     /// Generate shell completion script to stdout (bash, zsh, fish, powershell, elvish)
@@ -359,14 +354,7 @@ pub struct Cli {
         long = "completions",
         value_name = "SHELL",
         value_enum,
-        conflicts_with_all = [
-            "doctor", "mcp", "list_monitors", "list_windows", "benchmark", "monitor", "window", "hwnd", "pid", "process", "exact", "require_unique", "include_noise", "active_window", "client_only", "no_fallback", "capture_timeout_ms", "all_monitors", "region", "around_cursor", "output",
-            "output_file", "output_dir", "clipboard", "delay", "coords",
-            "scale", "max_dimension", "quality", "png_compression", "format", "json", "open", "mask", "mask_window", "exclude_window",
-            "grid", "diff_with", "diff_threshold", "crop_changed", "highlight_diff", "tile_diff", "tile_size",
-            "timestamp", "tag", "wait_change", "wait_stable", "wait_window", "wait_template", "wait_timeout", "wait_interval",
-            "click_at", "drag", "verify_click", "verify_radius", "verify_timeout", "verify_threshold"
-        ]
+        conflicts_with_all = ["capture_common_opts", "include_noise", "format", "json"]
     )]
     pub completions: Option<clap_complete::Shell>,
 
@@ -807,17 +795,12 @@ pub struct Cli {
         value_name = "RUNS",
         num_args = 0..=1,
         default_missing_value = "5",
-        conflicts_with_all = [
-            "record", "completions", "doctor", "mcp", "list_monitors", "list_windows", "watch"
-        ]
+        conflicts_with_all = ["record", "watch"]
     )]
     pub benchmark: Option<u32>,
 
     /// Open captured screenshot file with system default viewer
-    #[arg(
-        long = "open",
-        conflicts_with_all = ["doctor", "mcp", "list_monitors", "list_windows", "completions"]
-    )]
+    #[arg(long = "open")]
     pub open: bool,
 
     /// Enable verbose / debug logging
