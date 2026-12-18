@@ -485,9 +485,7 @@ fn window_selection_prefers_non_minimized_app_window() {
 // Live desktop regression tests (run via `--ignored --nocapture`)
 // ============================================================================
 
-#[test]
-#[ignore = "requires an active interactive desktop session; run with: cargo test --test live_window_capture -- --ignored --nocapture"]
-fn live_list_windows_json_returns_valid_windows() {
+fn list_live_windows_json() -> (Vec<WindowEntry>, u128) {
     let start = Instant::now();
     let output = Command::new(rgc_bin())
         .args(["--list-windows", "--json"])
@@ -513,6 +511,14 @@ fn live_list_windows_json_returns_valid_windows() {
             .expect("missing 'data' array in --list-windows --json"),
     )
     .expect("failed to deserialize WindowEntry list");
+
+    (windows, elapsed_ms)
+}
+
+#[test]
+#[ignore = "requires an active interactive desktop session; run with: cargo test --test live_window_capture -- --ignored --nocapture"]
+fn live_list_windows_json_returns_valid_windows() {
+    let (windows, elapsed_ms) = list_live_windows_json();
 
     println!(
         "[live_list_windows] enumerated {} windows in {} ms",
@@ -560,28 +566,7 @@ fn live_list_windows_json_returns_valid_windows() {
 #[ignore = "requires an active interactive desktop session; run with: cargo test --test live_window_capture -- --ignored --nocapture"]
 fn live_single_window_capture_regression() {
     // 1. Enumerate desktop windows via compiled rgc-cli binary.
-    let list_output = Command::new(rgc_bin())
-        .args(["--list-windows", "--json"])
-        .output()
-        .expect("failed to run rgc-cli --list-windows --json");
-
-    assert!(
-        list_output.status.success(),
-        "--list-windows --json failed with {:?}\nstderr: {}",
-        list_output.status.code(),
-        String::from_utf8_lossy(&list_output.stderr)
-    );
-
-    let list_envelope = parse_json_stdout(&list_output.stdout, "--list-windows --json");
-    assert_eq!(list_envelope.get("ok").and_then(Value::as_bool), Some(true));
-
-    let windows: Vec<WindowEntry> = serde_json::from_value(
-        list_envelope
-            .get("data")
-            .cloned()
-            .expect("missing 'data' in --list-windows --json"),
-    )
-    .expect("failed to deserialize window list");
+    let (windows, _) = list_live_windows_json();
 
     let override_query = std::env::var("RGC_LIVE_TEST_WINDOW").ok();
     let target = select_live_target_window(&windows, override_query.as_deref()).unwrap_or_else(

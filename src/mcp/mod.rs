@@ -458,6 +458,32 @@ pub fn run_mcp_server() -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    fn assert_tool_call_error(tool: &str, arguments: serde_json::Value, expected_any: &[&str]) {
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments }
+        })
+        .to_string();
+        let resp = handle_mcp_message(&req).expect("response expected");
+        assert!(
+            resp.contains(r#""isError":true"#),
+            "expected isError:true for {tool}({arguments}), got: {resp}"
+        );
+        assert!(
+            expected_any.iter().any(|needle| resp.contains(needle)),
+            "expected any of {expected_any:?} for {tool}({arguments}), got: {resp}"
+        );
+    }
+
+    fn make_tiny_png_data_uri() -> String {
+        let img = image::RgbaImage::new(4, 4);
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        format!("data:image/png;base64,{}", base64_encode(&buf.into_inner()))
+    }
+
     #[test]
     fn test_handle_mcp_initialize() {
         let req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#;
@@ -484,19 +510,142 @@ mod tests {
     }
 
     #[test]
-    fn test_handle_mcp_tool_call_invalid_region() {
-        let req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"capture_screen","arguments":{"region":"bad_region"}}}"#;
-        let resp = handle_mcp_message(req).expect("response expected");
-        assert!(resp.contains(r#""isError":true"#));
-        assert!(resp.contains("Invalid region"));
-    }
-
-    #[test]
-    fn test_handle_mcp_tool_call_no_output_or_base64() {
-        let req = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"capture_screen","arguments":{"returnBase64":false}}}"#;
-        let resp = handle_mcp_message(req).expect("response expected");
-        assert!(resp.contains(r#""isError":true"#));
-        assert!(resp.contains("Invalid capture request"));
+    fn test_handle_mcp_tool_call_validation_errors() {
+        assert_tool_call_error(
+            "non_existent_tool",
+            serde_json::json!({}),
+            &["Unknown tool name"],
+        );
+        assert_tool_call_error(
+            "capture_screen",
+            serde_json::json!({ "region": "bad_region" }),
+            &["Invalid region"],
+        );
+        assert_tool_call_error(
+            "capture_screen",
+            serde_json::json!({ "returnBase64": false }),
+            &["Invalid capture request"],
+        );
+        assert_tool_call_error(
+            "capture_screen",
+            serde_json::json!({ "monitor": "not_a_number" }),
+            &["Invalid monitor index"],
+        );
+        assert_tool_call_error(
+            "capture_screen",
+            serde_json::json!({ "scale": 1.5 }),
+            &["Invalid scale"],
+        );
+        assert_tool_call_error(
+            "capture_screen",
+            serde_json::json!({ "quality": 0 }),
+            &["Invalid quality"],
+        );
+        assert_tool_call_error(
+            "capture_screen",
+            serde_json::json!({ "maxDimension": 0 }),
+            &["Invalid maxDimension"],
+        );
+        assert_tool_call_error(
+            "capture_screen",
+            serde_json::json!({ "maxDimension": 20000 }),
+            &["Invalid maxDimension"],
+        );
+        assert_tool_call_error(
+            "capture_screen",
+            serde_json::json!({ "window": "nonexistent_title_xyz_12345" }),
+            &["Window capture failed", "No window found"],
+        );
+        assert_tool_call_error(
+            "capture_screen",
+            serde_json::json!({ "window": "nonexistent_client_only_win", "clientOnly": true }),
+            &["Window capture failed", "No window found"],
+        );
+        assert_tool_call_error(
+            "capture_screen",
+            serde_json::json!({ "redactions": ["invalid_region_str"] }),
+            &["Invalid redaction"],
+        );
+        assert_tool_call_error(
+            "capture_screen",
+            serde_json::json!({ "redactions": [{ "effect": "blur" }] }),
+            &["missing 'region' field"],
+        );
+        assert_tool_call_error(
+            "capture_screen",
+            serde_json::json!({ "maskWindows": ["   "] }),
+            &["Invalid maskWindows entry"],
+        );
+        assert_tool_call_error(
+            "capture_screen",
+            serde_json::json!({ "diffWith": "non_existent_file_path_123456.png" }),
+            &["Failed to open diff reference image"],
+        );
+        assert_tool_call_error(
+            "capture_screen",
+            serde_json::json!({ "format": "png", "outputPath": "mismatch.jpg" }),
+            &["Invalid format/outputPath combination"],
+        );
+        assert_tool_call_error(
+            "capture_screen",
+            serde_json::json!({ "diffThreshold": 257 }),
+            &["Invalid diffThreshold"],
+        );
+        assert_tool_call_error(
+            "capture_screen",
+            serde_json::json!({ "templateMaxMatches": 101 }),
+            &["Invalid templateMaxMatches"],
+        );
+        assert_tool_call_error(
+            "capture_screen",
+            serde_json::json!({ "waitTimeoutMs": 99999 }),
+            &["Invalid waitTimeoutMs"],
+        );
+        assert_tool_call_error(
+            "capture_screen",
+            serde_json::json!({ "aroundCursor": "not_a_number" }),
+            &["Invalid aroundCursor"],
+        );
+        assert_tool_call_error(
+            "capture_screen",
+            serde_json::json!({ "aroundCursor": 5 }),
+            &["Invalid aroundCursor"],
+        );
+        assert_tool_call_error(
+            "verify_action",
+            serde_json::json!({}),
+            &["Missing or invalid 'x' coordinate parameter"],
+        );
+        assert_tool_call_error(
+            "capture_session",
+            serde_json::json!({ "scale": 2.5 }),
+            &["Invalid scale"],
+        );
+        assert_tool_call_error(
+            "capture_session",
+            serde_json::json!({ "maxDimension": 0 }),
+            &["Invalid maxDimension"],
+        );
+        assert_tool_call_error(
+            "capture_session",
+            serde_json::json!({ "window": "nonexistent_session_win_9999" }),
+            &["Session capture failed", "No window found"],
+        );
+        assert_tool_call_error(
+            "find_template",
+            serde_json::json!({}),
+            &["Missing or empty required parameter 'template'"],
+        );
+        assert_tool_call_error(
+            "find_template",
+            serde_json::json!({ "template": "data:image/png;base64,invalid!@#$" }),
+            &["Invalid base64 in 'template'"],
+        );
+        assert_tool_call_error(
+            "record_screen",
+            serde_json::json!({ "durationSecs": 1.0, "outputPath": "output.mp4" }),
+            &["Invalid outputPath"],
+        );
     }
 
     #[test]
@@ -513,48 +662,6 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_windows"}}"#;
         let resp = handle_mcp_message(req).expect("response expected");
         assert!(resp.contains(r#""id":6"#));
-    }
-
-    #[test]
-    fn test_handle_mcp_tool_call_unknown() {
-        let req = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"non_existent_tool"}}"#;
-        let resp = handle_mcp_message(req).expect("response expected");
-        assert!(resp.contains(r#""isError":true"#));
-        assert!(resp.contains("Unknown tool name"));
-    }
-
-    #[test]
-    fn test_handle_mcp_tool_call_invalid_monitor() {
-        let req = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"capture_screen","arguments":{"monitor":"not_a_number"}}}"#;
-        let resp = handle_mcp_message(req).expect("response expected");
-        assert!(resp.contains(r#""isError":true"#));
-        assert!(resp.contains("Invalid monitor index"));
-    }
-
-    #[test]
-    fn test_handle_mcp_tool_call_invalid_scale_quality() {
-        let req1 = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"capture_screen","arguments":{"scale":1.5}}}"#;
-        let resp1 = handle_mcp_message(req1).expect("response expected");
-        assert!(resp1.contains(r#""isError":true"#));
-        assert!(resp1.contains("Invalid scale"));
-
-        let req2 = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"capture_screen","arguments":{"quality":0}}}"#;
-        let resp2 = handle_mcp_message(req2).expect("response expected");
-        assert!(resp2.contains(r#""isError":true"#));
-        assert!(resp2.contains("Invalid quality"));
-
-        let req3 = r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"capture_screen","arguments":{"maxDimension":0}}}"#;
-        let resp3 = handle_mcp_message(req3).expect("response expected");
-        assert!(resp3.contains(r#""isError":true"#));
-        assert!(resp3.contains("Invalid maxDimension"));
-    }
-
-    #[test]
-    fn test_handle_mcp_tool_call_capture_window_nonexistent() {
-        let req = r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"capture_screen","arguments":{"window":"nonexistent_title_xyz_12345"}}}"#;
-        let resp = handle_mcp_message(req).expect("response expected");
-        assert!(resp.contains(r#""isError":true"#));
-        assert!(resp.contains("Window capture failed") || resp.contains("No window found"));
     }
 
     #[test]
@@ -643,35 +750,6 @@ mod tests {
         let req = r#"{"jsonrpc":"2.0","id":36,"method":"resources/read","params":{"uri":"screen://all"}}"#;
         let resp = handle_mcp_message(req).expect("response expected");
         assert!(resp.contains(r#""id":36"#));
-    }
-
-    #[test]
-    fn test_handle_mcp_tool_call_invalid_redaction() {
-        let req = r#"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"capture_screen","arguments":{"redactions":["invalid_region_str"]}}}"#;
-        let resp = handle_mcp_message(req).expect("response expected");
-        assert!(resp.contains(r#""isError":true"#));
-        assert!(resp.contains("Invalid redaction"));
-
-        let req_obj = r#"{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"capture_screen","arguments":{"redactions":[{"effect":"blur"}]}}}"#;
-        let resp_obj = handle_mcp_message(req_obj).expect("response expected");
-        assert!(resp_obj.contains(r#""isError":true"#));
-        assert!(resp_obj.contains("missing 'region' field"));
-    }
-
-    #[test]
-    fn test_handle_mcp_tool_call_invalid_mask_windows() {
-        let req = r#"{"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"name":"capture_screen","arguments":{"maskWindows":["   "]}}}"#;
-        let resp = handle_mcp_message(req).expect("response expected");
-        assert!(resp.contains(r#""isError":true"#));
-        assert!(resp.contains("Invalid maskWindows entry"));
-    }
-
-    #[test]
-    fn test_handle_mcp_tool_call_invalid_diff_with() {
-        let req = r#"{"jsonrpc":"2.0","id":37,"method":"tools/call","params":{"name":"capture_screen","arguments":{"diffWith":"non_existent_file_path_123456.png"}}}"#;
-        let resp = handle_mcp_message(req).expect("response expected");
-        assert!(resp.contains(r#""isError":true"#));
-        assert!(resp.contains("Failed to open diff reference image"));
     }
 
     #[test]
@@ -773,14 +851,6 @@ mod tests {
     }
 
     #[test]
-    fn test_handle_mcp_tool_call_verify_action_missing_coords() {
-        let req = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"verify_action","arguments":{}}}"#;
-        let res = handle_mcp_message(req).unwrap();
-        assert!(res.contains(r#""isError":true"#));
-        assert!(res.contains("Missing or invalid 'x' coordinate parameter"));
-    }
-
-    #[test]
     fn test_validate_mcp_output_path_security() {
         use crate::mcp::tools::validate_mcp_output_path;
 
@@ -838,67 +908,6 @@ mod tests {
             .contains("outside allowed directories"));
 
         std::env::remove_var("RGC_ALLOWED_OUTPUT_DIRS");
-    }
-
-    #[test]
-    fn test_handle_mcp_tool_call_excessive_max_dimension() {
-        let req = r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"capture_screen","arguments":{"maxDimension":20000}}}"#;
-        let resp = handle_mcp_message(req).expect("response expected");
-        assert!(resp.contains(r#""isError":true"#));
-        assert!(resp.contains("Invalid maxDimension"));
-    }
-
-    #[test]
-    fn test_handle_mcp_tool_call_capture_session_invalid_params() {
-        // Invalid scale
-        let req1 = r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"capture_session","arguments":{"scale":2.5}}}"#;
-        let resp1 = handle_mcp_message(req1).expect("response expected");
-        assert!(resp1.contains(r#""isError":true"#));
-        assert!(resp1.contains("Invalid scale"));
-
-        // Invalid max dimension
-        let req2 = r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"capture_session","arguments":{"maxDimension":0}}}"#;
-        let resp2 = handle_mcp_message(req2).expect("response expected");
-        assert!(resp2.contains(r#""isError":true"#));
-        assert!(resp2.contains("Invalid maxDimension"));
-
-        // Nonexistent window
-        let req3 = r#"{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"capture_session","arguments":{"window":"nonexistent_session_win_9999"}}}"#;
-        let resp3 = handle_mcp_message(req3).expect("response expected");
-        assert!(resp3.contains(r#""isError":true"#));
-        assert!(resp3.contains("Session capture failed") || resp3.contains("No window found"));
-    }
-
-    #[test]
-    fn test_handle_mcp_tool_call_find_template_missing_template() {
-        let req = r#"{"jsonrpc":"2.0","id":60,"method":"tools/call","params":{"name":"find_template","arguments":{}}}"#;
-        let resp = handle_mcp_message(req).expect("response expected");
-        assert!(resp.contains(r#""isError":true"#));
-        assert!(resp.contains("Missing or empty required parameter 'template'"));
-    }
-
-    #[test]
-    fn test_handle_mcp_tool_call_find_template_invalid_base64() {
-        let req = r#"{"jsonrpc":"2.0","id":61,"method":"tools/call","params":{"name":"find_template","arguments":{"template":"data:image/png;base64,invalid!@#$"}}}"#;
-        let resp = handle_mcp_message(req).expect("response expected");
-        assert!(resp.contains(r#""isError":true"#));
-        assert!(resp.contains("Invalid base64 in 'template'"));
-    }
-
-    #[test]
-    fn test_handle_mcp_record_screen_invalid_output_path_ext() {
-        let req = r#"{"jsonrpc":"2.0","id":70,"method":"tools/call","params":{"name":"record_screen","arguments":{"durationSecs":1.0,"outputPath":"output.mp4"}}}"#;
-        let resp = handle_mcp_message(req).expect("response expected");
-        assert!(resp.contains(r#""isError":true"#));
-        assert!(resp.contains("Invalid outputPath"));
-    }
-
-    #[test]
-    fn test_handle_mcp_capture_screen_client_only_nonexistent_window() {
-        let req = r#"{"jsonrpc":"2.0","id":71,"method":"tools/call","params":{"name":"capture_screen","arguments":{"window":"nonexistent_client_only_win","clientOnly":true}}}"#;
-        let resp = handle_mcp_message(req).expect("response expected");
-        assert!(resp.contains(r#""isError":true"#));
-        assert!(resp.contains("Window capture failed") || resp.contains("No window found"));
     }
 
     #[test]
@@ -993,10 +1002,7 @@ mod tests {
         assert!(res_path.unwrap_err().contains("Failed to open image from"));
 
         // Valid base64 image decoding
-        let img = image::RgbaImage::new(4, 4);
-        let mut buf = std::io::Cursor::new(Vec::new());
-        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
-        let b64 = format!("data:image/png;base64,{}", base64_encode(&buf.into_inner()));
+        let b64 = make_tiny_png_data_uri();
         let loaded =
             load_untrusted_image_input(&b64, "template").expect("valid base64 should decode");
         assert_eq!(loaded.width(), 4);
@@ -1040,88 +1046,22 @@ mod tests {
 
     #[test]
     fn test_find_template_rejects_invalid_region_and_overflowing_bounds() {
-        let img = image::RgbaImage::new(4, 4);
-        let mut buf = std::io::Cursor::new(Vec::new());
-        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
-        let b64 = format!("data:image/png;base64,{}", base64_encode(&buf.into_inner()));
-
-        // Invalid region string must error instead of silently falling back to full screen
-        let req_bad_roi = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 120,
-            "method": "tools/call",
-            "params": {
-                "name": "find_template",
-                "arguments": {
-                    "template": b64,
-                    "region": "not_a_region"
-                }
-            }
-        });
-        let resp_roi = handle_mcp_message(&req_bad_roi.to_string()).unwrap();
-        assert!(resp_roi.contains(r#""isError":true"#));
-        assert!(resp_roi.contains("Invalid region"));
-
-        // maxMatches > 100 must be rejected
-        let req_max = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 121,
-            "method": "tools/call",
-            "params": {
-                "name": "find_template",
-                "arguments": {
-                    "template": "dummy.png",
-                    "maxMatches": 500
-                }
-            }
-        });
-        let resp_max = handle_mcp_message(&req_max.to_string()).unwrap();
-        assert!(resp_max.contains(r#""isError":true"#));
-        assert!(resp_max.contains("Invalid maxMatches"));
-
-        // waitTimeoutMs > 60000 must be rejected
-        let req_to = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 122,
-            "method": "tools/call",
-            "params": {
-                "name": "find_template",
-                "arguments": {
-                    "template": "dummy.png",
-                    "waitTimeoutMs": 120000
-                }
-            }
-        });
-        let resp_to = handle_mcp_message(&req_to.to_string()).unwrap();
-        assert!(resp_to.contains(r#""isError":true"#));
-        assert!(resp_to.contains("Invalid waitTimeoutMs"));
-    }
-
-    #[test]
-    fn test_capture_screen_checked_bounds_and_format_mismatch() {
-        // Explicit format conflicting with outputPath extension must fail
-        let req_fmt = r#"{"jsonrpc":"2.0","id":130,"method":"tools/call","params":{"name":"capture_screen","arguments":{"format":"png","outputPath":"mismatch.jpg"}}}"#;
-        let resp_fmt = handle_mcp_message(req_fmt).unwrap();
-        assert!(resp_fmt.contains(r#""isError":true"#));
-        assert!(resp_fmt.contains("Invalid format/outputPath combination"));
-
-        // Overflowing diffThreshold (257 must not truncate to 1)
-        let req_diff = r#"{"jsonrpc":"2.0","id":131,"method":"tools/call","params":{"name":"capture_screen","arguments":{"diffThreshold":257}}}"#;
-        let resp_diff = handle_mcp_message(req_diff).unwrap();
-        assert!(resp_diff.contains(r#""isError":true"#));
-        assert!(resp_diff.contains("Invalid diffThreshold"));
-
-        // templateMaxMatches > 100
-        let req_tpl = r#"{"jsonrpc":"2.0","id":132,"method":"tools/call","params":{"name":"capture_screen","arguments":{"templateMaxMatches":101}}}"#;
-        let resp_tpl = handle_mcp_message(req_tpl).unwrap();
-        assert!(resp_tpl.contains(r#""isError":true"#));
-        assert!(resp_tpl.contains("Invalid templateMaxMatches"));
-
-        // waitTimeoutMs > 60000
-        let req_wt = r#"{"jsonrpc":"2.0","id":133,"method":"tools/call","params":{"name":"capture_screen","arguments":{"waitTimeoutMs":99999}}}"#;
-        let resp_wt = handle_mcp_message(req_wt).unwrap();
-        assert!(resp_wt.contains(r#""isError":true"#));
-        assert!(resp_wt.contains("Invalid waitTimeoutMs"));
+        let b64 = make_tiny_png_data_uri();
+        assert_tool_call_error(
+            "find_template",
+            serde_json::json!({ "template": b64, "region": "not_a_region" }),
+            &["Invalid region"],
+        );
+        assert_tool_call_error(
+            "find_template",
+            serde_json::json!({ "template": "dummy.png", "maxMatches": 500 }),
+            &["Invalid maxMatches"],
+        );
+        assert_tool_call_error(
+            "find_template",
+            serde_json::json!({ "template": "dummy.png", "waitTimeoutMs": 120000 }),
+            &["Invalid waitTimeoutMs"],
+        );
     }
 
     #[test]
@@ -1132,21 +1072,6 @@ mod tests {
         assert!(resp.contains("activeWindow"));
         assert!(resp.contains("aroundCursor"));
         assert!(resp.contains("noFallback"));
-    }
-
-    #[test]
-    fn test_mcp_capture_screen_with_active_window_or_around_cursor() {
-        // Invalid aroundCursor type must be rejected explicitly
-        let req = r#"{"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"name":"capture_screen","arguments":{"aroundCursor":"not_a_number"}}}"#;
-        let resp = handle_mcp_message(req).expect("response expected");
-        assert!(resp.contains(r#""isError":true"#));
-        assert!(resp.contains("Invalid aroundCursor"));
-
-        // Out-of-range aroundCursor must be rejected explicitly
-        let req_range = r#"{"jsonrpc":"2.0","id":92,"method":"tools/call","params":{"name":"capture_screen","arguments":{"aroundCursor":5}}}"#;
-        let resp_range = handle_mcp_message(req_range).expect("response expected");
-        assert!(resp_range.contains(r#""isError":true"#));
-        assert!(resp_range.contains("Invalid aroundCursor"));
     }
 
     #[test]

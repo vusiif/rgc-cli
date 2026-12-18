@@ -840,6 +840,18 @@ impl Cli {
 mod tests {
     use super::*;
 
+    fn assert_cli_err(cases: &[&[&str]]) {
+        for args in cases {
+            let mut argv = Vec::with_capacity(args.len() + 1);
+            argv.push("rgc-cli");
+            argv.extend_from_slice(args);
+            assert!(
+                Cli::try_parse_from(&argv).is_err(),
+                "expected CLI parse error for args: {args:?}"
+            );
+        }
+    }
+
     #[test]
     fn test_parse_region_valid() {
         let region = "100,200,800,600".parse::<Region>().unwrap();
@@ -1003,13 +1015,12 @@ mod tests {
             Cli::try_parse_from(["rgc-cli", "--window", "Code", "-o", "out.png"]).unwrap();
         assert_eq!(cli_win_title.window, Some("Code".to_string()));
 
-        // Conflict: --window and --monitor
-        assert!(Cli::try_parse_from(["rgc-cli", "-w", "123", "-m", "0"]).is_err());
-
-        // Conflict: --list-windows and capture options
-        assert!(Cli::try_parse_from(["rgc-cli", "--list-windows", "-o", "out.png"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--list-windows", "-w", "123"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--list-windows", "-l"]).is_err());
+        assert_cli_err(&[
+            &["-w", "123", "-m", "0"],
+            &["--list-windows", "-o", "out.png"],
+            &["--list-windows", "-w", "123"],
+            &["--list-windows", "-l"],
+        ]);
     }
 
     #[test]
@@ -1021,112 +1032,84 @@ mod tests {
         let cli_dim = Cli::try_parse_from(["rgc-cli", "--max-dimension", "1920"]).unwrap();
         assert_eq!(cli_dim.max_dimension, Some(1920));
 
-        // Conflict: --scale and --max-dimension
-        assert!(
-            Cli::try_parse_from(["rgc-cli", "--scale", "0.5", "--max-dimension", "1920"]).is_err()
-        );
-
-        // Invalid scale > 1.0 or <= 0.0
-        assert!(Cli::try_parse_from(["rgc-cli", "--scale", "1.5"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--scale", "0.0"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--scale", "-0.5"]).is_err());
-
-        // Invalid quality > 100 or 0
-        assert!(Cli::try_parse_from(["rgc-cli", "--quality", "101"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--quality", "0"]).is_err());
-
-        // Completions flag parsing and conflicts
         let cli_comp = Cli::try_parse_from(["rgc-cli", "--completions", "bash"]).unwrap();
         assert_eq!(cli_comp.completions, Some(clap_complete::Shell::Bash));
-        assert!(
-            Cli::try_parse_from(["rgc-cli", "--completions", "bash", "-o", "out.png"]).is_err()
-        );
-        assert!(Cli::try_parse_from(["rgc-cli", "--completions", "bash", "--doctor"]).is_err());
 
-        // Open flag parsing
         let cli_open = Cli::try_parse_from(["rgc-cli", "--open"]).unwrap();
         assert!(cli_open.open);
-        assert!(Cli::try_parse_from(["rgc-cli", "--open", "--doctor"]).is_err());
+
+        assert_cli_err(&[
+            &["--scale", "0.5", "--max-dimension", "1920"],
+            &["--scale", "1.5"],
+            &["--scale", "0.0"],
+            &["--scale", "-0.5"],
+            &["--quality", "101"],
+            &["--quality", "0"],
+            &["--completions", "bash", "-o", "out.png"],
+            &["--completions", "bash", "--doctor"],
+            &["--open", "--doctor"],
+        ]);
     }
 
     #[test]
     fn test_mask_effect_parsing() {
-        assert_eq!(
-            "transparent".parse::<MaskEffect>().unwrap(),
-            MaskEffect::Transparent
-        );
-        assert_eq!(
-            "clear".parse::<MaskEffect>().unwrap(),
-            MaskEffect::Transparent
-        );
-        assert_eq!(
-            "alpha".parse::<MaskEffect>().unwrap(),
-            MaskEffect::Transparent
-        );
-        assert_eq!(
-            "blackout".parse::<MaskEffect>().unwrap(),
-            MaskEffect::Blackout
-        );
-        assert_eq!("black".parse::<MaskEffect>().unwrap(), MaskEffect::Blackout);
-        assert_eq!("solid".parse::<MaskEffect>().unwrap(), MaskEffect::Blackout);
-        assert_eq!(
-            "pixelate".parse::<MaskEffect>().unwrap(),
-            MaskEffect::Pixelate
-        );
-        assert_eq!(
-            "mosaic".parse::<MaskEffect>().unwrap(),
-            MaskEffect::Pixelate
-        );
-        assert_eq!("blur".parse::<MaskEffect>().unwrap(), MaskEffect::Blur);
-        assert_eq!("gaussian".parse::<MaskEffect>().unwrap(), MaskEffect::Blur);
+        for (input, expected) in [
+            ("transparent", MaskEffect::Transparent),
+            ("clear", MaskEffect::Transparent),
+            ("alpha", MaskEffect::Transparent),
+            ("blackout", MaskEffect::Blackout),
+            ("black", MaskEffect::Blackout),
+            ("solid", MaskEffect::Blackout),
+            ("pixelate", MaskEffect::Pixelate),
+            ("mosaic", MaskEffect::Pixelate),
+            ("blur", MaskEffect::Blur),
+            ("gaussian", MaskEffect::Blur),
+        ] {
+            assert_eq!(input.parse::<MaskEffect>().unwrap(), expected);
+        }
         assert!("unknown".parse::<MaskEffect>().is_err());
     }
 
     #[test]
     fn test_mask_region_parsing() {
-        let mr1 = "100,200,300,400".parse::<MaskRegion>().unwrap();
-        assert_eq!(mr1.region.x, 100);
-        assert_eq!(mr1.region.y, 200);
-        assert_eq!(mr1.region.width, 300);
-        assert_eq!(mr1.region.height, 400);
-        assert_eq!(mr1.effect, MaskEffect::Transparent);
-
-        let mr2 = "50,60,70,80:blur".parse::<MaskRegion>().unwrap();
-        assert_eq!(mr2.region.x, 50);
-        assert_eq!(mr2.region.y, 60);
-        assert_eq!(mr2.region.width, 70);
-        assert_eq!(mr2.region.height, 80);
-        assert_eq!(mr2.effect, MaskEffect::Blur);
-
-        let mr3 = "0,0,10,20:blackout".parse::<MaskRegion>().unwrap();
-        assert_eq!(mr3.effect, MaskEffect::Blackout);
-
-        let mr4 = "0,0,10,20:pixelate".parse::<MaskRegion>().unwrap();
-        assert_eq!(mr4.effect, MaskEffect::Pixelate);
-
-        assert!("invalid,region".parse::<MaskRegion>().is_err());
-        assert!("0,0,0,0".parse::<MaskRegion>().is_err());
-        assert!("0,0,10,20:invalid_effect".parse::<MaskRegion>().is_err());
+        for (input, (x, y, w, h), effect) in [
+            (
+                "100,200,300,400",
+                (100, 200, 300, 400),
+                MaskEffect::Transparent,
+            ),
+            ("50,60,70,80:blur", (50, 60, 70, 80), MaskEffect::Blur),
+            ("0,0,10,20:blackout", (0, 0, 10, 20), MaskEffect::Blackout),
+            ("0,0,10,20:pixelate", (0, 0, 10, 20), MaskEffect::Pixelate),
+        ] {
+            let mr = input.parse::<MaskRegion>().unwrap();
+            assert_eq!(
+                (mr.region.x, mr.region.y, mr.region.width, mr.region.height),
+                (x, y, w, h)
+            );
+            assert_eq!(mr.effect, effect);
+        }
+        for bad in ["invalid,region", "0,0,0,0", "0,0,10,20:invalid_effect"] {
+            assert!(bad.parse::<MaskRegion>().is_err());
+        }
     }
 
     #[test]
     fn test_mask_window_parsing() {
-        let mw1 = "1Password".parse::<MaskWindow>().unwrap();
-        assert_eq!(mw1.query, "1Password");
-        assert_eq!(mw1.effect, MaskEffect::Transparent);
-
-        let mw2 = "1Password:blur".parse::<MaskWindow>().unwrap();
-        assert_eq!(mw2.query, "1Password");
-        assert_eq!(mw2.effect, MaskEffect::Blur);
-
-        let mw3 = "Terminal: Cat:blackout".parse::<MaskWindow>().unwrap();
-        assert_eq!(mw3.query, "Terminal: Cat");
-        assert_eq!(mw3.effect, MaskEffect::Blackout);
-
-        let mw4 = "Video: Animals".parse::<MaskWindow>().unwrap();
-        assert_eq!(mw4.query, "Video: Animals");
-        assert_eq!(mw4.effect, MaskEffect::Transparent);
-
+        for (input, query, effect) in [
+            ("1Password", "1Password", MaskEffect::Transparent),
+            ("1Password:blur", "1Password", MaskEffect::Blur),
+            (
+                "Terminal: Cat:blackout",
+                "Terminal: Cat",
+                MaskEffect::Blackout,
+            ),
+            ("Video: Animals", "Video: Animals", MaskEffect::Transparent),
+        ] {
+            let mw = input.parse::<MaskWindow>().unwrap();
+            assert_eq!(mw.query, query);
+            assert_eq!(mw.effect, effect);
+        }
         assert!("".parse::<MaskWindow>().is_err());
         assert!("   ".parse::<MaskWindow>().is_err());
     }
@@ -1231,17 +1214,14 @@ mod tests {
         let cli_short = Cli::try_parse_from(["rgc-cli", "-a", "-o", "pano.png"]).unwrap();
         assert!(cli_short.all_monitors);
 
-        // Conflict: --all-monitors and --monitor
-        assert!(Cli::try_parse_from(["rgc-cli", "-a", "-m", "0"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--all-monitors", "--monitor", "1"]).is_err());
-
-        // Conflict: --all-monitors and --window
-        assert!(Cli::try_parse_from(["rgc-cli", "-a", "-w", "Code"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--all-monitors", "--window", "123"]).is_err());
-
-        // Conflict: --all-monitors and --doctor / --list-monitors
-        assert!(Cli::try_parse_from(["rgc-cli", "-a", "--doctor"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "-a", "-l"]).is_err());
+        assert_cli_err(&[
+            &["-a", "-m", "0"],
+            &["--all-monitors", "--monitor", "1"],
+            &["-a", "-w", "Code"],
+            &["--all-monitors", "--window", "123"],
+            &["-a", "--doctor"],
+            &["-a", "-l"],
+        ]);
     }
 
     #[test]
@@ -1384,18 +1364,10 @@ mod tests {
         assert_eq!(parse_record_duration("5").unwrap(), 5.0);
         assert_eq!(parse_record_duration("2.5").unwrap(), 2.5);
 
-        // Disallow negative, zero, NaN, inf, and over 3600
-        assert!(parse_record_duration("0").is_err());
-        assert!(parse_record_duration("-1").is_err());
-        assert!(parse_record_duration("nan").is_err());
-        assert!(parse_record_duration("inf").is_err());
-        assert!(parse_record_duration("-inf").is_err());
-        assert!(parse_record_duration("3601").is_err());
-
-        // CLI conflict with diff-with
-        assert!(
-            Cli::try_parse_from(["rgc-cli", "--record", "5", "--diff-with", "ref.png"]).is_err()
-        );
+        for bad in ["0", "-1", "nan", "inf", "-inf", "3601"] {
+            assert!(parse_record_duration(bad).is_err());
+        }
+        assert_cli_err(&[&["--record", "5", "--diff-with", "ref.png"]]);
     }
 
     #[test]
@@ -1469,37 +1441,37 @@ mod tests {
         let cli_alias = Cli::try_parse_from(["rgc-cli", "--active"]).unwrap();
         assert!(cli_alias.active_window);
 
-        // Conflicts with monitor, window, all-monitors, doctor, mcp
-        assert!(Cli::try_parse_from(["rgc-cli", "--active-window", "-m", "0"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--active-window", "-w", "Code"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--active-window", "-a"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--active-window", "--doctor"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--active-window", "--mcp"]).is_err());
-        assert!(
-            Cli::try_parse_from(["rgc-cli", "--active-window", "--wait-window", "Code"]).is_err()
-        );
+        assert_cli_err(&[
+            &["--active-window", "-m", "0"],
+            &["--active-window", "-w", "Code"],
+            &["--active-window", "-a"],
+            &["--active-window", "--doctor"],
+            &["--active-window", "--mcp"],
+            &["--active-window", "--wait-window", "Code"],
+        ]);
     }
 
     #[test]
     fn test_cli_parsing_around_cursor() {
-        // Default missing value: 200
-        let cli_default = Cli::try_parse_from(["rgc-cli", "--around-cursor"]).unwrap();
-        assert_eq!(cli_default.around_cursor, Some(200));
-
-        // Custom radius
-        let cli_custom = Cli::try_parse_from(["rgc-cli", "--around-cursor", "350"]).unwrap();
-        assert_eq!(cli_custom.around_cursor, Some(350));
-
-        // Conflict with --region
-        assert!(Cli::try_parse_from(["rgc-cli", "--around-cursor", "-r", "0,0,100,100"]).is_err());
-
-        // Range validation: < 10 or > 4096 fails
-        assert!(Cli::try_parse_from(["rgc-cli", "--around-cursor", "5"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--around-cursor", "5000"]).is_err());
-
-        // Conflicts with doctor / mcp
-        assert!(Cli::try_parse_from(["rgc-cli", "--around-cursor", "--doctor"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--around-cursor", "--mcp"]).is_err());
+        assert_eq!(
+            Cli::try_parse_from(["rgc-cli", "--around-cursor"])
+                .unwrap()
+                .around_cursor,
+            Some(200)
+        );
+        assert_eq!(
+            Cli::try_parse_from(["rgc-cli", "--around-cursor", "350"])
+                .unwrap()
+                .around_cursor,
+            Some(350)
+        );
+        assert_cli_err(&[
+            &["--around-cursor", "-r", "0,0,100,100"],
+            &["--around-cursor", "5"],
+            &["--around-cursor", "5000"],
+            &["--around-cursor", "--doctor"],
+            &["--around-cursor", "--mcp"],
+        ]);
     }
 
     #[test]
@@ -1561,14 +1533,13 @@ mod tests {
         assert!(cli.json);
         assert!(cli.base64);
 
-        // --base64 requires --json
-        assert!(Cli::try_parse_from(["rgc-cli", "--base64"]).is_err());
-
-        // --base64 conflicts with non-capture modes
-        assert!(Cli::try_parse_from(["rgc-cli", "--json", "--base64", "--doctor"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--json", "--base64", "--list-monitors"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--json", "--base64", "--record", "2"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--json", "--base64", "--watch"]).is_err());
+        assert_cli_err(&[
+            &["--base64"],
+            &["--json", "--base64", "--doctor"],
+            &["--json", "--base64", "--list-monitors"],
+            &["--json", "--base64", "--record", "2"],
+            &["--json", "--base64", "--watch"],
+        ]);
     }
 
     #[test]
@@ -1583,12 +1554,13 @@ mod tests {
         assert!(cli_cfg.verbose);
         assert_eq!(cli_cfg.config, Some(PathBuf::from("rgc.toml")));
 
-        // --stdio conflicts with --mcp, --json, --base64, --doctor, --watch
-        assert!(Cli::try_parse_from(["rgc-cli", "--stdio", "--mcp"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--stdio", "--json"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--stdio", "--doctor"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--stdio", "--watch"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--stdio", "-o", "shot.png"]).is_err());
+        assert_cli_err(&[
+            &["--stdio", "--mcp"],
+            &["--stdio", "--json"],
+            &["--stdio", "--doctor"],
+            &["--stdio", "--watch"],
+            &["--stdio", "-o", "shot.png"],
+        ]);
     }
 
     #[test]
@@ -1606,10 +1578,11 @@ mod tests {
             Cli::try_parse_from(["rgc-cli", "--wait-window", "Code", "--no-fallback"]).unwrap();
         assert!(cli_wait.no_fallback);
 
-        // Conflicts with non-capture commands
-        assert!(Cli::try_parse_from(["rgc-cli", "--no-fallback", "--doctor"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--no-fallback", "--mcp"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--no-fallback", "--list-windows"]).is_err());
+        assert_cli_err(&[
+            &["--no-fallback", "--doctor"],
+            &["--no-fallback", "--mcp"],
+            &["--no-fallback", "--list-windows"],
+        ]);
     }
 
     #[test]
@@ -1652,45 +1625,51 @@ mod tests {
         assert!(cli_lw.list_windows);
         assert!(cli_lw.include_noise);
 
-        // --exact and --require-unique require at least one window selector
-        assert!(Cli::try_parse_from(["rgc-cli", "--exact"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--require-unique"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--active-window", "--exact"]).is_err());
-
-        // Window selector flags conflict with monitor / all-monitors / active-window
-        assert!(Cli::try_parse_from(["rgc-cli", "--hwnd", "0x1234", "-m", "0"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--pid", "123", "--all-monitors"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--process", "Code", "--active-window"]).is_err());
-
-        // Invalid HWND or out-of-range capture timeout rejected
-        assert!(Cli::try_parse_from(["rgc-cli", "--hwnd", "not-hex"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--capture-timeout-ms", "50"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--capture-timeout-ms", "70000"]).is_err());
+        assert_cli_err(&[
+            &["--exact"],
+            &["--require-unique"],
+            &["--active-window", "--exact"],
+            &["--hwnd", "0x1234", "-m", "0"],
+            &["--pid", "123", "--all-monitors"],
+            &["--process", "Code", "--active-window"],
+            &["--hwnd", "not-hex"],
+            &["--capture-timeout-ms", "50"],
+            &["--capture-timeout-ms", "70000"],
+        ]);
     }
 
     #[test]
     fn test_cli_tile_size_and_template_max_matches_bounds() {
-        // Valid tile-size boundaries: 1..=1024
-        let cli_min_tile = Cli::try_parse_from(["rgc-cli", "--tile-size", "1"]).unwrap();
-        assert_eq!(cli_min_tile.tile_size, 1);
-        let cli_max_tile = Cli::try_parse_from(["rgc-cli", "--tile-size", "1024"]).unwrap();
-        assert_eq!(cli_max_tile.tile_size, 1024);
-
-        // Out-of-range tile-size rejected (0 and > 1024)
-        assert!(Cli::try_parse_from(["rgc-cli", "--tile-size", "0"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--tile-size", "1025"]).is_err());
-
-        // Valid template-max-matches boundaries: 1..=100
-        let cli_min_matches =
-            Cli::try_parse_from(["rgc-cli", "--template-max-matches", "1"]).unwrap();
-        assert_eq!(cli_min_matches.template_max_matches, 1);
-        let cli_max_matches =
-            Cli::try_parse_from(["rgc-cli", "--template-max-matches", "100"]).unwrap();
-        assert_eq!(cli_max_matches.template_max_matches, 100);
-
-        // Out-of-range template-max-matches rejected (0 and > 100)
-        assert!(Cli::try_parse_from(["rgc-cli", "--template-max-matches", "0"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--template-max-matches", "101"]).is_err());
-        assert!(Cli::try_parse_from(["rgc-cli", "--template-max-matches", "1000000"]).is_err());
+        assert_eq!(
+            Cli::try_parse_from(["rgc-cli", "--tile-size", "1"])
+                .unwrap()
+                .tile_size,
+            1
+        );
+        assert_eq!(
+            Cli::try_parse_from(["rgc-cli", "--tile-size", "1024"])
+                .unwrap()
+                .tile_size,
+            1024
+        );
+        assert_eq!(
+            Cli::try_parse_from(["rgc-cli", "--template-max-matches", "1"])
+                .unwrap()
+                .template_max_matches,
+            1
+        );
+        assert_eq!(
+            Cli::try_parse_from(["rgc-cli", "--template-max-matches", "100"])
+                .unwrap()
+                .template_max_matches,
+            100
+        );
+        assert_cli_err(&[
+            &["--tile-size", "0"],
+            &["--tile-size", "1025"],
+            &["--template-max-matches", "0"],
+            &["--template-max-matches", "101"],
+            &["--template-max-matches", "1000000"],
+        ]);
     }
 }
