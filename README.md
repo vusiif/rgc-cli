@@ -41,7 +41,7 @@ Fast, lightweight, and cross-platform command-line screen capture utility and Mo
 
 ## 📦 Installation & Build
 
-Ensure you have the Rust toolchain installed (MSRV 1.88+):
+Ensure you have the Rust toolchain installed (MSRV 1.89+):
 
 ```bash
 cargo build --release

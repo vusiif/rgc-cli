@@ -41,7 +41,7 @@
 
 ## 📦 安装与编译
 
-确保已安装 Rust 工具链（MSRV 1.88+）：
+确保已安装 Rust 工具链（MSRV 1.89+）：
 
 ```bash
 cargo build --release

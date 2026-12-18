@@ -23,8 +23,10 @@ static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 struct WindowEntry {
     id: u32,
     #[serde(default)]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     hwnd: Option<String>,
     #[serde(default)]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pid: u32,
     title: String,
     #[serde(default)]
