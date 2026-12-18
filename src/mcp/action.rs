@@ -8,159 +8,76 @@ use std::time::Duration;
 use crate::action::{self, ClickMarker};
 use crate::capture;
 use crate::cli::CoordMode;
-use crate::mcp::base64::base64_encode;
-use crate::mcp::tools::capture_error_to_tool_result;
+use crate::mcp::tools::{capture_error_to_tool_result, encode_image_to_tool_content, tool_error};
 use crate::mcp::types::{ToolCallResult, ToolContent, ToolDefinition};
 use crate::mcp::validation::{
-    parse_mcp_capture_timeout_ms, parse_mcp_png_compression, parse_mcp_window_selector,
-    parse_optional_u32_range, parse_optional_u8_range,
+    build_object_schema, insert_output_props, insert_png_compression_prop,
+    insert_target_flag_props, insert_window_selector_props, parse_bool_arg,
+    parse_mcp_capture_target, parse_mcp_output_path, parse_mcp_png_compression,
+    parse_optional_u32_range, parse_optional_u8_range, schema_prop, SchemaProps,
 };
 use crate::output::{self, ImageFormat, OutputDestination};
 
 /// Returns the MCP tool definition for `verify_action`.
 pub fn get_verify_action_tool_definition() -> ToolDefinition {
+    let mut p = SchemaProps::new();
+    p.insert(
+        "x".into(),
+        schema_prop(
+            "integer",
+            "Horizontal target coordinate (X) of the interaction.",
+        ),
+    );
+    p.insert(
+        "y".into(),
+        schema_prop(
+            "integer",
+            "Vertical target coordinate (Y) of the interaction.",
+        ),
+    );
+    p.insert(
+        "radius".into(),
+        schema_prop(
+            "integer",
+            "Search radius in pixels around (x, y) to check for changes (default: 100, 0 for full screen).",
+        ),
+    );
+    p.insert(
+        "timeoutMs".into(),
+        schema_prop(
+            "integer",
+            "Wait duration in milliseconds before sampling follow-up state (default: 500 ms).",
+        ),
+    );
+    p.insert(
+        "threshold".into(),
+        schema_prop(
+            "integer",
+            "Pixel difference threshold (1-255, default: 10).",
+        ),
+    );
+    insert_window_selector_props(&mut p);
+    insert_target_flag_props(&mut p, true, true, true);
+    insert_png_compression_prop(&mut p);
+    p.insert(
+        "cropToRoi".into(),
+        schema_prop(
+            "boolean",
+            "Optional flag to crop the returned annotated image to the ROI bounding box around (x, y).",
+        ),
+    );
+    insert_output_props(&mut p, true);
+
     ToolDefinition {
         name: "verify_action".to_string(),
         description: "Capture screen state before and after an interaction, verifying whether a localized visual UI change occurred within a radius around (x, y). Returns verification status, changed pixel stats, bounding box, and an annotated screenshot with click ripple feedback.".to_string(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "properties": {
-                "x": {
-                    "type": "integer",
-                    "description": "Horizontal target coordinate (X) of the interaction."
-                },
-                "y": {
-                    "type": "integer",
-                    "description": "Vertical target coordinate (Y) of the interaction."
-                },
-                "radius": {
-                    "type": "integer",
-                    "description": "Search radius in pixels around (x, y) to check for changes (default: 100, 0 for full screen)."
-                },
-                "timeoutMs": {
-                    "type": "integer",
-                    "description": "Wait duration in milliseconds before sampling follow-up state (default: 500 ms)."
-                },
-                "threshold": {
-                    "type": "integer",
-                    "description": "Pixel difference threshold (1-255, default: 10)."
-                },
-                "monitor": {
-                    "type": "integer",
-                    "description": "0-indexed monitor index. If omitted and window is omitted, captures primary display."
-                },
-                "window": {
-                    "type": "string",
-                    "description": "Optional window ID, 0x-prefixed hex HWND, or title substring to capture."
-                },
-                "hwnd": {
-                    "description": "Optional explicit window handle / ID (integer or hex/decimal string)."
-                },
-                "pid": {
-                    "type": "integer",
-                    "description": "Optional owning process ID filter for window targeting."
-                },
-                "process": {
-                    "type": "string",
-                    "description": "Optional process / application name filter for window targeting."
-                },
-                "exact": {
-                    "type": "boolean",
-                    "description": "Optional flag requiring exact case-insensitive window title / process matching."
-                },
-                "requireUnique": {
-                    "type": "boolean",
-                    "description": "Optional flag failing with structured AMBIGUOUS_WINDOW_MATCH candidate list if multiple windows match."
-                },
-                "includeNoise": {
-                    "type": "boolean",
-                    "description": "Optional flag to include OS/shell utility noise windows during non-ID window matching."
-                },
-                "clientOnly": {
-                    "type": "boolean",
-                    "description": "Optional flag when capturing a window to trim outer drop shadows and titlebars, returning only the application client/working area."
-                },
-                "noFallback": {
-                    "type": "boolean",
-                    "description": "Optional flag to fail fast instead of falling back to monitor-region cropping if direct window capture fails."
-                },
-                "captureTimeoutMs": {
-                    "type": "integer",
-                    "description": "Optional per-window capture timeout in milliseconds (100-60000, default: 3000)."
-                },
-                "pngCompression": {
-                    "type": "string",
-                    "enum": ["fast", "balanced", "best"],
-                    "description": "Optional PNG compression preset ('fast' default, 'balanced', or 'best')."
-                },
-                "allMonitors": {
-                    "type": "boolean",
-                    "description": "Optional flag to capture multi-monitor desktop panorama."
-                },
-                "activeWindow": {
-                    "type": "boolean",
-                    "description": "Optional flag to automatically capture the currently active window."
-                },
-                "cropToRoi": {
-                    "type": "boolean",
-                    "description": "Optional flag to crop the returned annotated image to the ROI bounding box around (x, y) (drastically reduces image payload and token size for AI agents)."
-                },
-                "outputPath": {
-                    "type": "string",
-                    "description": "Optional file path to save the annotated verification screenshot."
-                },
-                "allowOverwrite": {
-                    "type": "boolean",
-                    "description": "Whether to allow overwriting an existing file at outputPath. Defaults to false."
-                },
-                "returnBase64": {
-                    "type": "boolean",
-                    "description": "Whether to return the annotated screenshot as base64 image data in the response. Defaults to true if outputPath is omitted."
-                }
-            },
-            "required": ["x", "y"],
-            "additionalProperties": false
-        }),
-    }
-}
-
-enum VerifyCaptureErr {
-    Capture(&'static str, capture::CaptureError),
-    Message(String),
-}
-
-impl VerifyCaptureErr {
-    fn into_tool_result(self) -> ToolCallResult {
-        match self {
-            VerifyCaptureErr::Capture(prefix, err) => capture_error_to_tool_result(prefix, err),
-            VerifyCaptureErr::Message(msg) => ToolCallResult {
-                content: vec![ToolContent::Text { text: msg }],
-                is_error: true,
-            },
-        }
+        input_schema: build_object_schema(p, &["x", "y"]),
     }
 }
 
 fn capture_single_target(
-    monitor: Option<usize>,
-    window_selector: Option<&capture::WindowSelector>,
-    win_opts: capture::WindowCaptureOptions,
-    all_monitors: bool,
-    active_window: bool,
-) -> Result<image::DynamicImage, VerifyCaptureErr> {
-    let target = if active_window {
-        capture::CaptureTarget::ActiveWindow { options: win_opts }
-    } else if all_monitors {
-        capture::CaptureTarget::AllMonitors
-    } else if let Some(selector) = window_selector {
-        capture::CaptureTarget::Window {
-            selector: selector.clone(),
-            options: win_opts,
-        }
-    } else {
-        capture::CaptureTarget::Monitor { index: monitor }
-    };
-
+    target: &capture::CaptureTarget,
+) -> Result<image::DynamicImage, ToolCallResult> {
     let err_prefix = match target {
         capture::CaptureTarget::ActiveWindow { .. } => "Active window capture failed",
         capture::CaptureTarget::Window { .. } => "Window capture failed",
@@ -168,8 +85,8 @@ fn capture_single_target(
         capture::CaptureTarget::Monitor { .. } => "Screen capture failed",
     };
 
-    let captured = capture::capture_unified(target, None, CoordMode::Logical)
-        .map_err(|e| VerifyCaptureErr::Capture(err_prefix, e))?;
+    let captured = capture::capture_unified(target.clone(), None, CoordMode::Logical)
+        .map_err(|e| capture_error_to_tool_result(err_prefix, e))?;
 
     let cfg = crate::config::get_active_config();
     let privacy_policy = crate::config::PrivacyPolicy::from_config(&cfg.privacy);
@@ -192,7 +109,7 @@ fn capture_single_target(
         &pipeline_opts,
     )
     .map_err(|e| {
-        VerifyCaptureErr::Message(format!(
+        tool_error(format!(
             "Privacy redaction failed in action verification: {}",
             e.message
         ))
@@ -226,199 +143,47 @@ fn infer_verify_action_output_format(
 
 /// Execute the `verify_action` MCP tool.
 pub fn execute_verify_action_tool(arguments: &serde_json::Value) -> ToolCallResult {
-    let target_x = match parse_required_u32_coord(arguments, "x") {
-        Ok(x) => x,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
+    execute_verify_action_tool_inner(arguments).unwrap_or_else(|err| err)
+}
 
-    let target_y = match parse_required_u32_coord(arguments, "y") {
-        Ok(y) => y,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-
-    let radius = match parse_optional_u32_range(arguments, "radius", 0, 16384) {
-        Ok(r) => r.unwrap_or(100),
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-
-    let timeout_ms = match parse_optional_u32_range(arguments, "timeoutMs", 10, 10_000) {
-        Ok(ms) => u64::from(ms.unwrap_or(500)),
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-
-    let threshold = match parse_optional_u8_range(arguments, "threshold", 1, 255) {
-        Ok(t) => t.unwrap_or(10),
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-
-    let monitor = match parse_optional_u32_range(arguments, "monitor", 0, u32::MAX) {
-        Ok(m) => m.map(|v| v as usize),
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-    let all_monitors = arguments
-        .get("allMonitors")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let window_selector = match parse_mcp_window_selector(arguments) {
-        Ok(sel) => sel,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-    let client_only = arguments
-        .get("clientOnly")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let no_fallback = arguments
-        .get("noFallback")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let capture_timeout_ms = match parse_mcp_capture_timeout_ms(arguments) {
-        Ok(ms) => ms,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-    let png_compression = match parse_mcp_png_compression(arguments) {
-        Ok(p) => p,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-    let win_opts = capture::WindowCaptureOptions {
-        client_only,
-        coords: CoordMode::Logical,
-        no_fallback,
-        capture_timeout_ms,
-        use_window_cache: true,
-    };
-    let crop_to_roi = arguments
-        .get("cropToRoi")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let allow_overwrite = arguments
-        .get("allowOverwrite")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let output_path = match arguments.get("outputPath") {
-        None => None,
-        Some(v) if v.is_null() => None,
-        Some(v) => match v.as_str() {
-            Some(s) => match crate::mcp::tools::validate_mcp_output_path(
-                s,
-                &["png", "jpg", "jpeg", "webp"],
-                allow_overwrite,
-            ) {
-                Ok(pb) => Some(pb),
-                Err(e) => {
-                    return ToolCallResult {
-                        content: vec![ToolContent::Text {
-                            text: format!("Invalid outputPath: {e}"),
-                        }],
-                        is_error: true,
-                    };
-                }
-            },
-            None => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!("Invalid outputPath '{v}': expected a string file path"),
-                    }],
-                    is_error: true,
-                };
-            }
-        },
-    };
+fn execute_verify_action_tool_inner(
+    arguments: &serde_json::Value,
+) -> Result<ToolCallResult, ToolCallResult> {
+    let target_x = parse_required_u32_coord(arguments, "x").map_err(tool_error)?;
+    let target_y = parse_required_u32_coord(arguments, "y").map_err(tool_error)?;
+    let radius = parse_optional_u32_range(arguments, "radius", 0, 16384)
+        .map_err(tool_error)?
+        .unwrap_or(100);
+    let timeout_ms = parse_optional_u32_range(arguments, "timeoutMs", 10, 10_000)
+        .map_err(tool_error)?
+        .map(u64::from)
+        .unwrap_or(500);
+    let threshold = parse_optional_u8_range(arguments, "threshold", 1, 255)
+        .map_err(tool_error)?
+        .unwrap_or(10);
+    let target = parse_mcp_capture_target(arguments, CoordMode::Logical, true, true, true, false)
+        .map_err(tool_error)?;
+    let png_compression = parse_mcp_png_compression(arguments).map_err(tool_error)?;
+    let crop_to_roi = parse_bool_arg(arguments, "cropToRoi", false);
+    let allow_overwrite = parse_bool_arg(arguments, "allowOverwrite", false);
+    let output_path =
+        parse_mcp_output_path(arguments, &["png", "jpg", "jpeg", "webp"], allow_overwrite)
+            .map_err(tool_error)?;
     let output_format = match output_path.as_deref() {
-        Some(p) => match infer_verify_action_output_format(p) {
-            Ok(fmt) => fmt,
-            Err(e) => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!("Invalid outputPath format: {e}"),
-                    }],
-                    is_error: true,
-                };
-            }
-        },
+        Some(p) => infer_verify_action_output_format(p)
+            .map_err(|e| tool_error(format!("Invalid outputPath format: {e}")))?,
         None => ImageFormat::Png,
     };
-    let return_base64 = arguments
-        .get("returnBase64")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(output_path.is_none());
-    let active_window = arguments
-        .get("activeWindow")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let return_base64 = parse_bool_arg(arguments, "returnBase64", output_path.is_none());
 
     // 1. Capture baseline frame
-    let before_img = match capture_single_target(
-        monitor,
-        window_selector.as_ref(),
-        win_opts,
-        all_monitors,
-        active_window,
-    ) {
-        Ok(img) => img,
-        Err(e) => return e.into_tool_result(),
-    };
+    let before_img = capture_single_target(&target)?;
 
     // 2. Wait for UI interaction effect to take place
     sleep(Duration::from_millis(timeout_ms));
 
     // 3. Capture follow-up frame
-    let after_img = match capture_single_target(
-        monitor,
-        window_selector.as_ref(),
-        win_opts,
-        all_monitors,
-        active_window,
-    ) {
-        Ok(img) => img,
-        Err(e) => return e.into_tool_result(),
-    };
+    let after_img = capture_single_target(&target)?;
 
     // 4. Verify action changes around target coordinate
     let verification = action::verify_action_change(
@@ -474,52 +239,34 @@ pub fn execute_verify_action_tool(arguments: &serde_json::Value) -> ToolCallResu
     // 6. Handle output file saving if requested
     if let Some(ref out_p) = output_path {
         let dest = OutputDestination::File(out_p.clone());
-        if let Err(e) = output::save_image_with_policy(
+        output::save_image_with_policy(
             &annotated_img,
             &dest,
             output_format,
             None,
             png_compression,
             allow_overwrite,
-        ) {
-            return ToolCallResult {
-                content: vec![ToolContent::Text {
-                    text: format!(
-                        "Failed to save annotated screenshot to '{}': {e}",
-                        out_p.display()
-                    ),
-                }],
-                is_error: true,
-            };
-        }
+        )
+        .map_err(|e| {
+            tool_error(format!(
+                "Failed to save annotated screenshot to '{}': {e}",
+                out_p.display()
+            ))
+        })?;
     }
 
     let mut content = Vec::new();
 
-    // 7. Embed Base64 image if requested
+    // 7. Embed Base64 image if requested (verify_action returns PNG for inline base64)
     if return_base64 {
-        let bytes = match output::encode_image_bytes_with_options(
+        let (img_content, _) = encode_image_to_tool_content(
             &annotated_img,
             ImageFormat::Png,
             None,
             png_compression,
-        ) {
-            Ok(b) => b,
-            Err(e) => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!("Failed to encode image to PNG: {e}"),
-                    }],
-                    is_error: true,
-                };
-            }
-        };
-
-        let b64 = base64_encode(&bytes);
-        content.push(ToolContent::Image {
-            data: b64,
-            mime_type: "image/png".to_string(),
-        });
+            "Failed to encode image to PNG",
+        )?;
+        content.push(img_content);
     }
 
     // 8. Add structured verification summary
@@ -544,10 +291,10 @@ pub fn execute_verify_action_tool(arguments: &serde_json::Value) -> ToolCallResu
 
     content.push(ToolContent::Text { text: human_text });
 
-    ToolCallResult {
+    Ok(ToolCallResult {
         content,
         is_error: false,
-    }
+    })
 }
 
 #[cfg(test)]

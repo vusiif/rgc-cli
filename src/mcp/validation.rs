@@ -118,6 +118,67 @@ fn resolve_canonical_target_path(abs_path: &Path) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
+fn check_basic_path_safety<'a>(trimmed: &'a str, param_name: &str) -> Result<&'a Path, String> {
+    if trimmed.contains('\0') {
+        return Err(format!(
+            "Path in '{param_name}' contains illegal null bytes"
+        ));
+    }
+
+    reject_unsafe_windows_path(trimmed, param_name)?;
+
+    let p = Path::new(trimmed);
+    for comp in p.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(format!(
+                "Path traversal ('..') is not permitted in '{param_name}': '{trimmed}'"
+            ));
+        }
+    }
+
+    Ok(p)
+}
+
+fn to_absolute_path(p: &Path) -> Result<PathBuf, String> {
+    if p.is_relative() {
+        Ok(std::env::current_dir()
+            .map_err(|e| format!("Failed to resolve current working directory: {e}"))?
+            .join(p))
+    } else {
+        Ok(p.to_path_buf())
+    }
+}
+
+fn verify_within_allowed_dirs(
+    resolved_target: &Path,
+    configured_allowed: &[String],
+    subject: &str,
+    action_desc: &str,
+) -> Result<(), String> {
+    let allowed_dirs: Vec<PathBuf> = configured_allowed
+        .iter()
+        .map(PathBuf::from)
+        .filter_map(|pb| pb.canonicalize().ok())
+        .collect();
+
+    if allowed_dirs.is_empty() {
+        return Err(format!(
+            "Allowed directories configured ({configured_allowed:?}) but none are valid or accessible; refusing {action_desc} for security."
+        ));
+    }
+
+    if !allowed_dirs
+        .iter()
+        .any(|allowed| resolved_target.starts_with(allowed))
+    {
+        return Err(format!(
+            "{subject} is outside allowed directories: {configured_allowed:?}"
+        ));
+    }
+
+    Ok(())
+}
+
 /// Validate an untrusted MCP output file path against extension, traversal, symlink,
 /// allowed directory whitelist, and overwrite policies.
 pub fn validate_mcp_output_path(
@@ -130,13 +191,7 @@ pub fn validate_mcp_output_path(
         return Err("Output path cannot be empty".to_string());
     }
 
-    if trimmed.contains('\0') {
-        return Err("Output path contains illegal null bytes".to_string());
-    }
-
-    reject_unsafe_windows_path(trimmed, "outputPath")?;
-
-    let p = Path::new(trimmed);
+    let p = check_basic_path_safety(trimmed, "outputPath")?;
 
     // Extension check
     let ext = p
@@ -155,38 +210,28 @@ pub fn validate_mcp_output_path(
         ));
     }
 
-    // Path traversal check: components must not escape using ParentDir ("..")
-    for comp in p.components() {
-        if matches!(comp, std::path::Component::ParentDir) {
-            return Err(format!(
-                "Path traversal ('..') is not permitted in outputPath: '{trimmed}'"
-            ));
-        }
-    }
+    let abs_path = to_absolute_path(p)?;
 
-    let abs_path = if p.is_relative() {
-        std::env::current_dir()
-            .map_err(|e| format!("Failed to resolve current working directory: {e}"))?
-            .join(p)
-    } else {
-        p.to_path_buf()
+    let check_target_write_policy = |candidate: &Path| -> Result<(), String> {
+        if let Ok(meta) = std::fs::symlink_metadata(candidate) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to write to symbolic link target '{trimmed}'"
+                ));
+            }
+            if !allow_overwrite {
+                return Err(format!(
+                    "Target file already exists: '{}'. Set allowOverwrite=true to permit overwriting.",
+                    p.display()
+                ));
+            }
+        }
+        Ok(())
     };
 
     // Refuse overwriting or traversing through a symlink at the target path itself
-    if let Ok(meta) = std::fs::symlink_metadata(&abs_path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "Refusing to write to symbolic link target '{}'",
-                trimmed
-            ));
-        }
-        if !allow_overwrite {
-            return Err(format!(
-                "Target file already exists: '{}'. Set allowOverwrite=true to permit overwriting.",
-                p.display()
-            ));
-        }
-    } else if !allow_overwrite && p.exists() {
+    check_target_write_policy(&abs_path)?;
+    if !allow_overwrite && p.exists() {
         return Err(format!(
             "Target file already exists: '{}'. Set allowOverwrite=true to permit overwriting.",
             p.display()
@@ -197,47 +242,17 @@ pub fn validate_mcp_output_path(
     let resolved_target = resolve_canonical_target_path(&abs_path)?;
 
     // Re-check symlink and overwrite constraints on the canonicalized target path
-    if let Ok(meta) = std::fs::symlink_metadata(&resolved_target) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "Refusing to write to symbolic link target '{}'",
-                trimmed
-            ));
-        }
-        if !allow_overwrite {
-            return Err(format!(
-                "Target file already exists: '{}'. Set allowOverwrite=true to permit overwriting.",
-                p.display()
-            ));
-        }
-    }
+    check_target_write_policy(&resolved_target)?;
 
     // Allowed directories check (from active config and RGC_ALLOWED_OUTPUT_DIRS environment variable)
     let configured_allowed = get_configured_allowed_dirs();
-
     if !configured_allowed.is_empty() {
-        let allowed_dirs: Vec<PathBuf> = configured_allowed
-            .iter()
-            .map(PathBuf::from)
-            .filter_map(|pb| pb.canonicalize().ok())
-            .collect();
-
-        if allowed_dirs.is_empty() {
-            return Err(format!(
-                "Allowed output directories configured ({configured_allowed:?}) but none are valid or accessible; refusing file write for security."
-            ));
-        }
-
-        let is_allowed = allowed_dirs
-            .iter()
-            .any(|allowed| resolved_target.starts_with(allowed));
-
-        if !is_allowed {
-            return Err(format!(
-                "Target outputPath '{}' is outside allowed directories: {:?}",
-                trimmed, configured_allowed
-            ));
-        }
+        verify_within_allowed_dirs(
+            &resolved_target,
+            &configured_allowed,
+            &format!("Target outputPath '{trimmed}'"),
+            "file write",
+        )?;
     }
 
     Ok(resolved_target)
@@ -292,52 +307,24 @@ pub fn load_untrusted_image_input(
             .decode()
             .map_err(|e| format!("Failed to decode image from memory in '{param_name}': {e}"))?
     } else {
-        if trimmed.contains('\0') {
-            return Err(format!(
-                "Path in '{param_name}' contains illegal null bytes"
-            ));
-        }
-
-        reject_unsafe_windows_path(trimmed, param_name)?;
-
-        let p = Path::new(trimmed);
-        for comp in p.components() {
-            if matches!(comp, std::path::Component::ParentDir) {
-                return Err(format!(
-                    "Path traversal ('..') is not permitted in '{param_name}': '{trimmed}'"
-                ));
-            }
-        }
+        let p = check_basic_path_safety(trimmed, param_name)?;
 
         let configured_allowed = get_configured_allowed_dirs();
         let read_path = if !configured_allowed.is_empty() {
-            let allowed_dirs: Vec<PathBuf> = configured_allowed
-                .iter()
-                .map(PathBuf::from)
-                .filter_map(|pb| pb.canonicalize().ok())
-                .collect();
+            let abs_path = to_absolute_path(p)?;
 
-            if allowed_dirs.is_empty() {
-                return Err(format!(
-                    "Allowed directories configured ({configured_allowed:?}) but none are valid or accessible; refusing file read in '{param_name}' for security."
-                ));
-            }
-
-            let abs_path = if p.is_relative() {
-                std::env::current_dir()
-                    .map_err(|e| format!("Failed to resolve current working directory: {e}"))?
-                    .join(p)
-            } else {
-                p.to_path_buf()
+            let reject_read_symlink = |candidate: &Path| -> Result<(), String> {
+                if let Ok(meta) = std::fs::symlink_metadata(candidate) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "Refusing to read symbolic link target '{trimmed}' in '{param_name}'"
+                        ));
+                    }
+                }
+                Ok(())
             };
 
-            if let Ok(meta) = std::fs::symlink_metadata(&abs_path) {
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "Refusing to read symbolic link target '{trimmed}' in '{param_name}'"
-                    ));
-                }
-            }
+            reject_read_symlink(&abs_path)?;
 
             let resolved_target = resolve_canonical_target_path(&abs_path).map_err(|_| {
                 format!(
@@ -345,23 +332,13 @@ pub fn load_untrusted_image_input(
                 )
             })?;
 
-            if let Ok(meta) = std::fs::symlink_metadata(&resolved_target) {
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "Refusing to read symbolic link target '{trimmed}' in '{param_name}'"
-                    ));
-                }
-            }
-
-            let is_allowed = allowed_dirs
-                .iter()
-                .any(|allowed| resolved_target.starts_with(allowed));
-
-            if !is_allowed {
-                return Err(format!(
-                    "Target path '{trimmed}' in '{param_name}' is outside allowed directories: {configured_allowed:?}"
-                ));
-            }
+            reject_read_symlink(&resolved_target)?;
+            verify_within_allowed_dirs(
+                &resolved_target,
+                &configured_allowed,
+                &format!("Target path '{trimmed}' in '{param_name}'"),
+                &format!("file read in '{param_name}'"),
+            )?;
 
             resolved_target
         } else {
@@ -651,6 +628,450 @@ pub fn parse_mcp_privacy_policy(arguments: &serde_json::Value) -> Result<Privacy
         &manual_masks,
         request_allow_missing,
     ))
+}
+
+/// Extract an optional boolean parameter from MCP tool arguments with a default value.
+#[inline]
+pub fn parse_bool_arg(arguments: &serde_json::Value, key: &str, default: bool) -> bool {
+    arguments
+        .get(key)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(default)
+}
+
+/// Parse an optional `scale` downscale factor in `[0.01, 1.0]`.
+pub fn parse_mcp_scale(arguments: &serde_json::Value) -> Result<Option<f64>, String> {
+    match arguments.get("scale") {
+        None => Ok(None),
+        Some(v) if v.is_null() => Ok(None),
+        Some(v) => match v.as_f64() {
+            Some(s) if s.is_finite() && (0.01..=1.0).contains(&s) => Ok(Some(s)),
+            _ => Err(format!(
+                "Invalid scale '{v}': expected a positive number between 0.01 and 1.0"
+            )),
+        },
+    }
+}
+
+/// Parse an optional static image format (`png`, `jpeg`/`jpg`, `webp`).
+pub fn parse_mcp_image_format(
+    arguments: &serde_json::Value,
+) -> Result<Option<crate::cli::ImageFormat>, String> {
+    match arguments.get("format") {
+        None => Ok(None),
+        Some(v) if v.is_null() => Ok(None),
+        Some(v) => match v.as_str() {
+            Some("png") => Ok(Some(crate::cli::ImageFormat::Png)),
+            Some("jpeg") | Some("jpg") => Ok(Some(crate::cli::ImageFormat::Jpeg)),
+            Some("webp") => Ok(Some(crate::cli::ImageFormat::Webp)),
+            _ => Err(format!(
+                "Invalid format '{v}': expected 'png', 'jpeg', or 'webp'"
+            )),
+        },
+    }
+}
+
+/// Parse and validate an optional `outputPath` argument against allowed extensions and overwrite policy.
+pub fn parse_mcp_output_path(
+    arguments: &serde_json::Value,
+    allowed_extensions: &[&str],
+    allow_overwrite: bool,
+) -> Result<Option<PathBuf>, String> {
+    match arguments.get("outputPath") {
+        None => Ok(None),
+        Some(v) if v.is_null() => Ok(None),
+        Some(v) => match v.as_str() {
+            Some(s) => validate_mcp_output_path(s, allowed_extensions, allow_overwrite)
+                .map(Some)
+                .map_err(|e| format!("Invalid outputPath: {e}")),
+            None => Err(format!(
+                "Invalid outputPath '{v}': expected a string file path"
+            )),
+        },
+    }
+}
+
+/// Parse an optional `monitor` index argument (accepts non-negative integer or numeric string).
+pub fn parse_mcp_monitor(arguments: &serde_json::Value) -> Result<Option<usize>, String> {
+    match arguments.get("monitor") {
+        None => Ok(None),
+        Some(v) if v.is_null() => Ok(None),
+        Some(v) => {
+            if let Some(raw) = v.as_u64() {
+                usize::try_from(raw)
+                    .map(Some)
+                    .map_err(|_| format!("Invalid monitor index '{raw}': exceeds range"))
+            } else if let Some(s) = v.as_str() {
+                s.trim().parse::<usize>().map(Some).map_err(|_| {
+                    format!("Invalid monitor index '{s}': expected a non-negative integer")
+                })
+            } else {
+                Err(format!(
+                    "Invalid monitor argument '{v}': expected integer index"
+                ))
+            }
+        }
+    }
+}
+
+/// Resolve an MCP [`capture::CaptureTarget`] from common target arguments.
+pub fn parse_mcp_capture_target(
+    arguments: &serde_json::Value,
+    coords: crate::cli::CoordMode,
+    allow_all_monitors: bool,
+    allow_active_window: bool,
+    allow_client_only: bool,
+    reject_conflicts: bool,
+) -> Result<crate::capture::CaptureTarget, String> {
+    let monitor = parse_mcp_monitor(arguments)?;
+    let window_selector = parse_mcp_window_selector(arguments)?;
+    let all_monitors = allow_all_monitors && parse_bool_arg(arguments, "allMonitors", false);
+    let active_window = allow_active_window && parse_bool_arg(arguments, "activeWindow", false);
+    let client_only = allow_client_only && parse_bool_arg(arguments, "clientOnly", false);
+    let no_fallback = parse_bool_arg(arguments, "noFallback", false);
+    let capture_timeout_ms = parse_mcp_capture_timeout_ms(arguments)?;
+
+    if reject_conflicts {
+        let target_count = usize::from(all_monitors)
+            + usize::from(active_window)
+            + usize::from(monitor.is_some())
+            + usize::from(window_selector.is_some());
+        if target_count > 1 {
+            return Err(
+                "Conflicting recording targets: specify at most one of 'allMonitors', 'monitor', or a window selector ('window'/'hwnd'/'pid'/'process')."
+                    .to_string(),
+            );
+        }
+    }
+
+    let win_opts = crate::capture::WindowCaptureOptions {
+        client_only,
+        coords,
+        no_fallback,
+        capture_timeout_ms,
+        use_window_cache: true,
+    };
+
+    Ok(if active_window {
+        crate::capture::CaptureTarget::ActiveWindow { options: win_opts }
+    } else if all_monitors {
+        crate::capture::CaptureTarget::AllMonitors
+    } else if let Some(selector) = window_selector {
+        crate::capture::CaptureTarget::Window {
+            selector,
+            options: win_opts,
+        }
+    } else {
+        crate::capture::CaptureTarget::Monitor { index: monitor }
+    })
+}
+
+pub type SchemaProps = serde_json::Map<String, serde_json::Value>;
+
+pub fn schema_prop(ty: &str, description: &str) -> serde_json::Value {
+    let mut obj = serde_json::Map::with_capacity(2);
+    obj.insert(
+        "type".to_string(),
+        serde_json::Value::String(ty.to_string()),
+    );
+    obj.insert(
+        "description".to_string(),
+        serde_json::Value::String(description.to_string()),
+    );
+    serde_json::Value::Object(obj)
+}
+
+pub fn schema_any(description: &str) -> serde_json::Value {
+    let mut obj = serde_json::Map::with_capacity(1);
+    obj.insert(
+        "description".to_string(),
+        serde_json::Value::String(description.to_string()),
+    );
+    serde_json::Value::Object(obj)
+}
+
+pub fn schema_enum(values: &[&str], description: &str) -> serde_json::Value {
+    let mut obj = serde_json::Map::with_capacity(3);
+    obj.insert(
+        "type".to_string(),
+        serde_json::Value::String("string".to_string()),
+    );
+    obj.insert(
+        "enum".to_string(),
+        serde_json::Value::Array(
+            values
+                .iter()
+                .map(|v| serde_json::Value::String((*v).to_string()))
+                .collect(),
+        ),
+    );
+    obj.insert(
+        "description".to_string(),
+        serde_json::Value::String(description.to_string()),
+    );
+    serde_json::Value::Object(obj)
+}
+
+pub fn schema_string_array(description: &str) -> serde_json::Value {
+    let mut items = serde_json::Map::with_capacity(1);
+    items.insert(
+        "type".to_string(),
+        serde_json::Value::String("string".to_string()),
+    );
+    let mut obj = serde_json::Map::with_capacity(3);
+    obj.insert(
+        "type".to_string(),
+        serde_json::Value::String("array".to_string()),
+    );
+    obj.insert("items".to_string(), serde_json::Value::Object(items));
+    obj.insert(
+        "description".to_string(),
+        serde_json::Value::String(description.to_string()),
+    );
+    serde_json::Value::Object(obj)
+}
+
+pub fn build_object_schema(props: SchemaProps, required: &[&str]) -> serde_json::Value {
+    let mut root = serde_json::Map::with_capacity(4);
+    root.insert(
+        "type".to_string(),
+        serde_json::Value::String("object".to_string()),
+    );
+    root.insert("properties".to_string(), serde_json::Value::Object(props));
+    if !required.is_empty() {
+        root.insert(
+            "required".to_string(),
+            serde_json::Value::Array(
+                required
+                    .iter()
+                    .map(|r| serde_json::Value::String((*r).to_string()))
+                    .collect(),
+            ),
+        );
+    }
+    root.insert(
+        "additionalProperties".to_string(),
+        serde_json::Value::Bool(false),
+    );
+    serde_json::Value::Object(root)
+}
+
+pub fn insert_window_selector_props(props: &mut SchemaProps) {
+    props.insert(
+        "monitor".to_string(),
+        schema_prop(
+            "integer",
+            "0-indexed monitor index. Captures primary display if omitted.",
+        ),
+    );
+    props.insert(
+        "window".to_string(),
+        schema_prop(
+            "string",
+            "Optional window ID (e.g. '1234'), 0x-prefixed hex HWND (e.g. '0x000B0CAC'), or window title/app name.",
+        ),
+    );
+    props.insert(
+        "hwnd".to_string(),
+        schema_any("Optional explicit window handle / ID (integer or '0x...'/decimal string)."),
+    );
+    props.insert(
+        "pid".to_string(),
+        schema_prop(
+            "integer",
+            "Optional owning process ID (PID) filter for window targeting.",
+        ),
+    );
+    props.insert(
+        "process".to_string(),
+        schema_prop(
+            "string",
+            "Optional process / application name filter (case-insensitive, optional .exe suffix).",
+        ),
+    );
+    props.insert(
+        "exact".to_string(),
+        schema_prop(
+            "boolean",
+            "Optional flag requiring exact case-insensitive window title / process matching.",
+        ),
+    );
+    props.insert(
+        "requireUnique".to_string(),
+        schema_prop(
+            "boolean",
+            "Optional flag failing with structured AMBIGUOUS_WINDOW_MATCH candidate list JSON if multiple windows match.",
+        ),
+    );
+    props.insert(
+        "includeNoise".to_string(),
+        schema_prop(
+            "boolean",
+            "Optional flag to include OS/shell utility noise windows during non-ID window matching. Defaults to false.",
+        ),
+    );
+    props.insert(
+        "noFallback".to_string(),
+        schema_prop(
+            "boolean",
+            "Optional flag to fail fast instead of falling back to monitor-region cropping when direct window capture fails.",
+        ),
+    );
+    props.insert(
+        "captureTimeoutMs".to_string(),
+        schema_prop(
+            "integer",
+            "Optional per-window capture timeout in milliseconds (100-60000, default: 3000).",
+        ),
+    );
+}
+
+pub fn insert_target_flag_props(
+    props: &mut SchemaProps,
+    all_monitors: bool,
+    active_window: bool,
+    client_only: bool,
+) {
+    if active_window {
+        props.insert(
+            "activeWindow".to_string(),
+            schema_prop(
+                "boolean",
+                "Optional flag to automatically capture the currently active/focused desktop window.",
+            ),
+        );
+    }
+    if client_only {
+        props.insert(
+            "clientOnly".to_string(),
+            schema_prop(
+                "boolean",
+                "Optional flag when capturing a window or activeWindow to trim outer drop shadows and titlebars.",
+            ),
+        );
+    }
+    if all_monitors {
+        props.insert(
+            "allMonitors".to_string(),
+            schema_prop(
+                "boolean",
+                "Optional flag to capture all connected displays stitched into a unified virtual desktop panorama.",
+            ),
+        );
+    }
+}
+
+pub fn insert_png_compression_prop(props: &mut SchemaProps) {
+    props.insert(
+        "pngCompression".to_string(),
+        schema_enum(
+            &["fast", "balanced", "best"],
+            "Optional PNG compression preset ('fast' default, 'balanced', or 'best').",
+        ),
+    );
+}
+
+pub fn insert_resize_props(props: &mut SchemaProps) {
+    props.insert(
+        "scale".to_string(),
+        schema_prop(
+            "number",
+            "Optional downscale factor between 0.01 and 1.0 (e.g. 0.5 for half resolution).",
+        ),
+    );
+    props.insert(
+        "maxDimension".to_string(),
+        schema_prop(
+            "integer",
+            "Optional maximum width or height in pixels (preserves aspect ratio).",
+        ),
+    );
+}
+
+pub fn insert_cursor_props(props: &mut SchemaProps) {
+    props.insert(
+        "cursor".to_string(),
+        schema_prop(
+            "boolean",
+            "Optional flag to capture and render mouse cursor.",
+        ),
+    );
+    props.insert(
+        "highlightCursor".to_string(),
+        schema_prop(
+            "boolean",
+            "Optional flag to highlight mouse cursor with a vivid amber focus ring.",
+        ),
+    );
+}
+
+pub fn insert_output_props(props: &mut SchemaProps, include_return_base64: bool) {
+    props.insert(
+        "outputPath".to_string(),
+        schema_prop("string", "Optional file path to write output to disk."),
+    );
+    props.insert(
+        "allowOverwrite".to_string(),
+        schema_prop(
+            "boolean",
+            "Whether to allow overwriting an existing file at outputPath. Defaults to false.",
+        ),
+    );
+    if include_return_base64 {
+        props.insert(
+            "returnBase64".to_string(),
+            schema_prop(
+                "boolean",
+                "Whether to return base64 data in the response. Defaults to true if outputPath is omitted.",
+            ),
+        );
+    }
+}
+
+pub fn insert_privacy_props(props: &mut SchemaProps, allow_object_redactions: bool) {
+    let redactions_schema = if allow_object_redactions {
+        serde_json::json!({
+            "type": "array",
+            "description": "Optional list of regions to redact for privacy ('x,y,w,h[:effect]' or {region, effect}).",
+            "items": {
+                "oneOf": [
+                    { "type": "string" },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "region": { "type": "string" },
+                            "effect": { "type": "string", "enum": ["transparent", "blackout", "pixelate", "blur"] }
+                        },
+                        "required": ["region"]
+                    }
+                ]
+            }
+        })
+    } else {
+        schema_string_array(
+            "Optional privacy redaction regions: 'x,y,w,h[:effect]' (transparent, blackout, pixelate, blur).",
+        )
+    };
+    props.insert("redactions".to_string(), redactions_schema);
+    props.insert(
+        "maskWindows".to_string(),
+        schema_string_array(
+            "Optional list of window titles or IDs to redact: 'ID|TITLE[:effect]'.",
+        ),
+    );
+    props.insert(
+        "excludeWindows".to_string(),
+        schema_string_array(
+            "Optional list of window titles or patterns to exclude and blackout completely.",
+        ),
+    );
+    props.insert(
+        "allowMissingMask".to_string(),
+        schema_prop(
+            "boolean",
+            "Optional flag to permit capture if a configured or requested mask window is not found.",
+        ),
+    );
 }
 
 #[cfg(test)]

@@ -217,108 +217,49 @@ pub fn handle_mcp_message(line: &str) -> Option<String> {
             };
             serde_json::to_string(&res).ok()
         }
-        "resources/read" => {
-            let uri = req.params.get("uri").and_then(|v| v.as_str());
-            let uri = match uri {
-                Some(u) => u,
-                None => {
-                    let err = JsonRpcErrorResponse {
-                        jsonrpc: "2.0",
-                        id,
-                        error: JsonRpcError {
-                            code: -32602,
-                            message: "Missing 'uri' parameter in resources/read request"
-                                .to_string(),
-                            data: None,
-                        },
-                    };
-                    return serde_json::to_string(&err).ok();
+        "resources/read" | "resources/subscribe" | "resources/unsubscribe" => {
+            let Some(uri) = req.params.get("uri").and_then(|v| v.as_str()) else {
+                let err = JsonRpcErrorResponse {
+                    jsonrpc: "2.0",
+                    id,
+                    error: JsonRpcError {
+                        code: -32602,
+                        message: format!("Missing 'uri' parameter in {} request", req.method),
+                        data: None,
+                    },
+                };
+                return serde_json::to_string(&err).ok();
+            };
+
+            let outcome: Result<serde_json::Value, JsonRpcError> = match req.method.as_str() {
+                "resources/read" => read_resource(uri).and_then(|r| {
+                    serde_json::to_value(r).map_err(|e| JsonRpcError {
+                        code: -32000,
+                        message: format!("Failed to serialize resource result: {e}"),
+                        data: None,
+                    })
+                }),
+                "resources/subscribe" => try_subscribe_resource(uri).map(|_| serde_json::json!({})),
+                _ => {
+                    unsubscribe_resource(uri);
+                    Ok(serde_json::json!({}))
                 }
             };
 
-            match read_resource(uri) {
-                Ok(read_result) => {
-                    let res = JsonRpcResponse {
-                        jsonrpc: "2.0",
-                        id,
-                        result: read_result,
-                    };
-                    serde_json::to_string(&res).ok()
-                }
-                Err(err) => {
-                    let err_res = JsonRpcErrorResponse {
-                        jsonrpc: "2.0",
-                        id,
-                        error: err,
-                    };
-                    serde_json::to_string(&err_res).ok()
-                }
+            match outcome {
+                Ok(result) => serde_json::to_string(&JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id,
+                    result,
+                })
+                .ok(),
+                Err(error) => serde_json::to_string(&JsonRpcErrorResponse {
+                    jsonrpc: "2.0",
+                    id,
+                    error,
+                })
+                .ok(),
             }
-        }
-        "resources/subscribe" => {
-            let uri = req.params.get("uri").and_then(|v| v.as_str());
-            let uri = match uri {
-                Some(u) => u,
-                None => {
-                    let err = JsonRpcErrorResponse {
-                        jsonrpc: "2.0",
-                        id,
-                        error: JsonRpcError {
-                            code: -32602,
-                            message: "Missing 'uri' parameter in resources/subscribe request"
-                                .to_string(),
-                            data: None,
-                        },
-                    };
-                    return serde_json::to_string(&err).ok();
-                }
-            };
-
-            match try_subscribe_resource(uri) {
-                Ok(_) => {
-                    let res = JsonRpcResponse {
-                        jsonrpc: "2.0",
-                        id,
-                        result: serde_json::json!({}),
-                    };
-                    serde_json::to_string(&res).ok()
-                }
-                Err(err) => {
-                    let err_res = JsonRpcErrorResponse {
-                        jsonrpc: "2.0",
-                        id,
-                        error: err,
-                    };
-                    serde_json::to_string(&err_res).ok()
-                }
-            }
-        }
-        "resources/unsubscribe" => {
-            let uri = req.params.get("uri").and_then(|v| v.as_str());
-            let uri = match uri {
-                Some(u) => u,
-                None => {
-                    let err = JsonRpcErrorResponse {
-                        jsonrpc: "2.0",
-                        id,
-                        error: JsonRpcError {
-                            code: -32602,
-                            message: "Missing 'uri' parameter in resources/unsubscribe request"
-                                .to_string(),
-                            data: None,
-                        },
-                    };
-                    return serde_json::to_string(&err).ok();
-                }
-            };
-
-            unsubscribe_resource(uri);
-            let res = JsonRpcResponse {
-                jsonrpc: "2.0",
-                id,
-                result: serde_json::json!({}),
-            };
-            serde_json::to_string(&res).ok()
         }
         "prompts/list" => {
             let res = JsonRpcResponse {

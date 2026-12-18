@@ -1,10 +1,13 @@
 use crate::capture;
 use crate::cli::CoordMode;
 use crate::mcp::base64::base64_encode;
-use crate::mcp::tools::capture_error_to_tool_result;
+use crate::mcp::tools::{capture_error_to_tool_result, tool_error};
 use crate::mcp::types::{ToolCallResult, ToolContent, ToolDefinition};
 use crate::mcp::validation::{
-    parse_mcp_capture_timeout_ms, parse_mcp_window_selector, parse_optional_u32_range,
+    build_object_schema, insert_cursor_props, insert_output_props, insert_privacy_props,
+    insert_resize_props, insert_target_flag_props, insert_window_selector_props, parse_bool_arg,
+    parse_mcp_capture_target, parse_mcp_output_path, parse_mcp_privacy_policy, parse_mcp_scale,
+    parse_optional_u32_range, schema_enum, schema_prop, SchemaProps,
 };
 use crate::output;
 
@@ -13,123 +16,36 @@ const MAX_RECORDING_BYTES: usize = 100 * 1024 * 1024;
 
 /// Returns the MCP tool definition for `record_screen`.
 pub fn get_record_tool_definition() -> ToolDefinition {
+    let mut p = SchemaProps::new();
+    p.insert(
+        "durationSecs".into(),
+        schema_prop(
+            "number",
+            "Duration in seconds to record (0.1 to 30.0 seconds).",
+        ),
+    );
+    p.insert(
+        "fps".into(),
+        schema_prop("integer", "Sampling framerate (1 to 30 FPS, default: 5)."),
+    );
+    insert_window_selector_props(&mut p);
+    insert_target_flag_props(&mut p, true, false, true);
+    p.insert(
+        "format".into(),
+        schema_enum(
+            &["gif", "webp"],
+            "Animation container format ('gif' or 'webp'). Defaults to 'gif', or inferred from outputPath.",
+        ),
+    );
+    insert_cursor_props(&mut p);
+    insert_output_props(&mut p, true);
+    insert_resize_props(&mut p);
+    insert_privacy_props(&mut p, false);
+
     ToolDefinition {
         name: "record_screen".to_string(),
         description: "Continuously record screen frames over a specified duration and encode them into an animated GIF or sequence of images.".to_string(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "properties": {
-                "durationSecs": {
-                    "type": "number",
-                    "description": "Duration in seconds to record (0.1 to 30.0 seconds)."
-                },
-                "fps": {
-                    "type": "integer",
-                    "description": "Sampling framerate (1 to 30 FPS, default: 5)."
-                },
-                "monitor": {
-                    "type": "integer",
-                    "description": "0-indexed monitor index. If omitted and window is omitted, records primary display."
-                },
-                "window": {
-                    "type": "string",
-                    "description": "Optional window ID, 0x-prefixed hex HWND, or title substring to record."
-                },
-                "hwnd": {
-                    "description": "Optional explicit window handle / ID (integer or hex/decimal string)."
-                },
-                "pid": {
-                    "type": "integer",
-                    "description": "Optional owning process ID filter for window targeting."
-                },
-                "process": {
-                    "type": "string",
-                    "description": "Optional process / application name filter for window targeting."
-                },
-                "exact": {
-                    "type": "boolean",
-                    "description": "Optional flag requiring exact case-insensitive window title / process matching."
-                },
-                "requireUnique": {
-                    "type": "boolean",
-                    "description": "Optional flag failing with structured AMBIGUOUS_WINDOW_MATCH candidate list if multiple windows match."
-                },
-                "includeNoise": {
-                    "type": "boolean",
-                    "description": "Optional flag to include OS/shell utility noise windows during non-ID window matching."
-                },
-                "clientOnly": {
-                    "type": "boolean",
-                    "description": "Optional flag when capturing a window to trim outer drop shadows and titlebars, returning only the application client/working area."
-                },
-                "noFallback": {
-                    "type": "boolean",
-                    "description": "Optional flag to fail fast instead of falling back to monitor-region cropping if direct window capture fails."
-                },
-                "captureTimeoutMs": {
-                    "type": "integer",
-                    "description": "Optional per-window capture timeout in milliseconds (100-60000, default: 3000)."
-                },
-                "allMonitors": {
-                    "type": "boolean",
-                    "description": "Optional flag to record multi-monitor panorama."
-                },
-                "format": {
-                    "type": "string",
-                    "enum": ["gif", "webp"],
-                    "description": "Animation container format ('gif' or 'webp'). Defaults to 'gif', or inferred from outputPath."
-                },
-                "cursor": {
-                    "type": "boolean",
-                    "description": "Optional flag to capture and render mouse cursor."
-                },
-                "highlightCursor": {
-                    "type": "boolean",
-                    "description": "Optional flag to highlight mouse cursor with amber focus ring."
-                },
-                "outputPath": {
-                    "type": "string",
-                    "description": "Optional output path for animated GIF or WebP file."
-                },
-                "allowOverwrite": {
-                    "type": "boolean",
-                    "description": "Optional flag to permit overwriting an existing output file at outputPath."
-                },
-                "returnBase64": {
-                    "type": "boolean",
-                    "description": "Whether to return the animated GIF or WebP base64 data in the response. Defaults to true if outputPath is omitted."
-                },
-                "scale": {
-                    "type": "number",
-                    "description": "Optional downscale factor between 0.01 and 1.0."
-                },
-                "maxDimension": {
-                    "type": "integer",
-                    "description": "Optional maximum dimension in pixels."
-                },
-                "redactions": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional privacy redaction regions: 'x,y,w,h[:effect]' (effect: transparent, blackout, pixelate, blur)."
-                },
-                "maskWindows": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional window titles or IDs to redact from recorded frames."
-                },
-                "excludeWindows": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional list of window titles or patterns to exclude and blackout completely from recorded frames."
-                },
-                "allowMissingMask": {
-                    "type": "boolean",
-                    "description": "Optional flag to permit recording if a configured mask window is not found."
-                }
-            },
-            "required": ["durationSecs"],
-            "additionalProperties": false
-        }),
+        input_schema: build_object_schema(p, &["durationSecs"]),
     }
 }
 
@@ -254,153 +170,45 @@ fn cleanup_temp_file(path: Option<&std::path::Path>) {
 
 /// Execute the `record_screen` MCP tool, sampling consecutive frames and encoding them as an animated GIF.
 pub fn execute_record_tool(arguments: &serde_json::Value) -> ToolCallResult {
+    execute_record_tool_inner(arguments).unwrap_or_else(|err| err)
+}
+
+fn execute_record_tool_inner(
+    arguments: &serde_json::Value,
+) -> Result<ToolCallResult, ToolCallResult> {
     let duration_secs = match arguments.get("durationSecs").and_then(|v| v.as_f64()) {
         Some(d) if d.is_finite() && (0.1..=30.0).contains(&d) => d as f32,
         _ => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text {
-                    text: "Missing or invalid 'durationSecs' parameter: must be a finite number between 0.1 and 30.0 seconds."
-                        .to_string(),
-                }],
-                is_error: true,
-            };
+            return Err(tool_error(
+                "Missing or invalid 'durationSecs' parameter: must be a finite number between 0.1 and 30.0 seconds.",
+            ));
         }
     };
 
-    let fps = match parse_optional_u32_range(arguments, "fps", 1, 30) {
-        Ok(v) => v.unwrap_or(5),
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-    let monitor = match parse_optional_u32_range(arguments, "monitor", 0, u32::MAX) {
-        Ok(m) => m.map(|v| v as usize),
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-    let all_monitors = arguments
-        .get("allMonitors")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let window_selector = match parse_mcp_window_selector(arguments) {
-        Ok(sel) => sel,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-
-    // Fail fast if conflicting capture targets are specified simultaneously
-    let target_count = usize::from(all_monitors)
-        + usize::from(monitor.is_some())
-        + usize::from(window_selector.is_some());
-    if target_count > 1 {
-        return ToolCallResult {
-            content: vec![ToolContent::Text {
-                text: "Conflicting recording targets: specify at most one of 'allMonitors', 'monitor', or a window selector ('window'/'hwnd'/'pid'/'process').".to_string(),
-            }],
-            is_error: true,
-        };
-    }
-
-    let no_fallback = arguments
-        .get("noFallback")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let capture_timeout_ms = match parse_mcp_capture_timeout_ms(arguments) {
-        Ok(ms) => ms,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-    let cursor_flag = arguments
-        .get("cursor")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let highlight_cursor_flag = arguments
-        .get("highlightCursor")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let scale = match arguments.get("scale") {
-        None => None,
-        Some(v) if v.is_null() => None,
-        Some(v) => match v.as_f64() {
-            Some(s) if s.is_finite() && (0.01..=1.0).contains(&s) => Some(s),
-            _ => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!(
-                            "Invalid scale '{v}': must be a finite number between 0.01 and 1.0"
-                        ),
-                    }],
-                    is_error: true,
-                };
-            }
-        },
-    };
-    let max_dimension = match parse_optional_u32_range(arguments, "maxDimension", 1, 16384) {
-        Ok(d) => d,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-    let allow_overwrite = arguments
-        .get("allowOverwrite")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let client_only = arguments
-        .get("clientOnly")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let output_path = match arguments.get("outputPath").and_then(|v| v.as_str()) {
-        Some(s) => {
-            match crate::mcp::tools::validate_mcp_output_path(s, &["gif", "webp"], allow_overwrite)
-            {
-                Ok(pb) => Some(pb),
-                Err(e) => {
-                    return ToolCallResult {
-                        content: vec![ToolContent::Text {
-                            text: format!("Invalid outputPath: {e}"),
-                        }],
-                        is_error: true,
-                    };
-                }
-            }
-        }
-        None => None,
-    };
+    let fps = parse_optional_u32_range(arguments, "fps", 1, 30)
+        .map_err(tool_error)?
+        .unwrap_or(5);
+    let target = parse_mcp_capture_target(arguments, CoordMode::Logical, true, false, true, true)
+        .map_err(tool_error)?;
+    let cursor_flag = parse_bool_arg(arguments, "cursor", false);
+    let highlight_cursor_flag = parse_bool_arg(arguments, "highlightCursor", false);
+    let scale = parse_mcp_scale(arguments).map_err(tool_error)?;
+    let max_dimension =
+        parse_optional_u32_range(arguments, "maxDimension", 1, 16384).map_err(tool_error)?;
+    let allow_overwrite = parse_bool_arg(arguments, "allowOverwrite", false);
+    let output_path =
+        parse_mcp_output_path(arguments, &["gif", "webp"], allow_overwrite).map_err(tool_error)?;
 
     // Pre-flight fail-fast check: ensure output directory can be created before capturing
     if let Some(ref p) = output_path {
         let parent = p.parent().unwrap_or_else(|| std::path::Path::new("."));
         if !parent.as_os_str().is_empty() && !parent.exists() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!(
-                            "Failed to create output directory '{}': {e}",
-                            parent.display()
-                        ),
-                    }],
-                    is_error: true,
-                };
-            }
+            std::fs::create_dir_all(parent).map_err(|e| {
+                tool_error(format!(
+                    "Failed to create output directory '{}': {e}",
+                    parent.display()
+                ))
+            })?;
         }
     }
 
@@ -416,63 +224,35 @@ pub fn execute_record_tool(arguments: &serde_json::Value) -> ToolCallResult {
             .map(|s| s.eq_ignore_ascii_case("webp"))
             .unwrap_or(false)
     };
-    let return_base64 = arguments
-        .get("returnBase64")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(output_path.is_none());
-
-    let privacy_policy = match crate::mcp::validation::parse_mcp_privacy_policy(arguments) {
-        Ok(p) => p,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
+    let return_base64 = parse_bool_arg(arguments, "returnBase64", output_path.is_none());
+    let privacy_policy = parse_mcp_privacy_policy(arguments).map_err(tool_error)?;
 
     let interval = std::time::Duration::from_secs_f32(1.0 / fps as f32);
     let target_duration = std::time::Duration::from_secs_f32(duration_secs);
     let start_time = std::time::Instant::now();
 
-    let (mut record_writer, temp_file_path) = if let Some(ref p) = output_path {
-        if !return_base64 {
+    let (mut record_writer, temp_file_path) = match (&output_path, return_base64) {
+        (Some(p), false) => {
             let parent = p.parent().unwrap_or_else(|| std::path::Path::new("."));
-            match create_unique_record_temp_file(parent) {
-                Ok((temp_path, file)) => (
-                    RecordWriter::File {
-                        writer: std::io::BufWriter::with_capacity(128 * 1024, file),
-                        temp_path: temp_path.clone(),
-                        dest_path: p.clone(),
-                    },
-                    Some(temp_path),
-                ),
-                Err(e) => {
-                    return ToolCallResult {
-                        content: vec![ToolContent::Text {
-                            text: format!("Failed to create temporary recording file: {e}"),
-                        }],
-                        is_error: true,
-                    };
-                }
-            }
-        } else {
+            let (temp_path, file) = create_unique_record_temp_file(parent).map_err(|e| {
+                tool_error(format!("Failed to create temporary recording file: {e}"))
+            })?;
             (
-                RecordWriter::Memory {
-                    cursor: std::io::Cursor::new(Vec::new()),
-                    max_bytes: MAX_RECORDING_BYTES,
+                RecordWriter::File {
+                    writer: std::io::BufWriter::with_capacity(128 * 1024, file),
+                    temp_path: temp_path.clone(),
+                    dest_path: p.clone(),
                 },
-                None,
+                Some(temp_path),
             )
         }
-    } else {
-        (
+        _ => (
             RecordWriter::Memory {
                 cursor: std::io::Cursor::new(Vec::new()),
                 max_bytes: MAX_RECORDING_BYTES,
             },
             None,
-        )
+        ),
     };
 
     let frame_options = crate::pipeline::RecordingFrameOptions {
@@ -493,101 +273,41 @@ pub fn execute_record_tool(arguments: &serde_json::Value) -> ToolCallResult {
         som_max_elements: 50,
     };
 
-    let win_opts = capture::WindowCaptureOptions {
-        client_only,
-        coords: CoordMode::Logical,
-        no_fallback,
-        capture_timeout_ms,
-        use_window_cache: true,
-    };
-
-    let target = if all_monitors {
-        capture::CaptureTarget::AllMonitors
-    } else if let Some(selector) = window_selector {
-        capture::CaptureTarget::Window {
-            selector,
-            options: win_opts,
-        }
-    } else {
-        capture::CaptureTarget::Monitor { index: monitor }
-    };
-
     // Scope the streaming encoder borrow inside a closure so `stream` is ALWAYS dropped before
     // `record_writer` is dropped and `cleanup_temp_file` runs on any error path (Windows safe).
     let record_loop_res: Result<(usize, (u32, u32)), ToolCallResult> = (|| {
         let mut stream = if is_webp {
-            match output::WebpStreamEncoder::new(&mut record_writer, fps) {
-                Ok(s) => output::RecordingStreamEncoder::Webp(s),
-                Err(e) => {
-                    return Err(ToolCallResult {
-                        content: vec![ToolContent::Text {
-                            text: format!("Failed to initialize streaming WebP encoder: {e}"),
-                        }],
-                        is_error: true,
-                    });
-                }
-            }
+            output::RecordingStreamEncoder::Webp(
+                output::WebpStreamEncoder::new(&mut record_writer, fps).map_err(|e| {
+                    tool_error(format!("Failed to initialize streaming WebP encoder: {e}"))
+                })?,
+            )
         } else {
-            match output::GifStreamEncoder::new(&mut record_writer, fps) {
-                Ok(s) => output::RecordingStreamEncoder::Gif(s),
-                Err(e) => {
-                    return Err(ToolCallResult {
-                        content: vec![ToolContent::Text {
-                            text: format!("Failed to initialize streaming GIF encoder: {e}"),
-                        }],
-                        is_error: true,
-                    });
-                }
-            }
+            output::RecordingStreamEncoder::Gif(
+                output::GifStreamEncoder::new(&mut record_writer, fps).map_err(|e| {
+                    tool_error(format!("Failed to initialize streaming GIF encoder: {e}"))
+                })?,
+            )
         };
 
         while start_time.elapsed() < target_duration {
             let frame_start = std::time::Instant::now();
-            let captured = capture::capture_unified(target.clone(), None, CoordMode::Logical);
+            let c = capture::capture_unified(target.clone(), None, CoordMode::Logical)
+                .map_err(|e| capture_error_to_tool_result("Recording frame capture failed", e))?;
 
-            let c = match captured {
-                Ok(c) => c,
-                Err(e) => {
-                    return Err(capture_error_to_tool_result(
-                        "Recording frame capture failed",
-                        e,
-                    ));
-                }
-            };
-
-            let frame_img = c.image;
-            let scale_factor = c.scale_factor;
-            let crop_offset = c.crop_offset;
-            let origin = Some(c.origin);
-
-            let mut rgba = frame_img.into_rgba8();
-            let frame_img = match crate::pipeline::process_recording_frame(
+            let mut rgba = c.image.into_rgba8();
+            let frame_img = crate::pipeline::process_recording_frame(
                 &mut rgba,
-                scale_factor,
-                crop_offset,
-                origin,
+                c.scale_factor,
+                c.crop_offset,
+                Some(c.origin),
                 &frame_options,
-            ) {
-                Ok(img) => img,
-                Err(e) => {
-                    return Err(ToolCallResult {
-                        content: vec![ToolContent::Text {
-                            text: format!("Recording frame processing failed: {}", e.message),
-                        }],
-                        is_error: true,
-                    });
-                }
-            };
-            let rgba = frame_img.into_rgba8();
+            )
+            .map_err(|e| tool_error(format!("Recording frame processing failed: {}", e.message)))?;
 
-            if let Err(e) = stream.encode_frame_owned(rgba) {
-                return Err(ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!("Failed to encode streaming frame: {e}"),
-                    }],
-                    is_error: true,
-                });
-            }
+            stream
+                .encode_frame_owned(frame_img.into_rgba8())
+                .map_err(|e| tool_error(format!("Failed to encode streaming frame: {e}")))?;
 
             let elapsed = frame_start.elapsed();
             if elapsed < interval {
@@ -602,24 +322,14 @@ pub fn execute_record_tool(arguments: &serde_json::Value) -> ToolCallResult {
         }
 
         if stream.frame_count() == 0 {
-            return Err(ToolCallResult {
-                content: vec![ToolContent::Text {
-                    text: "No frames captured during recording.".to_string(),
-                }],
-                is_error: true,
-            });
+            return Err(tool_error("No frames captured during recording."));
         }
 
         let frame_count = stream.frame_count() as usize;
         let (width, height) = stream.dimensions().unwrap_or((0, 0));
-        if let Err(e) = stream.finish() {
-            return Err(ToolCallResult {
-                content: vec![ToolContent::Text {
-                    text: format!("Failed to finalize animation container: {e}"),
-                }],
-                is_error: true,
-            });
-        }
+        stream
+            .finish()
+            .map_err(|e| tool_error(format!("Failed to finalize animation container: {e}")))?;
 
         Ok((frame_count, (width, height)))
     })();
@@ -629,10 +339,11 @@ pub fn execute_record_tool(arguments: &serde_json::Value) -> ToolCallResult {
         Err(err_result) => {
             drop(record_writer);
             cleanup_temp_file(temp_file_path.as_deref());
-            return err_result;
+            return Err(err_result);
         }
     };
 
+    let label = if is_webp { "WebP" } else { "GIF" };
     let (total_size, anim_bytes) = match record_writer {
         RecordWriter::File {
             mut writer,
@@ -643,12 +354,9 @@ pub fn execute_record_tool(arguments: &serde_json::Value) -> ToolCallResult {
             if let Err(e) = writer.flush() {
                 drop(writer);
                 cleanup_temp_file(Some(&temp_path));
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!("Failed to flush recorded temporary file: {e}"),
-                    }],
-                    is_error: true,
-                };
+                return Err(tool_error(format!(
+                    "Failed to flush recorded temporary file: {e}"
+                )));
             }
             drop(writer);
 
@@ -656,40 +364,26 @@ pub fn execute_record_tool(arguments: &serde_json::Value) -> ToolCallResult {
                 Ok(m) => m.len(),
                 Err(e) => {
                     cleanup_temp_file(Some(&temp_path));
-                    return ToolCallResult {
-                        content: vec![ToolContent::Text {
-                            text: format!("Failed to read recorded temporary file metadata: {e}"),
-                        }],
-                        is_error: true,
-                    };
+                    return Err(tool_error(format!(
+                        "Failed to read recorded temporary file metadata: {e}"
+                    )));
                 }
             };
 
             if file_size > MAX_RECORDING_BYTES as u64 {
                 cleanup_temp_file(Some(&temp_path));
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!(
-                            "Recorded animation size ({} MB) exceeds maximum allowed payload limit (100MB). Reduce duration or FPS.",
-                            file_size / (1024 * 1024)
-                        ),
-                    }],
-                    is_error: true,
-                };
+                return Err(tool_error(format!(
+                    "Recorded animation size ({} MB) exceeds maximum allowed payload limit (100MB). Reduce duration or FPS.",
+                    file_size / (1024 * 1024)
+                )));
             }
 
             if let Err(e) = commit_temp_file_with_policy(&temp_path, &dest_path, allow_overwrite) {
                 cleanup_temp_file(Some(&temp_path));
-                let label = if is_webp { "WebP" } else { "GIF" };
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!(
-                            "Failed to commit recorded {label} to '{}': {e}",
-                            dest_path.display()
-                        ),
-                    }],
-                    is_error: true,
-                };
+                return Err(tool_error(format!(
+                    "Failed to commit recorded {label} to '{}': {e}",
+                    dest_path.display()
+                )));
             }
 
             (file_size as usize, None)
@@ -697,15 +391,10 @@ pub fn execute_record_tool(arguments: &serde_json::Value) -> ToolCallResult {
         RecordWriter::Memory { cursor, .. } => {
             let bytes = cursor.into_inner();
             if bytes.len() > MAX_RECORDING_BYTES {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!(
-                            "Recorded animation size ({} MB) exceeds maximum allowed payload limit (100MB). Reduce duration or FPS.",
-                            bytes.len() / (1024 * 1024)
-                        ),
-                    }],
-                    is_error: true,
-                };
+                return Err(tool_error(format!(
+                    "Recorded animation size ({} MB) exceeds maximum allowed payload limit (100MB). Reduce duration or FPS.",
+                    bytes.len() / (1024 * 1024)
+                )));
             }
 
             if let Some(ref p) = output_path {
@@ -714,49 +403,29 @@ pub fn execute_record_tool(arguments: &serde_json::Value) -> ToolCallResult {
                     let _ = std::fs::create_dir_all(parent);
                 }
 
-                let (temp_path, mut temp_file) = match create_unique_record_temp_file(parent) {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        let label = if is_webp { "WebP" } else { "GIF" };
-                        return ToolCallResult {
-                            content: vec![ToolContent::Text {
-                                text: format!(
-                                    "Failed to create temporary file for recorded {label}: {e}"
-                                ),
-                            }],
-                            is_error: true,
-                        };
-                    }
-                };
+                let (temp_path, mut temp_file) =
+                    create_unique_record_temp_file(parent).map_err(|e| {
+                        tool_error(format!(
+                            "Failed to create temporary file for recorded {label}: {e}"
+                        ))
+                    })?;
 
                 use std::io::Write;
                 let write_res = temp_file.write_all(&bytes).and_then(|()| temp_file.flush());
                 drop(temp_file);
                 if let Err(e) = write_res {
                     cleanup_temp_file(Some(&temp_path));
-                    let label = if is_webp { "WebP" } else { "GIF" };
-                    return ToolCallResult {
-                        content: vec![ToolContent::Text {
-                            text: format!(
-                                "Failed to write recorded {label} to temporary file: {e}"
-                            ),
-                        }],
-                        is_error: true,
-                    };
+                    return Err(tool_error(format!(
+                        "Failed to write recorded {label} to temporary file: {e}"
+                    )));
                 }
 
                 if let Err(e) = commit_temp_file_with_policy(&temp_path, p, allow_overwrite) {
                     cleanup_temp_file(Some(&temp_path));
-                    let label = if is_webp { "WebP" } else { "GIF" };
-                    return ToolCallResult {
-                        content: vec![ToolContent::Text {
-                            text: format!(
-                                "Failed to commit recorded {label} to '{}': {e}",
-                                p.display()
-                            ),
-                        }],
-                        is_error: true,
-                    };
+                    return Err(tool_error(format!(
+                        "Failed to commit recorded {label} to '{}': {e}",
+                        p.display()
+                    )));
                 }
             }
 
@@ -802,10 +471,10 @@ pub fn execute_record_tool(arguments: &serde_json::Value) -> ToolCallResult {
         ),
     });
 
-    ToolCallResult {
+    Ok(ToolCallResult {
         content,
         is_error: false,
-    }
+    })
 }
 
 #[cfg(test)]

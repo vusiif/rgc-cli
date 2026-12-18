@@ -16,12 +16,14 @@ use serde::{Deserialize, Serialize};
 use crate::capture;
 use crate::cli::CoordMode;
 use crate::coords::CoordinateSpaceInfo;
-use crate::mcp::base64::base64_encode;
-use crate::mcp::tools::{capture_error_to_tool_result, validate_mcp_output_path};
+use crate::mcp::tools::{capture_error_to_tool_result, encode_image_to_tool_content, tool_error};
 use crate::mcp::types::{ToolCallResult, ToolContent, ToolDefinition};
 use crate::mcp::validation::{
-    parse_mcp_capture_timeout_ms, parse_mcp_png_compression, parse_mcp_window_selector,
-    parse_optional_u32_range, parse_optional_u8_range,
+    build_object_schema, insert_cursor_props, insert_output_props, insert_png_compression_prop,
+    insert_privacy_props, insert_resize_props, insert_target_flag_props,
+    insert_window_selector_props, parse_bool_arg, parse_mcp_capture_target, parse_mcp_image_format,
+    parse_mcp_output_path, parse_mcp_png_compression, parse_mcp_privacy_policy, parse_mcp_scale,
+    parse_optional_u32_range, parse_optional_u8_range, schema_enum, schema_prop, SchemaProps,
 };
 use crate::output::{self, OutputDestination};
 use crate::pipeline::{execute_image_pipeline, PipelineOptions};
@@ -238,160 +240,107 @@ pub struct SessionResponseJson {
 
 /// Returns the MCP tool definition for `capture_session`.
 pub fn get_session_tool_definition() -> ToolDefinition {
+    let mut p = SchemaProps::new();
+    p.insert(
+        "sessionId".into(),
+        schema_prop(
+            "string",
+            "Unique session identifier for the agent (e.g. 'agent-01'). Defaults to 'default'.",
+        ),
+    );
+    p.insert(
+        "reset".into(),
+        schema_prop(
+            "boolean",
+            "Reset session history and establish a new baseline from current screen state. Defaults to false.",
+        ),
+    );
+    p.insert(
+        "diffOnly".into(),
+        schema_prop(
+            "boolean",
+            "When true and visual change occurs, return cropped diff image delta instead of full screen. Defaults to true.",
+        ),
+    );
+    p.insert(
+        "threshold".into(),
+        schema_prop(
+            "integer",
+            "Per-pixel color delta threshold (0-255, default: 16) for change detection.",
+        ),
+    );
+    insert_window_selector_props(&mut p);
+    insert_target_flag_props(&mut p, false, true, true);
+    insert_png_compression_prop(&mut p);
+    p.insert(
+        "aroundCursor".into(),
+        schema_prop(
+            "integer",
+            "Optional radius in pixels to dynamically crop a square bounding box centered around the mouse cursor.",
+        ),
+    );
+    insert_resize_props(&mut p);
+    insert_cursor_props(&mut p);
+    p.insert(
+        "som".into(),
+        schema_prop(
+            "boolean",
+            "Detect interactive UI elements and overlay Set-of-Mark numbered badges.",
+        ),
+    );
+    insert_output_props(&mut p, false);
+    p.insert(
+        "format".into(),
+        schema_enum(
+            &["png", "webp", "jpeg", "jpg"],
+            "Image format ('png', 'webp', or 'jpeg'). Inferred from outputPath if omitted, defaulting to 'png'.",
+        ),
+    );
+    insert_privacy_props(&mut p, false);
+    p.insert(
+        "tiles".into(),
+        schema_prop(
+            "boolean",
+            "Optional flag to decompose visual change detection into spatial grid tiles.",
+        ),
+    );
+    p.insert(
+        "tileSize".into(),
+        schema_prop(
+            "integer",
+            "Spatial grid tile size in pixels (16-512, default: 64) when 'tiles' is enabled.",
+        ),
+    );
+    p.insert(
+        "waitStableMs".into(),
+        schema_prop(
+            "integer",
+            "Optional duration in milliseconds the screen must remain visually stable before capturing.",
+        ),
+    );
+    p.insert(
+        "waitTimeoutMs".into(),
+        schema_prop(
+            "integer",
+            "Optional timeout in milliseconds for visual stability waiting (default: 5000).",
+        ),
+    );
+
     ToolDefinition {
         name: "capture_session".to_string(),
         description: "Stateful incremental screen capture session for AI Agents. Caches prior visual state in memory to detect changes and return cropped deltas, eliminating redundant disk I/O and saving vision tokens.".to_string(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "properties": {
-                "sessionId": {
-                    "type": "string",
-                    "description": "Unique session identifier for the agent (e.g. 'agent-01'). Defaults to 'default'."
-                },
-                "reset": {
-                    "type": "boolean",
-                    "description": "Reset session history and establish a new baseline from current screen state. Defaults to false."
-                },
-                "diffOnly": {
-                    "type": "boolean",
-                    "description": "When true and visual change occurs, return cropped diff image delta instead of full screen to save vision tokens. If unchanged, omits heavy base64 data. Defaults to true."
-                },
-                "threshold": {
-                    "type": "integer",
-                    "description": "Per-pixel color delta threshold (0-255, default: 16) for change detection."
-                },
-                "monitor": {
-                    "type": "integer",
-                    "description": "0-indexed monitor index. Captures primary display if omitted."
-                },
-                "window": {
-                    "type": "string",
-                    "description": "Window title substring, decimal ID, or 0x-prefixed hex HWND to target."
-                },
-                "hwnd": {
-                    "description": "Optional explicit window handle / ID (integer or hex/decimal string)."
-                },
-                "pid": {
-                    "type": "integer",
-                    "description": "Optional owning process ID filter for window targeting."
-                },
-                "process": {
-                    "type": "string",
-                    "description": "Optional process / application name filter (case-insensitive, optional .exe suffix)."
-                },
-                "exact": {
-                    "type": "boolean",
-                    "description": "Optional flag requiring exact case-insensitive window title / process matching."
-                },
-                "requireUnique": {
-                    "type": "boolean",
-                    "description": "Optional flag failing with structured AMBIGUOUS_WINDOW_MATCH candidate list if multiple windows match."
-                },
-                "includeNoise": {
-                    "type": "boolean",
-                    "description": "Optional flag to include OS/shell utility noise windows during non-ID window matching."
-                },
-                "activeWindow": {
-                    "type": "boolean",
-                    "description": "Optional flag to target the currently focused/active desktop window."
-                },
-                "clientOnly": {
-                    "type": "boolean",
-                    "description": "Optional flag when capturing a window or activeWindow to trim outer drop shadows and titlebars, returning only the application client/working area."
-                },
-                "noFallback": {
-                    "type": "boolean",
-                    "description": "Optional flag when capturing a window or activeWindow to fail fast instead of falling back to monitor-region cropping if direct window capture fails."
-                },
-                "captureTimeoutMs": {
-                    "type": "integer",
-                    "description": "Optional per-window capture timeout in milliseconds (100-60000, default: 3000)."
-                },
-                "pngCompression": {
-                    "type": "string",
-                    "enum": ["fast", "balanced", "best"],
-                    "description": "Optional PNG compression preset ('fast' default, 'balanced', or 'best')."
-                },
-                "aroundCursor": {
-                    "type": "integer",
-                    "description": "Optional radius in pixels to dynamically crop a square bounding box centered around the mouse cursor."
-                },
-                "scale": {
-                    "type": "number",
-                    "description": "Downscale factor between 0.01 and 1.0 (e.g. 0.5)."
-                },
-                "maxDimension": {
-                    "type": "integer",
-                    "description": "Maximum width/height in pixels."
-                },
-                "cursor": {
-                    "type": "boolean",
-                    "description": "Render mouse cursor overlay on image."
-                },
-                "highlightCursor": {
-                    "type": "boolean",
-                    "description": "Render prominent cursor halo ring."
-                },
-                "som": {
-                    "type": "boolean",
-                    "description": "Detect interactive UI elements and overlay Set-of-Mark numbered badges."
-                },
-                "outputPath": {
-                    "type": "string",
-                    "description": "Optional file path to save output."
-                },
-                "allowOverwrite": {
-                    "type": "boolean",
-                    "description": "Allow overwriting existing file at outputPath."
-                },
-                "format": {
-                    "type": "string",
-                    "enum": ["png", "webp", "jpeg", "jpg"],
-                    "description": "Image format ('png', 'webp', or 'jpeg'). Inferred from outputPath if omitted, defaulting to 'png'."
-                },
-                "redactions": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional privacy redaction regions: 'x,y,w,h[:effect]'."
-                },
-                "maskWindows": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional window titles or IDs to redact from frames."
-                },
-                "excludeWindows": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional list of window titles to blackout completely."
-                },
-                "allowMissingMask": {
-                    "type": "boolean",
-                    "description": "Optional flag to permit capture if a configured mask window is not found."
-                },
-                "tiles": {
-                    "type": "boolean",
-                    "description": "Optional flag to decompose visual change detection into spatial grid tiles."
-                },
-                "tileSize": {
-                    "type": "integer",
-                    "description": "Spatial grid tile size in pixels (16-512, default: 64) when 'tiles' is enabled."
-                },
-                "waitStableMs": {
-                    "type": "integer",
-                    "description": "Optional duration in milliseconds the screen must remain visually stable (no changes) before capturing."
-                },
-                "waitTimeoutMs": {
-                    "type": "integer",
-                    "description": "Optional timeout in milliseconds for visual stability waiting (default: 5000)."
-                }
-            },
-            "additionalProperties": false
-        }),
+        input_schema: build_object_schema(p, &[]),
     }
 }
 
 /// Execute the `capture_session` MCP tool.
 pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallResult {
+    execute_capture_session_tool_inner(arguments).unwrap_or_else(|err| err)
+}
+
+fn execute_capture_session_tool_inner(
+    arguments: &serde_json::Value,
+) -> Result<ToolCallResult, ToolCallResult> {
     let session_id = {
         let raw = arguments
             .get("sessionId")
@@ -405,251 +354,48 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
         }
     };
 
-    let reset_flag = arguments
-        .get("reset")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let diff_only = arguments
-        .get("diffOnly")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-
-    let threshold = match parse_optional_u8_range(arguments, "threshold", 0, 255) {
-        Ok(t) => t.unwrap_or(16),
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-
-    let tiles_flag = arguments
-        .get("tiles")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let tile_size = match parse_optional_u32_range(arguments, "tileSize", 16, 512) {
-        Ok(sz) => sz.unwrap_or(64),
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-
-    let monitor = match parse_optional_u32_range(arguments, "monitor", 0, u32::MAX) {
-        Ok(m) => m.map(|v| v as usize),
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-
-    let window_selector = match parse_mcp_window_selector(arguments) {
-        Ok(sel) => sel,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-
-    let capture_timeout_ms = match parse_mcp_capture_timeout_ms(arguments) {
-        Ok(ms) => ms,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-
-    let png_compression = match parse_mcp_png_compression(arguments) {
-        Ok(p) => p,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-
-    let scale = match arguments.get("scale") {
-        None => None,
-        Some(v) if v.is_null() => None,
-        Some(v) => match v.as_f64() {
-            Some(s) if s.is_finite() && (0.01..=1.0).contains(&s) => Some(s),
-            _ => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!(
-                            "Invalid scale '{v}': expected a number between 0.01 and 1.0"
-                        ),
-                    }],
-                    is_error: true,
-                };
-            }
-        },
-    };
-
-    let max_dimension = match parse_optional_u32_range(arguments, "maxDimension", 1, 16384) {
-        Ok(d) => d,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-
-    let cursor_flag = arguments
-        .get("cursor")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let highlight_cursor_flag = arguments
-        .get("highlightCursor")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let som_flag = arguments
-        .get("som")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let explicit_format = match arguments.get("format") {
-        None => None,
-        Some(v) if v.is_null() => None,
-        Some(v) => match v.as_str() {
-            Some("webp") => Some(crate::cli::ImageFormat::Webp),
-            Some("jpeg") | Some("jpg") => Some(crate::cli::ImageFormat::Jpeg),
-            Some("png") => Some(crate::cli::ImageFormat::Png),
-            _ => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!("Invalid format '{v}': expected 'png', 'webp', or 'jpeg'"),
-                    }],
-                    is_error: true,
-                };
-            }
-        },
-    };
-
-    let privacy_policy = match crate::mcp::validation::parse_mcp_privacy_policy(arguments) {
-        Ok(p) => p,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-
-    let allow_overwrite = arguments
-        .get("allowOverwrite")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let output_path = match arguments.get("outputPath").and_then(|v| v.as_str()) {
-        Some(s) => {
-            match validate_mcp_output_path(s, &["png", "webp", "jpeg", "jpg"], allow_overwrite) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    return ToolCallResult {
-                        content: vec![ToolContent::Text {
-                            text: format!("Invalid outputPath: {e}"),
-                        }],
-                        is_error: true,
-                    };
-                }
-            }
-        }
-        None => None,
-    };
-
-    // Step 1: Capture current screen target
-    let active_window = arguments
-        .get("activeWindow")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let client_only = arguments
-        .get("clientOnly")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let no_fallback = arguments
-        .get("noFallback")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let reset_flag = parse_bool_arg(arguments, "reset", false);
+    let diff_only = parse_bool_arg(arguments, "diffOnly", true);
+    let threshold = parse_optional_u8_range(arguments, "threshold", 0, 255)
+        .map_err(tool_error)?
+        .unwrap_or(16);
+    let tiles_flag = parse_bool_arg(arguments, "tiles", false);
+    let tile_size = parse_optional_u32_range(arguments, "tileSize", 16, 512)
+        .map_err(tool_error)?
+        .unwrap_or(64);
+    let png_compression = parse_mcp_png_compression(arguments).map_err(tool_error)?;
+    let scale = parse_mcp_scale(arguments).map_err(tool_error)?;
+    let max_dimension =
+        parse_optional_u32_range(arguments, "maxDimension", 1, 16384).map_err(tool_error)?;
+    let cursor_flag = parse_bool_arg(arguments, "cursor", false);
+    let highlight_cursor_flag = parse_bool_arg(arguments, "highlightCursor", false);
+    let som_flag = parse_bool_arg(arguments, "som", false);
+    let explicit_format = parse_mcp_image_format(arguments).map_err(tool_error)?;
+    let privacy_policy = parse_mcp_privacy_policy(arguments).map_err(tool_error)?;
+    let allow_overwrite = parse_bool_arg(arguments, "allowOverwrite", false);
+    let output_path =
+        parse_mcp_output_path(arguments, &["png", "webp", "jpeg", "jpg"], allow_overwrite)
+            .map_err(tool_error)?;
     let around_cursor =
-        match crate::mcp::validation::parse_optional_u32_range(arguments, "aroundCursor", 10, 4096)
-        {
-            Ok(r) => r,
-            Err(e) => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text { text: e }],
-                    is_error: true,
-                };
-            }
-        };
+        parse_optional_u32_range(arguments, "aroundCursor", 10, 4096).map_err(tool_error)?;
+    let target = parse_mcp_capture_target(arguments, CoordMode::Logical, false, true, true, false)
+        .map_err(tool_error)?;
 
-    let win_opts = capture::WindowCaptureOptions {
-        client_only,
-        coords: CoordMode::Logical,
-        no_fallback,
-        capture_timeout_ms,
-        use_window_cache: true,
-    };
-
-    let target = if active_window {
-        capture::CaptureTarget::ActiveWindow { options: win_opts }
-    } else if let Some(selector) = window_selector {
-        capture::CaptureTarget::Window {
-            selector,
-            options: win_opts,
-        }
-    } else {
-        capture::CaptureTarget::Monitor { index: monitor }
-    };
-
-    let wait_stable_ms = match parse_optional_u32_range(arguments, "waitStableMs", 0, 60_000) {
-        Ok(ms) => ms.filter(|&v| v > 0).map(u64::from),
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-    let wait_timeout_ms = match parse_optional_u32_range(arguments, "waitTimeoutMs", 0, 60_000) {
-        Ok(ms) => ms.map(u64::from).unwrap_or(5000),
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
+    let wait_stable_ms = parse_optional_u32_range(arguments, "waitStableMs", 0, 60_000)
+        .map_err(tool_error)?
+        .filter(|&v| v > 0)
+        .map(u64::from);
+    let wait_timeout_ms = parse_optional_u32_range(arguments, "waitTimeoutMs", 0, 60_000)
+        .map_err(tool_error)?
+        .map(u64::from)
+        .unwrap_or(5000);
 
     let format = match &output_path {
-        Some(path) => match output::validate_and_infer_format(
+        Some(path) => output::validate_and_infer_format(
             &OutputDestination::File(path.clone()),
             explicit_format,
-        ) {
-            Ok(fmt) => fmt,
-            Err(e) => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!("Invalid format/outputPath combination: {e}"),
-                    }],
-                    is_error: true,
-                };
-            }
-        },
+        )
+        .map_err(|e| tool_error(format!("Invalid format/outputPath combination: {e}")))?,
         None => explicit_format.unwrap_or(crate::cli::ImageFormat::Png),
     };
 
@@ -684,31 +430,22 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
         SessionWaitErr::Capture(e) => capture_error_to_tool_result("Session capture failed", e),
         SessionWaitErr::Pipeline(e) => {
             let stage = e.stage.as_deref().unwrap_or("pipeline");
-            ToolCallResult {
-                content: vec![ToolContent::Text {
-                    text: format!("Pipeline execution error ({stage}): {}", e.message),
-                }],
-                is_error: true,
-            }
+            tool_error(format!("Pipeline execution error ({stage}): {}", e.message))
         }
     };
 
     let c = if let Some(stable_ms) = wait_stable_ms {
-        match capture::wait_for_visual_stability(
+        capture::wait_for_visual_stability(
             &mut capture_once,
             threshold,
             std::time::Duration::from_millis(stable_ms),
             std::time::Duration::from_millis(wait_timeout_ms),
             std::time::Duration::from_millis(100),
-        ) {
-            Ok((c, _)) => c,
-            Err(err) => return render_session_err(err),
-        }
+        )
+        .map(|(c, _)| c)
+        .map_err(render_session_err)?
     } else {
-        match capture_once() {
-            Ok(c) => c,
-            Err(err) => return render_session_err(err),
-        }
+        capture_once().map_err(render_session_err)?
     };
 
     let raw_image = c.image;
@@ -746,23 +483,14 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
         ..Default::default()
     };
 
-    let pipeline_res = match execute_image_pipeline(
+    let pipeline_res = execute_image_pipeline(
         raw_image,
         scale_factor,
         crop_offset,
         monitor_origin,
         &pipeline_opts,
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text {
-                    text: format!("Pipeline execution error: {}", e.message),
-                }],
-                is_error: true,
-            };
-        }
-    };
+    )
+    .map_err(|e| tool_error(format!("Pipeline execution error: {}", e.message)))?;
 
     let current_img = pipeline_res.image;
     let manager = get_session_manager();
@@ -950,47 +678,27 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
     // Save to disk if requested
     if let Some(ref path) = output_path {
         let destination = OutputDestination::File(path.clone());
-        if let Err(e) = output::save_image_with_policy(
+        output::save_image_with_policy(
             &output_img,
             &destination,
             format,
             None,
             png_compression,
             allow_overwrite,
-        ) {
-            return ToolCallResult {
-                content: vec![ToolContent::Text {
-                    text: format!("Failed to save session image: {e}"),
-                }],
-                is_error: true,
-            };
-        }
+        )
+        .map_err(|e| tool_error(format!("Failed to save session image: {e}")))?;
     }
 
     // Attach base64 image: on first frame, or on visual changes, or when diffOnly is false
     if is_first_frame || changed || !diff_only {
-        match output::encode_image_bytes_with_options(&output_img, format, None, png_compression) {
-            Ok(bytes) => {
-                let b64 = base64_encode(&bytes);
-                let mime_type = match format {
-                    crate::cli::ImageFormat::Webp => "image/webp",
-                    crate::cli::ImageFormat::Jpeg => "image/jpeg",
-                    _ => "image/png",
-                };
-                content.push(ToolContent::Image {
-                    data: b64,
-                    mime_type: mime_type.to_string(),
-                });
-            }
-            Err(e) => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!("Failed to encode session image: {e}"),
-                    }],
-                    is_error: true,
-                };
-            }
-        }
+        let (img_content, _) = encode_image_to_tool_content(
+            &output_img,
+            format,
+            None,
+            png_compression,
+            "Failed to encode session image",
+        )?;
+        content.push(img_content);
     }
 
     // COMMIT TRANSACTION: Both disk save and image encode succeeded, commit baseline update to session manager
@@ -1001,10 +709,10 @@ pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallRe
         target_fingerprint,
     );
 
-    ToolCallResult {
+    Ok(ToolCallResult {
         content,
         is_error: false,
-    }
+    })
 }
 
 /// Remap detected SoM UI elements into a diff-cropped sub-image, recomputing both image-space

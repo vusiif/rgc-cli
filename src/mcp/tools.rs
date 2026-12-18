@@ -1,16 +1,48 @@
 use std::str::FromStr;
 
 use crate::capture;
-use crate::cli::{CoordMode, ImageFormat, Region};
+use crate::cli::{CoordMode, ImageFormat, PngCompression, Region};
 use crate::doctor;
-use crate::mcp::base64::base64_encode;
 use crate::mcp::types::{ToolCallResult, ToolContent, ToolDefinition};
-pub use crate::mcp::validation::{load_untrusted_image_input, validate_mcp_output_path};
 use crate::mcp::validation::{
-    parse_mcp_capture_timeout_ms, parse_mcp_png_compression, parse_mcp_privacy_policy,
-    parse_mcp_window_selector, parse_optional_u32_range, parse_optional_u8_range,
+    build_object_schema, insert_cursor_props, insert_output_props, insert_png_compression_prop,
+    insert_privacy_props, insert_resize_props, insert_target_flag_props,
+    insert_window_selector_props, parse_bool_arg, parse_mcp_capture_target,
+    parse_mcp_capture_timeout_ms, parse_mcp_image_format, parse_mcp_monitor, parse_mcp_output_path,
+    parse_mcp_png_compression, parse_mcp_privacy_policy, parse_mcp_scale,
+    parse_mcp_window_selector, parse_optional_u32_range, parse_optional_u8_range, schema_any,
+    schema_enum, schema_prop, SchemaProps,
 };
+pub use crate::mcp::validation::{load_untrusted_image_input, validate_mcp_output_path};
 use crate::output::{self, OutputDestination};
+
+/// Build a standardized MCP error [`ToolCallResult`].
+pub fn tool_error(text: impl Into<String>) -> ToolCallResult {
+    ToolCallResult {
+        content: vec![ToolContent::Text { text: text.into() }],
+        is_error: true,
+    }
+}
+
+/// Encode an image into an MCP [`ToolContent::Image`] block plus its encoded byte size.
+pub fn encode_image_to_tool_content(
+    image: &image::DynamicImage,
+    format: ImageFormat,
+    quality: Option<u8>,
+    png_compression: PngCompression,
+    err_prefix: &str,
+) -> Result<(ToolContent, u64), ToolCallResult> {
+    let (data, mime_type, size_bytes) =
+        output::encode_image_base64_with_options(image, format, quality, png_compression)
+            .map_err(|e| tool_error(format!("{err_prefix}: {e}")))?;
+    Ok((
+        ToolContent::Image {
+            data,
+            mime_type: mime_type.to_string(),
+        },
+        size_bytes,
+    ))
+}
 
 /// Convert a [`capture::CaptureError`] into an MCP [`ToolCallResult`].
 ///
@@ -25,10 +57,7 @@ pub fn capture_error_to_tool_result(prefix: &str, err: capture::CaptureError) ->
     } else {
         format!("{prefix}: {}", api_err.message)
     };
-    ToolCallResult {
-        content: vec![ToolContent::Text { text }],
-        is_error: true,
-    }
+    tool_error(text)
 }
 
 pub fn json_tool_result<T: serde::Serialize>(val: &T) -> ToolCallResult {
@@ -37,12 +66,7 @@ pub fn json_tool_result<T: serde::Serialize>(val: &T) -> ToolCallResult {
             content: vec![ToolContent::Text { text }],
             is_error: false,
         },
-        Err(e) => ToolCallResult {
-            content: vec![ToolContent::Text {
-                text: format!("Serialization failed: {e}"),
-            }],
-            is_error: true,
-        },
+        Err(e) => tool_error(format!("Serialization failed: {e}")),
     }
 }
 
@@ -65,342 +89,269 @@ fn parse_markers<T>(
     Ok(out)
 }
 
+fn build_capture_screen_schema() -> serde_json::Value {
+    let mut p = SchemaProps::new();
+    insert_window_selector_props(&mut p);
+    insert_target_flag_props(&mut p, true, true, true);
+    insert_png_compression_prop(&mut p);
+    p.insert(
+        "aroundCursor".into(),
+        schema_prop(
+            "integer",
+            "Optional radius in pixels to dynamically crop a square bounding box centered around the mouse cursor.",
+        ),
+    );
+    p.insert(
+        "region".into(),
+        schema_prop(
+            "string",
+            "Cropping region in 'x,y,w,h' format (e.g. '100,100,800,600').",
+        ),
+    );
+    p.insert(
+        "coords".into(),
+        schema_enum(
+            &["logical", "physical"],
+            "Coordinate system for cropping region: 'logical' (default) or 'physical'.",
+        ),
+    );
+    p.insert(
+        "format".into(),
+        schema_enum(
+            &["png", "jpeg", "webp"],
+            "Image format ('png', 'jpeg', or 'webp'). Defaults to 'png'.",
+        ),
+    );
+    insert_resize_props(&mut p);
+    p.insert(
+        "quality".into(),
+        schema_prop(
+            "integer",
+            "Optional JPEG compression quality (1-100, defaults to 85).",
+        ),
+    );
+    insert_output_props(&mut p, true);
+    insert_privacy_props(&mut p, true);
+    p.insert(
+        "grid".into(),
+        schema_prop(
+            "integer",
+            "Optional grid step in pixels (e.g. 100 or 50) to overlay grounding grid lines.",
+        ),
+    );
+    p.insert(
+        "diffWith".into(),
+        schema_prop(
+            "string",
+            "Optional previous image file path or Base64 data for visual diff analysis.",
+        ),
+    );
+    p.insert(
+        "diffThreshold".into(),
+        schema_prop(
+            "integer",
+            "Optional pixel difference threshold (0-255, default: 16).",
+        ),
+    );
+    p.insert(
+        "cropChanged".into(),
+        schema_prop(
+            "boolean",
+            "Optional flag to crop output to the changed bounding box compared to 'diffWith'.",
+        ),
+    );
+    p.insert(
+        "highlightDiff".into(),
+        schema_prop(
+            "boolean",
+            "Optional flag to highlight detected difference bounding box on the image.",
+        ),
+    );
+    p.insert(
+        "timestamp".into(),
+        schema_prop(
+            "boolean",
+            "Optional flag to burn a timestamp watermark badge onto the output image.",
+        ),
+    );
+    p.insert(
+        "tag".into(),
+        schema_prop(
+            "string",
+            "Optional custom text tag to burn onto the output image.",
+        ),
+    );
+    p.insert(
+        "waitChange".into(),
+        schema_prop(
+            "boolean",
+            "Optional flag to wait for screen/window visual change before capturing.",
+        ),
+    );
+    p.insert(
+        "waitStableMs".into(),
+        schema_prop("integer", "Optional duration in milliseconds the screen must remain visually stable before capturing."),
+    );
+    p.insert(
+        "waitTimeoutMs".into(),
+        schema_prop(
+            "integer",
+            "Optional timeout in milliseconds to wait for visual change (default: 5000).",
+        ),
+    );
+    p.insert(
+        "waitIntervalMs".into(),
+        schema_prop(
+            "integer",
+            "Optional polling interval in milliseconds between checks (default: 100).",
+        ),
+    );
+    insert_cursor_props(&mut p);
+    p.insert(
+        "som".into(),
+        schema_prop(
+            "boolean",
+            "Optional flag to detect interactive UI elements and overlay Set-of-Mark badges.",
+        ),
+    );
+    p.insert(
+        "somThreshold".into(),
+        schema_prop(
+            "integer",
+            "Optional edge sensitivity threshold (5-100, default: 25) for UI element detection.",
+        ),
+    );
+    p.insert(
+        "somMaxElements".into(),
+        schema_prop(
+            "integer",
+            "Optional maximum number of UI elements to detect and mark (default: 50).",
+        ),
+    );
+    p.insert(
+        "accessibility".into(),
+        schema_prop(
+            "boolean",
+            "Optional flag to fuse OS accessibility tree semantics with Set-of-Mark elements.",
+        ),
+    );
+    p.insert(
+        "findTemplate".into(),
+        schema_prop(
+            "string",
+            "Optional file path or base64 data URI of a template/icon image to locate.",
+        ),
+    );
+    p.insert(
+        "templateThreshold".into(),
+        schema_prop(
+            "number",
+            "Optional minimum confidence threshold (0.0-1.0, default: 0.85) for template matching.",
+        ),
+    );
+    p.insert(
+        "templateMaxMatches".into(),
+        schema_prop(
+            "integer",
+            "Optional maximum number of matching occurrences to return (default: 1).",
+        ),
+    );
+    p.insert(
+        "highlightTemplate".into(),
+        schema_prop(
+            "boolean",
+            "Optional flag to highlight found template matches with bounding boxes.",
+        ),
+    );
+    p.insert(
+        "clickAt".into(),
+        schema_any("Optional click target coordinate(s) in 'X,Y' or 'X,Y,LABEL' format (string or array of strings)."),
+    );
+    p.insert(
+        "drag".into(),
+        schema_any("Optional drag trajectory coordinate(s) in 'X1,Y1,X2,Y2[,LABEL]' format (string or array of strings)."),
+    );
+    build_object_schema(p, &[])
+}
+
+fn build_find_template_schema() -> serde_json::Value {
+    let mut p = SchemaProps::new();
+    p.insert(
+        "template".into(),
+        schema_prop(
+            "string",
+            "Required file path or base64 data URI of the target template/icon image to locate.",
+        ),
+    );
+    p.insert(
+        "threshold".into(),
+        schema_prop(
+            "number",
+            "Optional minimum confidence score in range 0.0-1.0 (default: 0.85).",
+        ),
+    );
+    p.insert(
+        "maxMatches".into(),
+        schema_prop(
+            "integer",
+            "Optional maximum number of matching occurrences to return (default: 1).",
+        ),
+    );
+    insert_window_selector_props(&mut p);
+    p.insert(
+        "region".into(),
+        schema_prop(
+            "string",
+            "Optional region of interest (ROI) in 'X,Y,WIDTH,HEIGHT' format.",
+        ),
+    );
+    p.insert(
+        "waitTimeoutMs".into(),
+        schema_prop(
+            "integer",
+            "Optional timeout in milliseconds to wait for template to appear (default: 0).",
+        ),
+    );
+    build_object_schema(p, &["template"])
+}
+
 pub fn get_tool_definitions() -> Vec<ToolDefinition> {
+    let mut list_windows_props = SchemaProps::new();
+    list_windows_props.insert(
+        "includeNoise".into(),
+        schema_prop(
+            "boolean",
+            "Optional flag to include OS/shell utility noise windows (e.g. IME, Program Manager, tiny <=1x1 windows). Defaults to false.",
+        ),
+    );
+
     vec![
         ToolDefinition {
             name: "list_monitors".to_string(),
             description: "List all active physical displays/monitors with index, dimensions, DPI scale factor, and primary display flag.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
+            input_schema: build_object_schema(SchemaProps::new(), &[]),
         },
         ToolDefinition {
             name: "list_windows".to_string(),
             description: "List all active application windows with window ID, HWND (Windows), PID, title, application/process name, coordinates, dimensions, focus, and presentation state.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "includeNoise": {
-                        "type": "boolean",
-                        "description": "Optional flag to include OS/shell utility noise windows (e.g. IME, Program Manager, tiny <=1x1 windows). Defaults to false."
-                    }
-                },
-                "additionalProperties": false
-            }),
+            input_schema: build_object_schema(list_windows_props, &[]),
         },
         ToolDefinition {
             name: "capture_screen".to_string(),
             description: "Capture screen image from a monitor, application window, or rectangular region. Can return image base64 data directly or save to a file path.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "monitor": {
-                        "type": "integer",
-                        "description": "0-indexed monitor index. If omitted and window is omitted, captures primary display."
-                    },
-                    "window": {
-                        "type": "string",
-                        "description": "Optional window ID (e.g. '1234'), 0x-prefixed hex HWND (e.g. '0x000B0CAC'), or window title/app name to capture a specific application window instead of a monitor."
-                    },
-                    "hwnd": {
-                        "description": "Optional explicit window handle / ID (integer or '0x...'/decimal string). Composable with 'window', 'pid', and 'process'."
-                    },
-                    "pid": {
-                        "type": "integer",
-                        "description": "Optional process ID (PID) filter for window targeting. Composable with 'window', 'hwnd', and 'process'."
-                    },
-                    "process": {
-                        "type": "string",
-                        "description": "Optional process / application name filter (case-insensitive, optional .exe suffix). Composable with 'window', 'hwnd', and 'pid'."
-                    },
-                    "exact": {
-                        "type": "boolean",
-                        "description": "Optional flag requiring exact case-insensitive match on window title / process name instead of prefix/substring."
-                    },
-                    "requireUnique": {
-                        "type": "boolean",
-                        "description": "Optional flag failing with structured AMBIGUOUS_WINDOW_MATCH candidate list JSON if more than one window matches."
-                    },
-                    "includeNoise": {
-                        "type": "boolean",
-                        "description": "Optional flag to include OS/shell utility noise windows during non-ID window matching. Defaults to false."
-                    },
-                    "activeWindow": {
-                        "type": "boolean",
-                        "description": "Optional flag to automatically capture the currently active/focused desktop window. Supports 'clientOnly' to trim titlebars and drop shadows."
-                    },
-                    "clientOnly": {
-                        "type": "boolean",
-                        "description": "Optional flag when capturing a window or activeWindow to trim outer drop shadows and titlebars, returning only the application client/working area."
-                    },
-                    "noFallback": {
-                        "type": "boolean",
-                        "description": "Optional flag when capturing a window or activeWindow to fail fast instead of falling back to monitor-region cropping if direct window capture fails."
-                    },
-                    "captureTimeoutMs": {
-                        "type": "integer",
-                        "description": "Optional per-window capture timeout in milliseconds (100-60000, default: 3000)."
-                    },
-                    "pngCompression": {
-                        "type": "string",
-                        "enum": ["fast", "balanced", "best"],
-                        "description": "Optional PNG compression preset ('fast' default, 'balanced', or 'best')."
-                    },
-                    "aroundCursor": {
-                        "type": "integer",
-                        "description": "Optional radius in pixels to dynamically crop a square bounding box centered around the mouse cursor (e.g. 200 for a 400x400 box)."
-                    },
-                    "allMonitors": {
-                        "type": "boolean",
-                        "description": "Optional flag to capture all connected displays stitched into a unified virtual desktop panorama. Conflicts with 'monitor' and 'window'."
-                    },
-                    "region": {
-                        "type": "string",
-                        "description": "Cropping region in 'x,y,w,h' format (e.g. '100,100,800,600')."
-                    },
-                    "coords": {
-                        "type": "string",
-                        "enum": ["logical", "physical"],
-                        "description": "Coordinate system for cropping region: 'logical' (scaled by display DPI) or 'physical' (raw pixels). Defaults to 'logical'."
-                    },
-                    "format": {
-                        "type": "string",
-                        "enum": ["png", "jpeg", "webp"],
-                        "description": "Image format ('png', 'jpeg', or 'webp'). Defaults to 'png'."
-                    },
-                    "scale": {
-                        "type": "number",
-                        "description": "Optional downscale factor between 0.01 and 1.0 (e.g. 0.5 for half resolution to reduce bandwidth/tokens)."
-                    },
-                    "maxDimension": {
-                        "type": "integer",
-                        "description": "Optional maximum width or height in pixels (preserves aspect ratio)."
-                    },
-                    "quality": {
-                        "type": "integer",
-                        "description": "Optional JPEG compression quality (1-100, defaults to 85)."
-                    },
-                    "outputPath": {
-                        "type": "string",
-                        "description": "Optional file path to write image to disk. If omitted, image is returned as base64."
-                    },
-                    "allowOverwrite": {
-                        "type": "boolean",
-                        "description": "Whether to allow overwriting an existing file at outputPath. Defaults to false to prevent accidental data loss."
-                    },
-                    "returnBase64": {
-                        "type": "boolean",
-                        "description": "Whether to return image base64 data in the response. Defaults to true if outputPath is omitted."
-                    },
-                    "redactions": {
-                        "type": "array",
-                        "description": "Optional list of regions to redact for privacy. Each entry can be an object with 'region' (e.g. '100,100,200,200') and optional 'effect' ('transparent', 'blackout', 'pixelate', 'blur'; default: 'transparent'), or a string in 'x,y,w,h[:effect]' format.",
-                        "items": {
-                            "oneOf": [
-                                { "type": "string" },
-                                {
-                                    "type": "object",
-                                    "properties": {
-                                        "region": { "type": "string" },
-                                        "effect": { "type": "string", "enum": ["transparent", "blackout", "pixelate", "blur"] }
-                                    },
-                                    "required": ["region"]
-                                }
-                            ]
-                        }
-                    },
-                    "maskWindows": {
-                        "type": "array",
-                        "description": "Optional list of window titles or IDs to redact from screen capture. Each entry can be 'ID|TITLE[:effect]' (e.g. '1Password', 'Terminal:blur', '1234:blackout').",
-                        "items": {
-                            "type": "string"
-                        }
-                    },
-                    "grid": {
-                        "type": "integer",
-                        "description": "Optional grid step in pixels (e.g. 100 or 50) to overlay visual grounding grid lines and coordinate anchors for AI agent visual localization."
-                    },
-                    "diffWith": {
-                        "type": "string",
-                        "description": "Optional previous image file path or Base64 data to compute visual differences and changed bounding box."
-                    },
-                    "diffThreshold": {
-                        "type": "integer",
-                        "description": "Optional pixel difference threshold (0-255, default: 16) for diff calculation to ignore minor noise."
-                    },
-                    "cropChanged": {
-                        "type": "boolean",
-                        "description": "Optional flag to crop output image to only the bounding box of changed pixels compared to 'diffWith'."
-                    },
-                    "highlightDiff": {
-                        "type": "boolean",
-                        "description": "Optional flag to highlight detected difference bounding box on the image."
-                    },
-                    "timestamp": {
-                        "type": "boolean",
-                        "description": "Optional flag to burn a timestamp watermark badge onto the output image."
-                    },
-                    "tag": {
-                        "type": "string",
-                        "description": "Optional custom text tag to burn onto the output image."
-                    },
-                    "waitChange": {
-                        "type": "boolean",
-                        "description": "Optional flag to wait for screen/window visual change before capturing (ideal for UI automation & click validation)."
-                    },
-                    "waitStableMs": {
-                        "type": "integer",
-                        "description": "Optional duration in milliseconds the screen must remain visually stable (no changes) before capturing (ideal for settling animations)."
-                    },
-                    "waitTimeoutMs": {
-                        "type": "integer",
-                        "description": "Optional timeout in milliseconds to wait for visual change before capturing (default: 5000)."
-                    },
-                    "waitIntervalMs": {
-                        "type": "integer",
-                        "description": "Optional polling interval in milliseconds between change detection checks (default: 100)."
-                    },
-                    "cursor": {
-                        "type": "boolean",
-                        "description": "Optional flag to capture and render mouse cursor arrow onto the screenshot."
-                    },
-                    "highlightCursor": {
-                        "type": "boolean",
-                        "description": "Optional flag to highlight mouse cursor with a vivid amber focus ring."
-                    },
-                    "som": {
-                        "type": "boolean",
-                        "description": "Optional flag to detect interactive UI elements and overlay Set-of-Mark (SoM) numbered badges."
-                    },
-                    "somThreshold": {
-                        "type": "integer",
-                        "description": "Optional edge sensitivity threshold (5-100, default: 25) for UI element detection."
-                    },
-                    "somMaxElements": {
-                        "type": "integer",
-                        "description": "Optional maximum number of UI elements to detect and mark (default: 50)."
-                    },
-                    "accessibility": {
-                        "type": "boolean",
-                        "description": "Optional flag to fuse OS accessibility tree semantics (role, label, state) with detected Set-of-Mark elements."
-                    },
-                    "excludeWindows": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional list of window titles or patterns to exclude and blackout completely from capture."
-                    },
-                    "findTemplate": {
-                        "type": "string",
-                        "description": "Optional file path or base64 data URI of a template/icon image to locate on the screenshot."
-                    },
-                    "templateThreshold": {
-                        "type": "number",
-                        "description": "Optional minimum confidence threshold (0.0-1.0, default: 0.85) for template matching."
-                    },
-                    "templateMaxMatches": {
-                        "type": "integer",
-                        "description": "Optional maximum number of matching occurrences to return (default: 1)."
-                    },
-                    "highlightTemplate": {
-                        "type": "boolean",
-                        "description": "Optional flag to highlight found template matches with bounding boxes and confidence score badges."
-                    },
-                    "clickAt": {
-                        "description": "Optional click target coordinate(s) in 'X,Y' or 'X,Y,LABEL' format (string or array of strings) to overlay visual ripple and target indicators."
-                    },
-                    "drag": {
-                        "description": "Optional drag trajectory coordinate(s) in 'X1,Y1,X2,Y2' or 'X1,Y1,X2,Y2,LABEL' format (string or array of strings) to overlay directional dashed trajectory arrows."
-                    },
-                    "allowMissingMask": {
-                        "type": "boolean",
-                        "description": "Optional flag to permit capture if a configured or requested mask window is missing or not visible."
-                    }
-                },
-                "additionalProperties": false
-            }),
+            input_schema: build_capture_screen_schema(),
         },
         crate::mcp::record::get_record_tool_definition(),
         crate::mcp::action::get_verify_action_tool_definition(),
         ToolDefinition {
             name: "doctor".to_string(),
             description: "Run hardware, display, and environment diagnostics to check screen capture availability.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }),
+            input_schema: build_object_schema(SchemaProps::new(), &[]),
         },
         ToolDefinition {
             name: "find_template".to_string(),
             description: "Locate a visual template or icon on the active screen or window and return its exact desktop coordinates and confidence score.".to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "template": {
-                        "type": "string",
-                        "description": "Required file path or base64 data URI of the target template/icon image to locate."
-                    },
-                    "threshold": {
-                        "type": "number",
-                        "description": "Optional minimum confidence score in range 0.0-1.0 (default: 0.85)."
-                    },
-                    "maxMatches": {
-                        "type": "integer",
-                        "description": "Optional maximum number of matching occurrences to return (default: 1)."
-                    },
-                    "monitor": {
-                        "type": "integer",
-                        "description": "Optional 0-indexed monitor index to search within."
-                    },
-                    "window": {
-                        "type": "string",
-                        "description": "Optional window title, decimal ID, or 0x-prefixed hex HWND to search within."
-                    },
-                    "hwnd": {
-                        "description": "Optional explicit window handle / ID (integer or hex/decimal string)."
-                    },
-                    "pid": {
-                        "type": "integer",
-                        "description": "Optional owning process ID filter for window targeting."
-                    },
-                    "process": {
-                        "type": "string",
-                        "description": "Optional process / application name filter for window targeting."
-                    },
-                    "exact": {
-                        "type": "boolean",
-                        "description": "Optional flag requiring exact case-insensitive window title / process matching."
-                    },
-                    "requireUnique": {
-                        "type": "boolean",
-                        "description": "Optional flag failing with structured AMBIGUOUS_WINDOW_MATCH candidate list if multiple windows match."
-                    },
-                    "includeNoise": {
-                        "type": "boolean",
-                        "description": "Optional flag to include OS/shell utility noise windows during non-ID window matching."
-                    },
-                    "noFallback": {
-                        "type": "boolean",
-                        "description": "Optional flag to fail fast instead of falling back to monitor-region cropping when direct window capture fails."
-                    },
-                    "captureTimeoutMs": {
-                        "type": "integer",
-                        "description": "Optional per-window capture timeout in milliseconds (100-60000, default: 3000)."
-                    },
-                    "region": {
-                        "type": "string",
-                        "description": "Optional region of interest (ROI) in 'X,Y,WIDTH,HEIGHT' format to accelerate matching and constrain search scope."
-                    },
-                    "waitTimeoutMs": {
-                        "type": "integer",
-                        "description": "Optional timeout in milliseconds to wait for template to appear before returning (default: 0 / immediate)."
-                    }
-                },
-                "required": ["template"],
-                "additionalProperties": false
-            }),
+            input_schema: build_find_template_schema(),
         },
         crate::mcp::session::get_session_tool_definition(),
     ]
@@ -410,105 +361,46 @@ pub fn execute_tool_call(name: &str, arguments: &serde_json::Value) -> ToolCallR
     match name {
         "list_monitors" => match capture::get_monitor_infos() {
             Ok(monitors) => json_tool_result(&monitors),
-            Err(e) => ToolCallResult {
-                content: vec![ToolContent::Text {
-                    text: format!("Failed to list monitors: {e}"),
-                }],
-                is_error: true,
-            },
+            Err(e) => tool_error(format!("Failed to list monitors: {e}")),
         },
         "list_windows" => {
-            let include_noise = arguments
-                .get("includeNoise")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let include_noise = parse_bool_arg(arguments, "includeNoise", false);
             match capture::get_window_infos_with_options(include_noise) {
                 Ok(windows) => json_tool_result(&windows),
-                Err(e) => ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!("Failed to list windows: {e}"),
-                    }],
-                    is_error: true,
-                },
+                Err(e) => tool_error(format!("Failed to list windows: {e}")),
             }
         }
-        "doctor" => {
-            let report = doctor::run_doctor();
-            json_tool_result(&report)
-        }
+        "doctor" => json_tool_result(&doctor::run_doctor()),
         "capture_screen" => execute_capture_tool(arguments),
         "record_screen" => execute_record_tool(arguments),
         "verify_action" => execute_verify_action_tool(arguments),
         "capture_session" => execute_capture_session_tool(arguments),
         "find_template" => execute_find_template_tool(arguments),
-        _ => ToolCallResult {
-            content: vec![ToolContent::Text {
-                text: format!("Unknown tool name: '{name}'"),
-            }],
-            is_error: true,
-        },
+        _ => tool_error(format!("Unknown tool name: '{name}'")),
     }
 }
 
 pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
-    let monitor = if let Some(m_val) = arguments.get("monitor") {
-        if let Some(idx) = m_val.as_u64() {
-            Some(idx as usize)
-        } else if let Some(s) = m_val.as_str() {
-            match s.trim().parse::<usize>() {
-                Ok(idx) => Some(idx),
-                Err(_) => {
-                    return ToolCallResult {
-                        content: vec![ToolContent::Text {
-                            text: format!(
-                                "Invalid monitor index '{s}': expected a non-negative integer"
-                            ),
-                        }],
-                        is_error: true,
-                    };
-                }
-            }
-        } else if !m_val.is_null() {
-            return ToolCallResult {
-                content: vec![ToolContent::Text {
-                    text: format!("Invalid monitor argument '{m_val}': expected integer index"),
-                }],
-                is_error: true,
-            };
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    execute_capture_tool_inner(arguments).unwrap_or_else(|err| err)
+}
 
-    let region = if let Some(reg_val) = arguments.get("region") {
-        if let Some(reg_str) = reg_val.as_str() {
-            match Region::from_str(reg_str) {
-                Ok(r) => Some(r),
-                Err(e) => {
-                    return ToolCallResult {
-                        content: vec![ToolContent::Text {
-                            text: format!("Invalid region '{reg_str}': {e}"),
-                        }],
-                        is_error: true,
-                    };
-                }
+fn execute_capture_tool_inner(
+    arguments: &serde_json::Value,
+) -> Result<ToolCallResult, ToolCallResult> {
+    let region = match arguments.get("region") {
+        None => None,
+        Some(v) if v.is_null() => None,
+        Some(v) => match v.as_str() {
+            Some(reg_str) => Some(
+                Region::from_str(reg_str)
+                    .map_err(|e| tool_error(format!("Invalid region '{reg_str}': {e}")))?,
+            ),
+            None => {
+                return Err(tool_error(format!(
+                    "Invalid region parameter '{v}': expected a string in 'x,y,w,h' format (e.g. '100,100,800,600')"
+                )));
             }
-        } else if !reg_val.is_null() {
-            return ToolCallResult {
-                content: vec![ToolContent::Text {
-                    text: format!(
-                        "Invalid region parameter '{reg_val}': expected a string in 'x,y,w,h' format (e.g. '100,100,800,600')"
-                    ),
-                }],
-                is_error: true,
-            };
-        } else {
-            None
-        }
-    } else {
-        None
+        },
     };
 
     let coords = match arguments.get("coords").and_then(|v| v.as_str()) {
@@ -516,373 +408,106 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
         _ => CoordMode::Logical,
     };
 
-    let explicit_format = match arguments.get("format") {
-        None => None,
-        Some(v) if v.is_null() => None,
-        Some(v) => match v.as_str() {
-            Some("png") => Some(ImageFormat::Png),
-            Some("jpeg") | Some("jpg") => Some(ImageFormat::Jpeg),
-            Some("webp") => Some(ImageFormat::Webp),
-            _ => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!("Invalid format '{v}': expected 'png', 'jpeg', or 'webp'"),
-                    }],
-                    is_error: true,
-                };
-            }
-        },
-    };
-
-    let scale = match arguments.get("scale") {
-        None => None,
-        Some(v) if v.is_null() => None,
-        Some(v) => match v.as_f64() {
-            Some(s) if s.is_finite() && (0.01..=1.0).contains(&s) => Some(s),
-            _ => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!(
-                            "Invalid scale '{v}': expected a positive number between 0.01 and 1.0"
-                        ),
-                    }],
-                    is_error: true,
-                };
-            }
-        },
-    };
-
-    let max_dimension = match parse_optional_u32_range(arguments, "maxDimension", 1, 16384) {
-        Ok(d) => d,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-
-    let quality = match parse_optional_u8_range(arguments, "quality", 1, 100) {
-        Ok(q) => q,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-
-    let png_compression = match parse_mcp_png_compression(arguments) {
-        Ok(p) => p,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-
-    let capture_timeout_ms = match parse_mcp_capture_timeout_ms(arguments) {
-        Ok(ms) => ms,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-
-    let allow_overwrite = arguments
-        .get("allowOverwrite")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let output_path = match arguments.get("outputPath") {
-        None => None,
-        Some(v) if v.is_null() => None,
-        Some(v) => match v.as_str() {
-            Some(s) => {
-                match validate_mcp_output_path(s, &["png", "jpg", "jpeg", "webp"], allow_overwrite)
-                {
-                    Ok(pb) => Some(pb),
-                    Err(e) => {
-                        return ToolCallResult {
-                            content: vec![ToolContent::Text {
-                                text: format!("Invalid outputPath: {e}"),
-                            }],
-                            is_error: true,
-                        };
-                    }
-                }
-            }
-            None => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!("Invalid outputPath '{v}': expected a string file path"),
-                    }],
-                    is_error: true,
-                };
-            }
-        },
-    };
+    let explicit_format = parse_mcp_image_format(arguments).map_err(tool_error)?;
+    let scale = parse_mcp_scale(arguments).map_err(tool_error)?;
+    let max_dimension =
+        parse_optional_u32_range(arguments, "maxDimension", 1, 16384).map_err(tool_error)?;
+    let quality = parse_optional_u8_range(arguments, "quality", 1, 100).map_err(tool_error)?;
+    let png_compression = parse_mcp_png_compression(arguments).map_err(tool_error)?;
+    let allow_overwrite = parse_bool_arg(arguments, "allowOverwrite", false);
+    let output_path =
+        parse_mcp_output_path(arguments, &["png", "jpg", "jpeg", "webp"], allow_overwrite)
+            .map_err(tool_error)?;
 
     let format = match &output_path {
-        Some(path) => match output::validate_and_infer_format(
+        Some(path) => output::validate_and_infer_format(
             &OutputDestination::File(path.clone()),
             explicit_format,
-        ) {
-            Ok(fmt) => fmt,
-            Err(e) => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!("Invalid format/outputPath combination: {e}"),
-                    }],
-                    is_error: true,
-                };
-            }
-        },
+        )
+        .map_err(|e| tool_error(format!("Invalid format/outputPath combination: {e}")))?,
         None => explicit_format.unwrap_or(ImageFormat::Png),
     };
 
-    let return_base64 = arguments
-        .get("returnBase64")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(output_path.is_none());
-
+    let return_base64 = parse_bool_arg(arguments, "returnBase64", output_path.is_none());
     if output_path.is_none() && !return_base64 {
-        return ToolCallResult {
-            content: vec![ToolContent::Text {
-                text: "Invalid capture request: either 'outputPath' must be provided or 'returnBase64' must be true.".to_string(),
-            }],
-            is_error: true,
-        };
+        return Err(tool_error(
+            "Invalid capture request: either 'outputPath' must be provided or 'returnBase64' must be true.",
+        ));
     }
 
-    let grid = match parse_optional_u32_range(arguments, "grid", 1, 4096) {
-        Ok(g) => g,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-    let diff_threshold = match parse_optional_u8_range(arguments, "diffThreshold", 0, 255) {
-        Ok(t) => t.unwrap_or(16),
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-    let crop_changed = arguments
-        .get("cropChanged")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let highlight_diff = arguments
-        .get("highlightDiff")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let timestamp = arguments
-        .get("timestamp")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let grid = parse_optional_u32_range(arguments, "grid", 1, 4096).map_err(tool_error)?;
+    let diff_threshold = parse_optional_u8_range(arguments, "diffThreshold", 0, 255)
+        .map_err(tool_error)?
+        .unwrap_or(16);
+    let crop_changed = parse_bool_arg(arguments, "cropChanged", false);
+    let highlight_diff = parse_bool_arg(arguments, "highlightDiff", false);
+    let timestamp = parse_bool_arg(arguments, "timestamp", false);
     let tag = arguments.get("tag").and_then(|v| v.as_str());
-    let wait_change = arguments
-        .get("waitChange")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let wait_stable_ms = match parse_optional_u32_range(arguments, "waitStableMs", 0, 60_000) {
-        Ok(ms) => ms.filter(|&v| v > 0).map(u64::from),
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-    let wait_timeout_ms = match parse_optional_u32_range(arguments, "waitTimeoutMs", 0, 60_000) {
-        Ok(ms) => ms.map(u64::from).unwrap_or(5000),
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-    let wait_interval_ms = match parse_optional_u32_range(arguments, "waitIntervalMs", 10, 5000) {
-        Ok(ms) => ms.map(u64::from).unwrap_or(100),
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-    let cursor_flag = arguments
-        .get("cursor")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let highlight_cursor_flag = arguments
-        .get("highlightCursor")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let som_flag = arguments
-        .get("som")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let som_threshold = match parse_optional_u8_range(arguments, "somThreshold", 5, 100) {
-        Ok(t) => t.unwrap_or(25),
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-    let som_max_elements = match parse_optional_u32_range(arguments, "somMaxElements", 1, 500) {
-        Ok(m) => m.unwrap_or(50) as usize,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-    let accessibility_flag = arguments
-        .get("accessibility")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let diff_with_str = arguments.get("diffWith").and_then(|v| v.as_str());
+    let wait_change = parse_bool_arg(arguments, "waitChange", false);
+    let wait_stable_ms = parse_optional_u32_range(arguments, "waitStableMs", 0, 60_000)
+        .map_err(tool_error)?
+        .filter(|&v| v > 0)
+        .map(u64::from);
+    let wait_timeout_ms = parse_optional_u32_range(arguments, "waitTimeoutMs", 0, 60_000)
+        .map_err(tool_error)?
+        .map(u64::from)
+        .unwrap_or(5000);
+    let wait_interval_ms = parse_optional_u32_range(arguments, "waitIntervalMs", 10, 5000)
+        .map_err(tool_error)?
+        .map(u64::from)
+        .unwrap_or(100);
+    let cursor_flag = parse_bool_arg(arguments, "cursor", false);
+    let highlight_cursor_flag = parse_bool_arg(arguments, "highlightCursor", false);
+    let som_flag = parse_bool_arg(arguments, "som", false);
+    let som_threshold = parse_optional_u8_range(arguments, "somThreshold", 5, 100)
+        .map_err(tool_error)?
+        .unwrap_or(25);
+    let som_max_elements = parse_optional_u32_range(arguments, "somMaxElements", 1, 500)
+        .map_err(tool_error)?
+        .unwrap_or(50) as usize;
+    let accessibility_flag = parse_bool_arg(arguments, "accessibility", false);
 
     // Validate and preload reference diff image early to fail fast before capture
-    let preloaded_diff_ref = if let Some(diff_str) = diff_with_str {
-        match load_untrusted_image_input(diff_str, "diffWith") {
-            Ok(img) => Some(img),
-            Err(e) => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!("Failed to open diff reference image '{diff_str}': {e}"),
-                    }],
-                    is_error: true,
-                };
-            }
-        }
-    } else {
-        None
+    let preloaded_diff_ref = match arguments.get("diffWith").and_then(|v| v.as_str()) {
+        Some(diff_str) => Some(
+            load_untrusted_image_input(diff_str, "diffWith").map_err(|e| {
+                tool_error(format!(
+                    "Failed to open diff reference image '{diff_str}': {e}"
+                ))
+            })?,
+        ),
+        None => None,
     };
 
-    let find_template_str = arguments.get("findTemplate").and_then(|v| v.as_str());
     let template_threshold = arguments
         .get("templateThreshold")
         .and_then(|v| v.as_f64())
         .unwrap_or(0.85) as f32;
-    let template_max_matches =
-        match parse_optional_u32_range(arguments, "templateMaxMatches", 1, 100) {
-            Ok(m) => m.unwrap_or(1) as usize,
-            Err(e) => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text { text: e }],
-                    is_error: true,
-                };
-            }
-        };
-    let highlight_template = arguments
-        .get("highlightTemplate")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let template_max_matches = parse_optional_u32_range(arguments, "templateMaxMatches", 1, 100)
+        .map_err(tool_error)?
+        .unwrap_or(1) as usize;
+    let highlight_template = parse_bool_arg(arguments, "highlightTemplate", false);
 
-    let preloaded_template_match = if let Some(tpl_str) = find_template_str {
-        let tpl_image = match load_untrusted_image_input(tpl_str, "findTemplate") {
-            Ok(img) => img,
-            Err(e) => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!("Failed to open template image '{tpl_str}': {e}"),
-                    }],
-                    is_error: true,
-                };
-            }
-        };
-
-        Some(crate::template::TemplateMatchOptions {
-            template: tpl_image,
-            threshold: template_threshold,
-            max_matches: template_max_matches,
-            highlight: highlight_template,
-        })
-    } else {
-        None
-    };
-
-    let privacy_policy = match parse_mcp_privacy_policy(arguments) {
-        Ok(p) => p,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
+    let preloaded_template_match = match arguments.get("findTemplate").and_then(|v| v.as_str()) {
+        Some(tpl_str) => {
+            let tpl_image = load_untrusted_image_input(tpl_str, "findTemplate").map_err(|e| {
+                tool_error(format!("Failed to open template image '{tpl_str}': {e}"))
+            })?;
+            Some(crate::template::TemplateMatchOptions {
+                template: tpl_image,
+                threshold: template_threshold,
+                max_matches: template_max_matches,
+                highlight: highlight_template,
+            })
         }
+        None => None,
     };
 
-    let around_cursor = match parse_optional_u32_range(arguments, "aroundCursor", 10, 4096) {
-        Ok(r) => r,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-
-    let all_monitors = arguments
-        .get("allMonitors")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let active_window = arguments
-        .get("activeWindow")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let client_only = arguments
-        .get("clientOnly")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let no_fallback = arguments
-        .get("noFallback")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let window_selector = match parse_mcp_window_selector(arguments) {
-        Ok(sel) => sel,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-
-    let win_opts = capture::WindowCaptureOptions {
-        client_only,
-        coords,
-        no_fallback,
-        capture_timeout_ms,
-        use_window_cache: true,
-    };
-
-    let target = if active_window {
-        capture::CaptureTarget::ActiveWindow { options: win_opts }
-    } else if all_monitors {
-        capture::CaptureTarget::AllMonitors
-    } else if let Some(selector) = window_selector {
-        capture::CaptureTarget::Window {
-            selector,
-            options: win_opts,
-        }
-    } else {
-        capture::CaptureTarget::Monitor { index: monitor }
-    };
+    let privacy_policy = parse_mcp_privacy_policy(arguments).map_err(tool_error)?;
+    let around_cursor =
+        parse_optional_u32_range(arguments, "aroundCursor", 10, 4096).map_err(tool_error)?;
+    let target =
+        parse_mcp_capture_target(arguments, coords, true, true, true, false).map_err(tool_error)?;
 
     let err_prefix = match target {
         capture::CaptureTarget::ActiveWindow { .. } => "Active window capture failed",
@@ -923,41 +548,31 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
         WaitCaptureErr::Capture(e) => capture_error_to_tool_result(err_prefix, e),
         WaitCaptureErr::Pipeline(e) => {
             let stage = e.stage.as_deref().unwrap_or("pipeline");
-            ToolCallResult {
-                content: vec![ToolContent::Text {
-                    text: format!("Image pipeline failed ({stage}): {}", e.message),
-                }],
-                is_error: true,
-            }
+            tool_error(format!("Image pipeline failed ({stage}): {}", e.message))
         }
     };
 
     let captured = if let Some(stable_ms) = wait_stable_ms {
-        match capture::wait_for_visual_stability(
+        capture::wait_for_visual_stability(
             &mut capture_once,
             diff_threshold,
             std::time::Duration::from_millis(stable_ms),
             std::time::Duration::from_millis(wait_timeout_ms),
             std::time::Duration::from_millis(wait_interval_ms),
-        ) {
-            Ok((c, _)) => c,
-            Err(err) => return render_wait_err(err),
-        }
+        )
+        .map(|(c, _)| c)
+        .map_err(render_wait_err)?
     } else if wait_change {
-        match capture::wait_for_visual_change(
+        capture::wait_for_visual_change(
             &mut capture_once,
             diff_threshold,
             std::time::Duration::from_millis(wait_timeout_ms),
             std::time::Duration::from_millis(wait_interval_ms),
-        ) {
-            Ok((c, _)) => c,
-            Err(err) => return render_wait_err(err),
-        }
+        )
+        .map(|(c, _)| c)
+        .map_err(render_wait_err)?
     } else {
-        match capture_once() {
-            Ok(c) => c,
-            Err(err) => return render_wait_err(err),
-        }
+        capture_once().map_err(render_wait_err)?
     };
 
     let image = captured.image;
@@ -968,26 +583,10 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
     let capture_warnings = captured.warnings;
 
     // Action overlays: click ripples and drag trajectories
-    let parsed_clicks =
-        match parse_markers(arguments.get("clickAt"), crate::action::parse_click_marker) {
-            Ok(c) => c,
-            Err(e) => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text { text: e }],
-                    is_error: true,
-                }
-            }
-        };
-    let parsed_drags = match parse_markers(arguments.get("drag"), crate::action::parse_drag_marker)
-    {
-        Ok(d) => d,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            }
-        }
-    };
+    let parsed_clicks = parse_markers(arguments.get("clickAt"), crate::action::parse_click_marker)
+        .map_err(tool_error)?;
+    let parsed_drags = parse_markers(arguments.get("drag"), crate::action::parse_drag_marker)
+        .map_err(tool_error)?;
 
     let pipeline_options = crate::pipeline::PipelineOptions {
         cursor: cursor_flag,
@@ -1036,24 +635,17 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
         warnings: capture_warnings,
     };
 
-    let pipeline_result = match crate::pipeline::execute_image_pipeline(
+    let pipeline_result = crate::pipeline::execute_image_pipeline(
         image,
         scale_factor,
         crop_offset,
         monitor_origin,
         &pipeline_options,
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            let stage = e.stage.as_deref().unwrap_or("pipeline");
-            return ToolCallResult {
-                content: vec![ToolContent::Text {
-                    text: format!("Image pipeline failed ({stage}): {}", e.message),
-                }],
-                is_error: true,
-            };
-        }
-    };
+    )
+    .map_err(|e| {
+        let stage = e.stage.as_deref().unwrap_or("pipeline");
+        tool_error(format!("Image pipeline failed ({stage}): {}", e.message))
+    })?;
 
     let image = pipeline_result.image;
     let cursor_info = pipeline_result.cursor;
@@ -1102,24 +694,15 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
 
     if let Some(ref path) = output_path {
         let destination = OutputDestination::File(path.clone());
-        let saved_path = match output::save_image_with_policy(
+        let saved_path = output::save_image_with_policy(
             &image,
             &destination,
             format,
             quality,
             png_compression,
             allow_overwrite,
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!("Failed to save image to '{}': {e}", path.display()),
-                    }],
-                    is_error: true,
-                };
-            }
-        };
+        )
+        .map_err(|e| tool_error(format!("Failed to save image to '{}': {e}", path.display())))?;
         content.push(ToolContent::Text {
             text: format!(
                 "Image successfully saved to: {} [captureMethod={}]",
@@ -1130,32 +713,15 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
     }
 
     if return_base64 {
-        let bytes =
-            match output::encode_image_bytes_with_options(&image, format, quality, png_compression)
-            {
-                Ok(b) => b,
-                Err(e) => {
-                    return ToolCallResult {
-                        content: vec![ToolContent::Text {
-                            text: format!("Failed to encode image as {format:?}: {e}"),
-                        }],
-                        is_error: true,
-                    };
-                }
-            };
+        let (img_content, size_bytes) = encode_image_to_tool_content(
+            &image,
+            format,
+            quality,
+            png_compression,
+            &format!("Failed to encode image as {format:?}"),
+        )?;
+        content.push(img_content);
 
-        let b64 = base64_encode(&bytes);
-        let mime_type = match format {
-            ImageFormat::Png => "image/png",
-            ImageFormat::Jpeg => "image/jpeg",
-            ImageFormat::Webp => "image/webp",
-            ImageFormat::Gif => "image/gif",
-        };
-
-        content.push(ToolContent::Image {
-            data: b64,
-            mime_type: mime_type.to_string(),
-        });
         let cursor_desc = if let Some(c) = cursor_info {
             format!(" [Cursor: x={}, y={}, visible={}]", c.x, c.y, c.visible)
         } else {
@@ -1173,123 +739,65 @@ pub fn execute_capture_tool(arguments: &serde_json::Value) -> ToolCallResult {
                 image.width(),
                 image.height(),
                 format,
-                bytes.len(),
+                size_bytes,
                 resolved_method
             ),
         });
     }
 
-    ToolCallResult {
+    Ok(ToolCallResult {
         content,
         is_error: false,
-    }
+    })
 }
 
 pub fn execute_find_template_tool(arguments: &serde_json::Value) -> ToolCallResult {
-    let tpl_str = match arguments.get("template").and_then(|v| v.as_str()) {
-        Some(s) if !s.trim().is_empty() => s.trim(),
-        _ => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text {
-                    text: "Missing or empty required parameter 'template'".to_string(),
-                }],
-                is_error: true,
-            };
-        }
-    };
+    execute_find_template_tool_inner(arguments).unwrap_or_else(|err| err)
+}
+
+fn execute_find_template_tool_inner(
+    arguments: &serde_json::Value,
+) -> Result<ToolCallResult, ToolCallResult> {
+    let tpl_str = arguments
+        .get("template")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| tool_error("Missing or empty required parameter 'template'"))?;
 
     let threshold = arguments
         .get("threshold")
         .and_then(|v| v.as_f64())
         .unwrap_or(0.85) as f32;
-    let max_matches = match parse_optional_u32_range(arguments, "maxMatches", 1, 100) {
-        Ok(m) => m.unwrap_or(1) as usize,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-    let monitor = match parse_optional_u32_range(arguments, "monitor", 0, u32::MAX) {
-        Ok(m) => m.map(|v| v as usize),
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-    let window_selector = match parse_mcp_window_selector(arguments) {
-        Ok(sel) => sel,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-    let no_fallback = arguments
-        .get("noFallback")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let capture_timeout_ms = match parse_mcp_capture_timeout_ms(arguments) {
-        Ok(ms) => ms,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
-    let wait_timeout_ms = match parse_optional_u32_range(arguments, "waitTimeoutMs", 0, 60_000) {
-        Ok(ms) => ms.map(u64::from).unwrap_or(0),
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
+    let max_matches = parse_optional_u32_range(arguments, "maxMatches", 1, 100)
+        .map_err(tool_error)?
+        .unwrap_or(1) as usize;
+    let monitor = parse_mcp_monitor(arguments).map_err(tool_error)?;
+    let window_selector = parse_mcp_window_selector(arguments).map_err(tool_error)?;
+    let no_fallback = parse_bool_arg(arguments, "noFallback", false);
+    let capture_timeout_ms = parse_mcp_capture_timeout_ms(arguments).map_err(tool_error)?;
+    let wait_timeout_ms = parse_optional_u32_range(arguments, "waitTimeoutMs", 0, 60_000)
+        .map_err(tool_error)?
+        .map(u64::from)
+        .unwrap_or(0);
 
     let roi = match arguments.get("region").or_else(|| arguments.get("roi")) {
         None => None,
         Some(v) if v.is_null() => None,
         Some(v) => match v.as_str() {
-            Some(s) => match s.parse::<Region>() {
-                Ok(r) => Some(r),
-                Err(e) => {
-                    return ToolCallResult {
-                        content: vec![ToolContent::Text {
-                            text: format!("Invalid region '{s}': {e}"),
-                        }],
-                        is_error: true,
-                    };
-                }
-            },
+            Some(s) => Some(
+                s.parse::<Region>()
+                    .map_err(|e| tool_error(format!("Invalid region '{s}': {e}")))?,
+            ),
             None => {
-                return ToolCallResult {
-                    content: vec![ToolContent::Text {
-                        text: format!(
-                            "Invalid region parameter '{v}': expected a string in 'x,y,w,h' format"
-                        ),
-                    }],
-                    is_error: true,
-                };
+                return Err(tool_error(format!(
+                    "Invalid region parameter '{v}': expected a string in 'x,y,w,h' format"
+                )));
             }
         },
     };
 
-    // Load template image (base64 or file path) safely
-    let tpl_img = match load_untrusted_image_input(tpl_str, "template") {
-        Ok(img) => img,
-        Err(e) => {
-            return ToolCallResult {
-                content: vec![ToolContent::Text { text: e }],
-                is_error: true,
-            };
-        }
-    };
+    let tpl_img = load_untrusted_image_input(tpl_str, "template").map_err(tool_error)?;
 
     enum FindTemplateErr {
         Capture(&'static str, capture::CaptureError),
@@ -1305,27 +813,29 @@ pub fn execute_find_template_tool(arguments: &serde_json::Value) -> ToolCallResu
                 capture_timeout_ms,
                 use_window_cache: true,
             };
-            match capture::capture_window_by_selector(selector, None, win_opts) {
-                Ok(c) => (
-                    c.image,
-                    c.scale_factor,
-                    c.crop_offset,
-                    c.window_origin,
-                    (c.window_id != 0).then_some(c.window_id),
-                ),
-                Err(e) => return Err(FindTemplateErr::Capture("Failed to capture window", e)),
-            }
+            capture::capture_window_by_selector(selector, None, win_opts)
+                .map(|c| {
+                    (
+                        c.image,
+                        c.scale_factor,
+                        c.crop_offset,
+                        c.window_origin,
+                        (c.window_id != 0).then_some(c.window_id),
+                    )
+                })
+                .map_err(|e| FindTemplateErr::Capture("Failed to capture window", e))?
         } else {
-            match capture::capture_screen_with_details(monitor, None, CoordMode::Physical) {
-                Ok(c) => (
-                    c.image,
-                    c.scale_factor,
-                    c.crop_offset,
-                    c.monitor_origin,
-                    None,
-                ),
-                Err(e) => return Err(FindTemplateErr::Capture("Failed to capture screen", e)),
-            }
+            capture::capture_screen_with_details(monitor, None, CoordMode::Physical)
+                .map(|c| {
+                    (
+                        c.image,
+                        c.scale_factor,
+                        c.crop_offset,
+                        c.monitor_origin,
+                        None,
+                    )
+                })
+                .map_err(|e| FindTemplateErr::Capture("Failed to capture screen", e))?
         };
 
         let (image, scale_factor, crop_offset, origin, target_window_id) = captured;
@@ -1387,10 +897,7 @@ pub fn execute_find_template_tool(arguments: &serde_json::Value) -> ToolCallResu
 
     let render_err = |err: FindTemplateErr| match err {
         FindTemplateErr::Capture(prefix, e) => capture_error_to_tool_result(prefix, e),
-        FindTemplateErr::Message(msg) => ToolCallResult {
-            content: vec![ToolContent::Text { text: msg }],
-            is_error: true,
-        },
+        FindTemplateErr::Message(msg) => tool_error(msg),
     };
 
     let matches = if wait_timeout_ms > 0 {
@@ -1399,40 +906,25 @@ pub fn execute_find_template_tool(arguments: &serde_json::Value) -> ToolCallResu
         let poll_interval = std::time::Duration::from_millis(50);
         loop {
             match capture_and_search() {
-                Ok(m) => {
-                    if !m.is_empty() || start_time.elapsed() >= timeout {
-                        break m;
-                    }
-                }
-                Err(e) => {
-                    if start_time.elapsed() >= timeout {
-                        return render_err(e);
-                    }
-                }
+                Ok(m) if !m.is_empty() || start_time.elapsed() >= timeout => break m,
+                Ok(_) => {}
+                Err(e) if start_time.elapsed() >= timeout => return Err(render_err(e)),
+                Err(_) => {}
             }
             std::thread::sleep(poll_interval);
         }
     } else {
-        match capture_and_search() {
-            Ok(m) => m,
-            Err(e) => return render_err(e),
-        }
+        capture_and_search().map_err(render_err)?
     };
 
-    match serde_json::to_string_pretty(&matches) {
-        Ok(json_str) => ToolCallResult {
-            content: vec![ToolContent::Text {
-                text: format!("Template Matches:\n{json_str}"),
-            }],
-            is_error: false,
-        },
-        Err(e) => ToolCallResult {
-            content: vec![ToolContent::Text {
-                text: format!("Failed to serialize match results: {e}"),
-            }],
-            is_error: true,
-        },
-    }
+    let json_str = serde_json::to_string_pretty(&matches)
+        .map_err(|e| tool_error(format!("Failed to serialize match results: {e}")))?;
+    Ok(ToolCallResult {
+        content: vec![ToolContent::Text {
+            text: format!("Template Matches:\n{json_str}"),
+        }],
+        is_error: false,
+    })
 }
 
 pub use crate::mcp::action::execute_verify_action_tool;

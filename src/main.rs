@@ -35,8 +35,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-const MAX_CLI_IMAGE_DIMENSION: u32 = 16_384;
-const MAX_CLI_IMAGE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_RECORDING_FRAMES: u32 = 900;
 const MAX_RECORDING_BYTES: u64 = 100 * 1024 * 1024;
 
@@ -44,24 +42,7 @@ static RECORDING_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Safely open and decode an image from disk with decompression-bomb protection limits.
 fn open_bounded_image(path: &Path) -> Result<DynamicImage, String> {
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_CLI_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_CLI_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_CLI_IMAGE_ALLOC_BYTES);
-
-    let mut reader = image::ImageReader::open(path).map_err(|e| e.to_string())?;
-    reader.limits(limits);
-    let img = reader.decode().map_err(|e| e.to_string())?;
-    if img.width() > MAX_CLI_IMAGE_DIMENSION || img.height() > MAX_CLI_IMAGE_DIMENSION {
-        return Err(format!(
-            "Image dimensions ({}x{}) exceed maximum allowed size ({}x{})",
-            img.width(),
-            img.height(),
-            MAX_CLI_IMAGE_DIMENSION,
-            MAX_CLI_IMAGE_DIMENSION
-        ));
-    }
-    Ok(img)
+    mcp::validation::load_bounded_image_file(path)
 }
 
 fn has_privacy_rules(args: &Cli) -> bool {

@@ -163,58 +163,50 @@ fn capture_and_sanitize_resource(
     Ok(res.image)
 }
 
-pub fn read_resource(uri: &str) -> Result<ResourceReadResult, JsonRpcError> {
+enum ParsedScreenResource {
+    Diagnostics,
+    Capture {
+        target: capture::CaptureTarget,
+        context: String,
+    },
+}
+
+fn parse_screen_resource(uri: &str) -> Result<ParsedScreenResource, JsonRpcError> {
     if uri == "screen://current" || uri == "screen://primary" {
-        let image = capture_and_sanitize_resource(
-            capture::CaptureTarget::Monitor { index: None },
-            &format!("current screen for '{uri}'"),
-        )?;
-        image_to_blob_resource(uri, &image)
+        Ok(ParsedScreenResource::Capture {
+            target: capture::CaptureTarget::Monitor { index: None },
+            context: format!("current screen for '{uri}'"),
+        })
     } else if uri == "screen://all" || uri == "screen://panorama" {
-        let image = capture_and_sanitize_resource(
-            capture::CaptureTarget::AllMonitors,
-            &format!("all monitors panorama for '{uri}'"),
-        )?;
-        image_to_blob_resource(uri, &image)
+        Ok(ParsedScreenResource::Capture {
+            target: capture::CaptureTarget::AllMonitors,
+            context: format!("all monitors panorama for '{uri}'"),
+        })
     } else if let Some(idx_str) = uri.strip_prefix("screen://monitor/") {
         let monitor_idx: usize = idx_str.trim().parse().map_err(|_| JsonRpcError {
             code: -32602,
             message: format!("Invalid monitor index '{idx_str}' in URI '{uri}'"),
             data: None,
         })?;
-        let image = capture_and_sanitize_resource(
-            capture::CaptureTarget::Monitor {
+        Ok(ParsedScreenResource::Capture {
+            target: capture::CaptureTarget::Monitor {
                 index: Some(monitor_idx),
             },
-            &format!("monitor #{monitor_idx} for '{uri}'"),
-        )?;
-        image_to_blob_resource(uri, &image)
+            context: format!("monitor #{monitor_idx} for '{uri}'"),
+        })
     } else if let Some(win_id_str) = uri.strip_prefix("screen://window/") {
-        let image = capture_and_sanitize_resource(
-            capture::CaptureTarget::Window {
+        Ok(ParsedScreenResource::Capture {
+            target: capture::CaptureTarget::Window {
                 selector: capture::WindowSelector::from_query(win_id_str),
                 options: capture::WindowCaptureOptions {
                     use_window_cache: true,
                     ..Default::default()
                 },
             },
-            &format!("window for '{uri}'"),
-        )?;
-        image_to_blob_resource(uri, &image)
-    } else if uri == "screen://diagnostics" || uri == "screen://doctor" {
-        let report = doctor::run_doctor();
-        let text = serde_json::to_string_pretty(&report).map_err(|e| JsonRpcError {
-            code: -32000,
-            message: format!("Failed to serialize diagnostics report: {e}"),
-            data: None,
-        })?;
-        Ok(ResourceReadResult {
-            contents: vec![ResourceContent::Text {
-                uri: uri.to_string(),
-                mime_type: Some("application/json".to_string()),
-                text,
-            }],
+            context: format!("window for '{uri}'"),
         })
+    } else if uri == "screen://diagnostics" || uri == "screen://doctor" {
+        Ok(ParsedScreenResource::Diagnostics)
     } else {
         Err(JsonRpcError {
             code: -32002,
@@ -224,56 +216,48 @@ pub fn read_resource(uri: &str) -> Result<ResourceReadResult, JsonRpcError> {
     }
 }
 
+pub fn read_resource(uri: &str) -> Result<ResourceReadResult, JsonRpcError> {
+    match parse_screen_resource(uri)? {
+        ParsedScreenResource::Capture { target, context } => {
+            let image = capture_and_sanitize_resource(target, &context)?;
+            image_to_blob_resource(uri, &image)
+        }
+        ParsedScreenResource::Diagnostics => {
+            let report = doctor::run_doctor();
+            let text = serde_json::to_string_pretty(&report).map_err(|e| JsonRpcError {
+                code: -32000,
+                message: format!("Failed to serialize diagnostics report: {e}"),
+                data: None,
+            })?;
+            Ok(ResourceReadResult {
+                contents: vec![ResourceContent::Text {
+                    uri: uri.to_string(),
+                    mime_type: Some("application/json".to_string()),
+                    text,
+                }],
+            })
+        }
+    }
+}
+
 /// Compute a lightweight state fingerprint for a resource URI to determine whether its content has changed.
 pub fn compute_resource_fingerprint(uri: &str) -> Option<u64> {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
 
-    if uri == "screen://diagnostics" || uri == "screen://doctor" {
-        let report = doctor::run_doctor();
-        if let Ok(json) = serde_json::to_string(&report) {
+    match parse_screen_resource(uri).ok()? {
+        ParsedScreenResource::Diagnostics => {
+            let report = doctor::run_doctor();
+            let json = serde_json::to_string(&report).ok()?;
             let mut hasher = DefaultHasher::new();
             json.hash(&mut hasher);
-            return Some(hasher.finish());
+            Some(hasher.finish())
         }
-        return None;
-    }
-
-    if uri == "screen://current" || uri == "screen://primary" {
-        if let Ok(img) =
-            capture_and_sanitize_resource(capture::CaptureTarget::Monitor { index: None }, uri)
-        {
-            return Some(hash_image_sample(&img));
-        }
-    } else if uri == "screen://all" || uri == "screen://panorama" {
-        if let Ok(img) = capture_and_sanitize_resource(capture::CaptureTarget::AllMonitors, uri) {
-            return Some(hash_image_sample(&img));
-        }
-    } else if let Some(idx_str) = uri.strip_prefix("screen://monitor/") {
-        if let Ok(idx) = idx_str.trim().parse::<usize>() {
-            if let Ok(img) = capture_and_sanitize_resource(
-                capture::CaptureTarget::Monitor { index: Some(idx) },
-                uri,
-            ) {
-                return Some(hash_image_sample(&img));
-            }
-        }
-    } else if let Some(win_id_str) = uri.strip_prefix("screen://window/") {
-        if let Ok(img) = capture_and_sanitize_resource(
-            capture::CaptureTarget::Window {
-                selector: capture::WindowSelector::from_query(win_id_str),
-                options: capture::WindowCaptureOptions {
-                    use_window_cache: true,
-                    ..Default::default()
-                },
-            },
-            uri,
-        ) {
-            return Some(hash_image_sample(&img));
+        ParsedScreenResource::Capture { target, .. } => {
+            let img = capture_and_sanitize_resource(target, uri).ok()?;
+            Some(hash_image_sample(&img))
         }
     }
-
-    None
 }
 
 /// Compute a robust grid-based sample hash across the image buffer (dimensions + 16x16 spatial tiles).
