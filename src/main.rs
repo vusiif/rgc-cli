@@ -186,7 +186,10 @@ fn create_recording_temp_file(dest_path: &Path) -> Result<(PathBuf, fs::File), A
 
     for _ in 0..100 {
         let seq = RECORDING_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let ts = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let temp_path = parent.join(format!(
             ".tmp_rgc_rec_{}_{}_{}.tmp",
             std::process::id(),
@@ -812,11 +815,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
         None
     };
 
-    let diff_ref_for_tiles = if args.tile_diff {
-        diff_ref.clone()
-    } else {
-        None
-    };
+    let diff_ref_arc = diff_ref.map(std::sync::Arc::new);
 
     let pipeline_options = pipeline::PipelineOptions {
         cursor: args.cursor,
@@ -828,8 +827,8 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
         coords_mode: args.coords,
         scale: args.scale,
         max_dimension: args.max_dimension,
-        diff_ref,
-        diff_ref_arc: None,
+        diff_ref: None,
+        diff_ref_arc,
         retain_pre_diff_image: args.tile_diff,
         diff_threshold: args.diff_threshold,
         crop_changed: args.crop_changed,
@@ -880,7 +879,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
     }
 
     let tile_diff_result = if args.tile_diff {
-        diff_ref_for_tiles.as_ref().map(|ref_image| {
+        pipeline_options.diff_ref_arc.as_deref().map(|ref_image| {
             let tile_source = pre_diff_image.as_ref().unwrap_or(&dynamic_image);
             crate::transform::calculate_tile_diff(
                 tile_source,

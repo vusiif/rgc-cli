@@ -84,29 +84,19 @@ pub fn detect_ui_elements_from_rgba(
         std::mem::swap(&mut curr_lum, &mut next_lum);
     }
 
-    // Step 2: Binary block mask with threshold
-    let mut active_blocks = vec![false; (grid_w * grid_h) as usize];
+    // Step 2: Binary block mask with morphological dilation (connects borders with internal button text/icons)
+    let mut dilated = vec![false; (grid_w * grid_h) as usize];
     for by in 0..grid_h {
         for bx in 0..grid_w {
-            let idx = (by * grid_w + bx) as usize;
-            if block_edges[idx] >= 2 {
-                active_blocks[idx] = true;
-            }
-        }
-    }
-
-    // Morphological dilation (connects borders with internal button text/icons)
-    let mut dilated = active_blocks.clone();
-    for by in 0..grid_h {
-        for bx in 0..grid_w {
-            if active_blocks[(by * grid_w + bx) as usize] {
-                for dy in -1i32..=1 {
-                    for dx in -1i32..=1 {
-                        let ny = by as i32 + dy;
-                        let nx = bx as i32 + dx;
-                        if ny >= 0 && ny < grid_h as i32 && nx >= 0 && nx < grid_w as i32 {
-                            dilated[(ny as u32 * grid_w + nx as u32) as usize] = true;
-                        }
+            if block_edges[(by * grid_w + bx) as usize] >= 2 {
+                let y_start = by.saturating_sub(1);
+                let y_end = (by + 1).min(grid_h - 1);
+                let x_start = bx.saturating_sub(1);
+                let x_end = (bx + 1).min(grid_w - 1);
+                for ny in y_start..=y_end {
+                    let row = (ny * grid_w) as usize;
+                    for nx in x_start..=x_end {
+                        dilated[row + nx as usize] = true;
                     }
                 }
             }
@@ -259,18 +249,31 @@ pub fn draw_som_overlay_in_place(rgba: &mut image::RgbaImage, elements: &[UiElem
 
         let x0 = elem.x.min(img_w);
         let y0 = elem.y.min(img_h);
-        let x1 = (elem.x + elem.width).min(img_w);
-        let y1 = (elem.y + elem.height).min(img_h);
+        let x1 = elem.x.saturating_add(elem.width).min(img_w);
+        let y1 = elem.y.saturating_add(elem.height).min(img_h);
 
-        // Draw 2px rectangular border
-        for py in y0..y1 {
-            for px in x0..x1 {
-                let is_top = py < (y0 + border_thickness);
-                let is_bottom = py >= y1.saturating_sub(border_thickness);
-                let is_left = px < (x0 + border_thickness);
-                let is_right = px >= x1.saturating_sub(border_thickness);
+        // Draw 2px rectangular border using 4 non-overlapping edge strips O(w + h)
+        if x0 < x1 && y0 < y1 {
+            let top_end = y0.saturating_add(border_thickness).min(y1);
+            let bottom_start = y1.saturating_sub(border_thickness).max(top_end);
+            let left_end = x0.saturating_add(border_thickness).min(x1);
+            let right_start = x1.saturating_sub(border_thickness).max(left_end);
 
-                if is_top || is_bottom || is_left || is_right {
+            for py in y0..top_end {
+                for px in x0..x1 {
+                    rgba.put_pixel(px, py, color);
+                }
+            }
+            for py in bottom_start..y1 {
+                for px in x0..x1 {
+                    rgba.put_pixel(px, py, color);
+                }
+            }
+            for py in top_end..bottom_start {
+                for px in x0..left_end {
+                    rgba.put_pixel(px, py, color);
+                }
+                for px in right_start..x1 {
                     rgba.put_pixel(px, py, color);
                 }
             }

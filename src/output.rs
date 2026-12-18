@@ -520,7 +520,10 @@ fn create_unique_temp_file(
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = SEQUENCE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let temp_name = format!(".tmp_{pid}_{seq}_{nanos}.{ext}.tmp");
         let temp_path = parent.join(temp_name);
         match fs::OpenOptions::new()

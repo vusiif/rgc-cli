@@ -636,10 +636,7 @@ where
 
     loop {
         let captured = capture_fn()?;
-        let target_rgba = match &captured.image {
-            DynamicImage::ImageRgba8(rgba) => rgba.clone(),
-            other => other.to_rgba8(),
-        };
+        let target_rgba = crate::transform::borrow_or_convert_rgba8(&captured.image);
         let matches =
             find_template_matches_in_roi(&target_rgba, template, roi, threshold, max_matches);
         if !matches.is_empty() {

@@ -186,7 +186,10 @@ fn create_unique_record_temp_file(
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let temp_name = format!(".tmp_rec_{pid}_{seq}_{nanos}.tmp");
         let temp_path = parent.join(temp_name);
         match std::fs::OpenOptions::new()
