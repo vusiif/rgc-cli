@@ -1,4 +1,4 @@
-use image::{DynamicImage, RgbaImage};
+use image::DynamicImage;
 use log::debug;
 use xcap::Monitor;
 
@@ -54,22 +54,6 @@ pub fn find_primary_monitor_index(monitors: &[Monitor]) -> usize {
         }
     }
     0
-}
-
-/// Capture the primary monitor and return raw RGBA image data in memory.
-#[allow(dead_code)]
-pub fn capture_primary_monitor() -> Result<RgbaImage, CaptureError> {
-    let monitors = get_monitors()?;
-    if monitors.is_empty() {
-        return Err(CaptureError::NoMonitorsFound);
-    }
-
-    let primary_idx = find_primary_monitor_index(&monitors);
-    debug!("Capturing primary monitor at index {}", primary_idx);
-
-    monitors[primary_idx]
-        .capture_image()
-        .map_err(CaptureError::CaptureFailed)
 }
 
 /// Capture a screenshot with complete display metrics, origin coordinates, and crop offsets.
@@ -170,16 +154,6 @@ pub fn capture_screen_with_details(
     })
 }
 
-/// Capture a screenshot from a specific monitor index (or primary by default),
-/// optionally cropping to a specified region according to the chosen coordinate mode.
-pub fn capture_screen(
-    monitor_index: Option<usize>,
-    region: Option<&Region>,
-    coords: CoordMode,
-) -> Result<DynamicImage, CaptureError> {
-    capture_screen_with_details(monitor_index, region, coords).map(|c| c.image)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,8 +167,9 @@ mod tests {
         let infos = get_monitor_infos().expect("Should query monitor info");
         assert_eq!(infos.len(), monitors.len());
 
-        let primary_img =
-            capture_primary_monitor().expect("Capture primary monitor should succeed");
+        let primary_img = capture_screen_with_details(None, None, CoordMode::Logical)
+            .expect("Capture primary monitor should succeed")
+            .image;
         assert!(primary_img.width() > 0);
         assert!(primary_img.height() > 0);
     }
@@ -209,20 +184,23 @@ mod tests {
             height: 100,
         };
 
-        let captured = capture_screen(Some(0), Some(&region), CoordMode::Logical)
-            .expect("Capture with region should succeed");
+        let captured = capture_screen_with_details(Some(0), Some(&region), CoordMode::Logical)
+            .expect("Capture with region should succeed")
+            .image;
         assert!(captured.width() >= 100);
         assert!(captured.height() >= 100);
     }
 
     #[test]
     fn test_capture_screen_invalid_monitor_index() {
-        match capture_screen(Some(9999), None, CoordMode::Logical) {
+        match capture_screen_with_details(Some(9999), None, CoordMode::Logical) {
             Err(CaptureError::MonitorNotFound(idx, _)) => assert_eq!(idx, 9999),
             Err(CaptureError::NoMonitorsFound) | Err(CaptureError::ListMonitorsFailed(_)) => {
                 // In headless CI environments (e.g. GitHub Actions), no physical displays are connected.
             }
-            Ok(_) => panic!("Expected capture_screen to fail with invalid monitor index"),
+            Ok(_) => {
+                panic!("Expected capture_screen_with_details to fail with invalid monitor index")
+            }
             Err(other) => panic!("Expected MonitorNotFound or NoMonitorsFound, got: {other:?}"),
         }
     }

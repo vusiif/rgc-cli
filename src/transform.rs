@@ -223,26 +223,6 @@ pub fn apply_redaction(
     }
 }
 
-/// Apply a list of redaction masks to a DynamicImage.
-pub fn apply_redactions(
-    image: DynamicImage,
-    masks: &[(u32, u32, u32, u32, MaskEffect)],
-) -> DynamicImage {
-    if masks.is_empty() {
-        return image;
-    }
-
-    let mut rgba = image.into_rgba8();
-    for &(x, y, w, h, effect) in masks {
-        debug!(
-            "Applying redaction: x={}, y={}, w={}, h={}, effect={:?}",
-            x, y, w, h, effect
-        );
-        apply_redaction(&mut rgba, x, y, w, h, effect);
-    }
-    DynamicImage::ImageRgba8(rgba)
-}
-
 // 3x5 bitmap font for '0'..='9', ',', and '-' (used for visual grounding grid coordinates)
 #[rustfmt::skip]
 const FONT_3X5_DIGITS: [[u8; 5]; 10] = [
@@ -429,17 +409,6 @@ pub fn apply_grid_overlay_in_place(rgba: &mut image::RgbaImage, step: u32) {
         }
         iy += step;
     }
-}
-
-/// Overlay visual grounding grid lines and coordinate anchors for AI agent localization.
-pub fn apply_grid_overlay(image: DynamicImage, step: u32) -> DynamicImage {
-    if step < 10 {
-        return image;
-    }
-
-    let mut rgba = image.into_rgba8();
-    apply_grid_overlay_in_place(&mut rgba, step);
-    DynamicImage::ImageRgba8(rgba)
 }
 
 /// Compare current image against a reference image and calculate bounding box of differences.
@@ -815,18 +784,6 @@ pub fn highlight_diff_bbox_in_place(
     draw_label_3x5(rgba, x0, label_y, &label, label_fg, label_bg);
 }
 
-/// Draw a prominent bounding box around visual differences on the image.
-pub fn highlight_diff_bbox(
-    image: DynamicImage,
-    bbox: &DiffBBox,
-    stroke_width: u32,
-    box_color: Option<image::Rgba<u8>>,
-) -> DynamicImage {
-    let mut rgba = image.into_rgba8();
-    highlight_diff_bbox_in_place(&mut rgba, bbox, stroke_width, box_color);
-    DynamicImage::ImageRgba8(rgba)
-}
-
 /// Watermark position options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WatermarkPosition {
@@ -882,18 +839,6 @@ pub fn apply_watermark_and_tag_in_place(
     let bg = image::Rgba([0, 0, 0, 200]);
 
     draw_label_3x5(rgba, start_x, start_y, &text, fg, bg);
-}
-
-/// Overlay timestamp and/or custom tag badge onto image.
-pub fn apply_watermark_and_tag(
-    image: DynamicImage,
-    timestamp: Option<&str>,
-    tag: Option<&str>,
-    position: WatermarkPosition,
-) -> DynamicImage {
-    let mut rgba = image.into_rgba8();
-    apply_watermark_and_tag_in_place(&mut rgba, timestamp, tag, position);
-    DynamicImage::ImageRgba8(rgba)
 }
 
 /// Draw an overlaid mouse cursor arrow (with optional focus halo ring) onto an RGBA canvas in-place.
@@ -984,19 +929,6 @@ pub fn draw_cursor_overlay_in_place(
             }
         }
     }
-}
-
-/// Draw an overlaid mouse cursor arrow (with optional focus halo ring) onto the canvas.
-/// Uses pure Safe Rust, alpha-blends with the existing background, and clamps to canvas boundaries.
-pub fn draw_cursor_overlay(
-    image: DynamicImage,
-    cursor_x: i32,
-    cursor_y: i32,
-    highlight: bool,
-) -> DynamicImage {
-    let mut rgba = image.into_rgba8();
-    draw_cursor_overlay_in_place(&mut rgba, cursor_x, cursor_y, highlight);
-    DynamicImage::ImageRgba8(rgba)
 }
 
 #[cfg(test)]
@@ -1092,16 +1024,13 @@ mod tests {
 
     #[test]
     fn test_apply_redactions_wrapper() {
-        let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(
-            50,
-            50,
-            image::Rgba([100, 100, 100, 255]),
-        ));
-        let masks = vec![
+        let mut rgba = RgbaImage::from_pixel(50, 50, image::Rgba([100, 100, 100, 255]));
+        for &(x, y, w, h, effect) in &[
             (0, 0, 10, 10, MaskEffect::Transparent),
             (20, 20, 10, 10, MaskEffect::Blackout),
-        ];
-        let rgba = apply_redactions(img, &masks).into_rgba8();
+        ] {
+            apply_redaction(&mut rgba, x, y, w, h, effect);
+        }
         assert_eq!(rgba.get_pixel(0, 0), &image::Rgba([0, 0, 0, 0]));
         assert_eq!(rgba.get_pixel(20, 20), &image::Rgba([0, 0, 0, 255]));
         assert_eq!(rgba.get_pixel(40, 40), &image::Rgba([100, 100, 100, 255]));
@@ -1109,20 +1038,18 @@ mod tests {
 
     #[test]
     fn test_apply_grid_overlay() {
-        let img =
-            DynamicImage::ImageRgba8(RgbaImage::from_pixel(200, 200, image::Rgba([0, 0, 0, 255])));
-        let with_grid = apply_grid_overlay(img, 50);
-        let rgba = with_grid.into_rgba8();
+        let mut rgba = RgbaImage::from_pixel(200, 200, image::Rgba([0, 0, 0, 255]));
+        apply_grid_overlay_in_place(&mut rgba, 50);
 
         // Pixel at (50, 50) is crosshair center
         assert_eq!(rgba.get_pixel(50, 50), &image::Rgba([255, 70, 70, 220]));
         // Label starts at (52, 52), background is dark alpha blend, character pixels are white
         assert_ne!(rgba.get_pixel(53, 53), &image::Rgba([0, 0, 0, 255]));
         // Step below 10 is ignored
-        let orig =
-            DynamicImage::ImageRgba8(RgbaImage::from_pixel(50, 50, image::Rgba([1, 2, 3, 255])));
-        let unchanged = apply_grid_overlay(orig.clone(), 5);
-        assert_eq!(orig.into_rgba8(), unchanged.into_rgba8());
+        let orig = RgbaImage::from_pixel(50, 50, image::Rgba([1, 2, 3, 255]));
+        let mut unchanged = orig.clone();
+        apply_grid_overlay_in_place(&mut unchanged, 5);
+        assert_eq!(orig, unchanged);
     }
 
     #[test]
@@ -1214,16 +1141,14 @@ mod tests {
 
     #[test]
     fn test_highlight_diff_bbox() {
-        let base =
-            DynamicImage::ImageRgba8(RgbaImage::from_pixel(100, 100, image::Rgba([0, 0, 0, 255])));
+        let mut rgba = RgbaImage::from_pixel(100, 100, image::Rgba([0, 0, 0, 255]));
         let bbox = DiffBBox {
             x: 20,
             y: 20,
             width: 30,
             height: 30,
         };
-        let highlighted = highlight_diff_bbox(base, &bbox, 2, None);
-        let rgba = highlighted.into_rgba8();
+        highlight_diff_bbox_in_place(&mut rgba, &bbox, 2, None);
 
         // Top border at (20, 20) should be colored bright red
         assert_eq!(rgba.get_pixel(20, 20), &image::Rgba([255, 30, 30, 255]));
@@ -1268,18 +1193,13 @@ mod tests {
 
     #[test]
     fn test_apply_watermark_and_tag() {
-        let base = DynamicImage::ImageRgba8(RgbaImage::from_pixel(
-            200,
-            100,
-            image::Rgba([50, 50, 50, 255]),
-        ));
-        let with_wm = apply_watermark_and_tag(
-            base,
+        let mut rgba = RgbaImage::from_pixel(200, 100, image::Rgba([50, 50, 50, 255]));
+        apply_watermark_and_tag_in_place(
+            &mut rgba,
             Some("2026-11-20"),
             Some("STEP-1"),
             WatermarkPosition::BottomRight,
         );
-        let rgba = with_wm.into_rgba8();
 
         // Check that watermark area at (120, 83) was modified
         let sample = rgba.get_pixel(120, 83);
@@ -1296,13 +1216,8 @@ mod tests {
 
     #[test]
     fn test_draw_cursor_overlay_standard() {
-        let base = DynamicImage::ImageRgba8(RgbaImage::from_pixel(
-            100,
-            100,
-            image::Rgba([128, 128, 128, 255]),
-        ));
-        let with_cursor = draw_cursor_overlay(base, 20, 20, false);
-        let rgba = with_cursor.into_rgba8();
+        let mut rgba = RgbaImage::from_pixel(100, 100, image::Rgba([128, 128, 128, 255]));
+        draw_cursor_overlay_in_place(&mut rgba, 20, 20, false);
 
         // Tip of the cursor at (20, 20) is black border
         assert_eq!(rgba.get_pixel(20, 20), &image::Rgba([0, 0, 0, 255]));
@@ -1314,10 +1229,8 @@ mod tests {
 
     #[test]
     fn test_draw_cursor_overlay_highlight() {
-        let base =
-            DynamicImage::ImageRgba8(RgbaImage::from_pixel(100, 100, image::Rgba([0, 0, 0, 255])));
-        let with_highlight = draw_cursor_overlay(base, 50, 50, true);
-        let rgba = with_highlight.into_rgba8();
+        let mut rgba = RgbaImage::from_pixel(100, 100, image::Rgba([0, 0, 0, 255]));
+        draw_cursor_overlay_in_place(&mut rgba, 50, 50, true);
 
         // Cursor tip at (50, 50)
         assert_eq!(rgba.get_pixel(50, 50), &image::Rgba([0, 0, 0, 255]));

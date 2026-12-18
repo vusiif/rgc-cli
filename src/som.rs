@@ -289,17 +289,6 @@ pub fn draw_som_overlay_in_place(rgba: &mut image::RgbaImage, elements: &[UiElem
     }
 }
 
-/// Render high-contrast Set-of-Mark (SoM) visual bounding boxes and numbered badges onto the image.
-pub fn draw_som_overlay(image: DynamicImage, elements: &[UiElement]) -> DynamicImage {
-    if elements.is_empty() {
-        return image;
-    }
-
-    let mut rgba = image.into_rgba8();
-    draw_som_overlay_in_place(&mut rgba, elements);
-    DynamicImage::ImageRgba8(rgba)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,11 +331,10 @@ mod tests {
 
     #[test]
     fn test_draw_som_overlay() {
-        let base = DynamicImage::ImageRgba8(RgbaImage::from_pixel(200, 200, Rgba([0, 0, 0, 255])));
+        let mut rgba = RgbaImage::from_pixel(200, 200, Rgba([0, 0, 0, 255]));
         let elements = vec![UiElement::new(1, 20, 20, 80, 40)];
 
-        let overlaid = draw_som_overlay(base, &elements);
-        let rgba = overlaid.into_rgba8();
+        draw_som_overlay_in_place(&mut rgba, &elements);
 
         // Border at (20, 20) should have cyan color from PALETTE[0]
         assert_eq!(rgba.get_pixel(20, 20), &PALETTE[0]);

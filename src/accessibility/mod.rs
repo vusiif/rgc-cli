@@ -467,15 +467,6 @@ pub fn query_system_accessibility_nodes_for_window(
     }
 }
 
-/// Retrieve system accessibility nodes intersecting with the target screen capture area.
-///
-/// Delegates to [`query_system_accessibility_nodes_for_window`] with `target_window_id = None`.
-pub fn query_system_accessibility_nodes(
-    screen_bounds: Option<(i32, i32, u32, u32)>,
-) -> Vec<AccessibilityNode> {
-    query_system_accessibility_nodes_for_window(screen_bounds, None)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1044,7 +1035,7 @@ mod tests {
         // Also verify monitor/region-scoped query (`target_window_id = None`) stays bounded.
         let region_bounds = ordered.first().map(|w| (w.x, w.y, w.width, w.height));
         let region_start = Instant::now();
-        let region_nodes = query_system_accessibility_nodes(region_bounds);
+        let region_nodes = query_system_accessibility_nodes_for_window(region_bounds, None);
         let region_elapsed = region_start.elapsed();
         let region_interactive = region_nodes.iter().filter(|n| n.is_interactive()).count();
         println!(

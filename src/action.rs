@@ -243,9 +243,6 @@ fn draw_arrowhead(
         return;
     }
 
-    let dir_x = dx / dist;
-    let dir_y = dy / dist;
-
     // Wing angles relative to reverse direction
     let angle = dy.atan2(dx);
     let left_angle = angle + std::f32::consts::PI - wing_angle_rad;
@@ -276,7 +273,6 @@ fn draw_arrowhead(
 
     // Arrowhead tip accent
     draw_filled_circle(img, tip_x, tip_y, 2, color);
-    let _ = (dir_x, dir_y);
 }
 
 /// Render click ripple and target indicators onto an RGBA canvas.

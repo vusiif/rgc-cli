@@ -147,20 +147,6 @@ pub struct CursorInfo {
     pub canvas_y: Option<i32>,
 }
 
-impl CursorInfo {
-    pub fn new(x: i32, y: i32, visible: bool) -> Self {
-        Self {
-            x,
-            y,
-            visible,
-            screen_x: None,
-            screen_y: None,
-            canvas_x: None,
-            canvas_y: None,
-        }
-    }
-}
-
 /// Detected interactive UI element with bounding box and center click anchor across image and screen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -93,39 +93,6 @@ pub fn capture_unified(
     }
 }
 
-/// Wait until a target window appears and can be captured, returning unified coordinates.
-pub fn wait_for_window_capture(
-    query: &str,
-    region: Option<&Region>,
-    client_only: bool,
-    timeout: Duration,
-    interval: Duration,
-) -> Result<UnifiedCaptured, CaptureError> {
-    wait_for_window_capture_with_opts(
-        query,
-        region,
-        WindowCaptureOptions {
-            client_only,
-            coords: CoordMode::Physical,
-            ..Default::default()
-        },
-        timeout,
-        interval,
-    )
-}
-
-/// Wait until a target window appears and can be captured with explicit options.
-pub fn wait_for_window_capture_with_opts(
-    query: &str,
-    region: Option<&Region>,
-    options: WindowCaptureOptions,
-    timeout: Duration,
-    interval: Duration,
-) -> Result<UnifiedCaptured, CaptureError> {
-    crate::capture::window::wait_for_window_with_opts(query, region, options, timeout, interval)
-        .map(Into::into)
-}
-
 /// Wait until a target window matching `selector` appears and can be captured with explicit options.
 pub fn wait_for_window_selector_capture(
     selector: &WindowSelector,

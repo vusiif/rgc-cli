@@ -3,7 +3,7 @@ use xcap::Window;
 
 use crate::capture::types::CaptureError;
 use crate::capture::window::{parse_window_id, platform_window_coord_space, WindowCoordSpace};
-use crate::cli::{CoordMode, MaskEffect, MaskRegion, MaskWindow, Region};
+use crate::cli::{CoordMode, MaskEffect, MaskRegion, MaskWindow};
 
 /// Internal abstraction over `xcap::Window` so multi-window redaction logic can be unit-tested
 /// headlessly without OS window handles.
@@ -80,66 +80,6 @@ fn window_matches_mask_query<W: RedactableWindow>(
     }
 
     false
-}
-
-/// Status of window privacy mask resolution.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MaskResolutionStatus {
-    Applied {
-        x: u32,
-        y: u32,
-        width: u32,
-        height: u32,
-    },
-    NotVisible {
-        reason: String,
-    },
-    NotFound,
-    Error(String),
-}
-
-/// Resolve a mask region from user coordinates (logical or physical) to physical canvas pixels.
-/// Clamps to canvas dimensions. If the region is completely outside, returns None.
-#[allow(dead_code)]
-pub fn resolve_mask_region(
-    region: &Region,
-    coords: CoordMode,
-    scale_factor: f32,
-    canvas_w: u32,
-    canvas_h: u32,
-) -> Option<(u32, u32, u32, u32)> {
-    let (phys_x, phys_y, phys_w, phys_h) = match coords {
-        CoordMode::Physical => (
-            region.x as f64,
-            region.y as f64,
-            region.width as f64,
-            region.height as f64,
-        ),
-        CoordMode::Logical => {
-            let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-                scale_factor as f64
-            } else {
-                1.0
-            };
-            (
-                (region.x as f64 * scale).round(),
-                (region.y as f64 * scale).round(),
-                (region.width as f64 * scale).round(),
-                (region.height as f64 * scale).round(),
-            )
-        }
-    };
-
-    let x0 = phys_x.clamp(0.0, canvas_w as f64) as u32;
-    let y0 = phys_y.clamp(0.0, canvas_h as f64) as u32;
-    let x1 = (phys_x + phys_w).clamp(0.0, canvas_w as f64) as u32;
-    let y1 = (phys_y + phys_h).clamp(0.0, canvas_h as f64) as u32;
-
-    if x0 < x1 && y0 < y1 {
-        Some((x0, y0, x1 - x0, y1 - y0))
-    } else {
-        None
-    }
 }
 
 /// Compute the intersection of a window's bounds with the target monitor's physical canvas.
@@ -452,45 +392,104 @@ fn build_redactions_generic<W: RedactableWindow>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::Region;
 
     #[test]
     fn test_resolve_mask_region_dpi_150() {
-        let region = Region {
-            x: 100,
-            y: 200,
-            width: 300,
-            height: 400,
-        };
+        let mask = [MaskRegion {
+            region: Region {
+                x: 100,
+                y: 200,
+                width: 300,
+                height: 400,
+            },
+            effect: MaskEffect::Blackout,
+        }];
 
         // 150% DPI scale on 2560x1440 canvas
-        let res = resolve_mask_region(&region, CoordMode::Logical, 1.5, 2560, 1440).unwrap();
-        assert_eq!(res, (150, 300, 450, 600));
+        let res = build_redactions(
+            2560,
+            1440,
+            1.5,
+            (0, 0),
+            Some((0, 0)),
+            CoordMode::Logical,
+            &mask,
+            &[],
+            Some(&[]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(res, vec![(150, 300, 450, 600, MaskEffect::Blackout)]);
 
         // Physical mode: 1:1 without scaling
-        let res_phys = resolve_mask_region(&region, CoordMode::Physical, 1.5, 2560, 1440).unwrap();
-        assert_eq!(res_phys, (100, 200, 300, 400));
+        let res_phys = build_redactions(
+            2560,
+            1440,
+            1.5,
+            (0, 0),
+            Some((0, 0)),
+            CoordMode::Physical,
+            &mask,
+            &[],
+            Some(&[]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(res_phys, vec![(100, 200, 300, 400, MaskEffect::Blackout)]);
     }
 
     #[test]
     fn test_resolve_mask_region_clamping() {
-        let out_region = Region {
-            x: -50,
-            y: -20,
-            width: 100,
-            height: 100,
-        };
+        let out_mask = [MaskRegion {
+            region: Region {
+                x: -50,
+                y: -20,
+                width: 100,
+                height: 100,
+            },
+            effect: MaskEffect::Transparent,
+        }];
         // Clamped at (0, 0)
-        let res = resolve_mask_region(&out_region, CoordMode::Physical, 1.0, 500, 500).unwrap();
-        assert_eq!(res, (0, 0, 50, 80));
+        let res = build_redactions(
+            500,
+            500,
+            1.0,
+            (0, 0),
+            Some((0, 0)),
+            CoordMode::Physical,
+            &out_mask,
+            &[],
+            Some(&[]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(res, vec![(0, 0, 50, 80, MaskEffect::Transparent)]);
 
-        // Completely outside -> returns None
-        let far_out = Region {
-            x: 600,
-            y: 600,
-            width: 100,
-            height: 100,
-        };
-        assert!(resolve_mask_region(&far_out, CoordMode::Physical, 1.0, 500, 500).is_none());
+        // Completely outside -> produces empty redaction list
+        let far_out = [MaskRegion {
+            region: Region {
+                x: 600,
+                y: 600,
+                width: 100,
+                height: 100,
+            },
+            effect: MaskEffect::Transparent,
+        }];
+        let res_far = build_redactions(
+            500,
+            500,
+            1.0,
+            (0, 0),
+            Some((0, 0)),
+            CoordMode::Physical,
+            &far_out,
+            &[],
+            Some(&[]),
+            false,
+        )
+        .unwrap();
+        assert!(res_far.is_empty());
     }
 
     #[test]
@@ -595,32 +594,6 @@ mod tests {
         );
         assert!(ok_res.is_ok());
         assert_eq!(ok_res.unwrap().len(), 0);
-    }
-
-    #[test]
-    fn test_mask_resolution_status_modeling() {
-        let applied = MaskResolutionStatus::Applied {
-            x: 10,
-            y: 20,
-            width: 100,
-            height: 50,
-        };
-        let not_visible = MaskResolutionStatus::NotVisible {
-            reason: "minimized".to_string(),
-        };
-        let not_found = MaskResolutionStatus::NotFound;
-        let err = MaskResolutionStatus::Error("XCap failed".to_string());
-
-        assert!(matches!(
-            applied,
-            MaskResolutionStatus::Applied { x: 10, .. }
-        ));
-        assert!(matches!(
-            not_visible,
-            MaskResolutionStatus::NotVisible { .. }
-        ));
-        assert_eq!(not_found, MaskResolutionStatus::NotFound);
-        assert!(matches!(err, MaskResolutionStatus::Error(_)));
     }
 
     #[derive(Clone)]

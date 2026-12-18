@@ -199,13 +199,6 @@ impl ActiveConfigStore {
         }
     }
 
-    fn init(&self, config: RgcConfig) {
-        let mut lock = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if lock.is_none() {
-            *lock = Some(config);
-        }
-    }
-
     fn set(&self, config: RgcConfig) {
         let mut lock = self.inner.write().unwrap_or_else(|e| e.into_inner());
         *lock = Some(config);
@@ -251,11 +244,6 @@ pub(crate) fn with_scoped_active_config<R>(config: RgcConfig, f: impl FnOnce() -
     let previous = TEST_SCOPED_CONFIG.with(|cell| cell.borrow_mut().replace(config));
     let _guard = ResetGuard(previous);
     f()
-}
-
-/// Initialize the active global configuration once if not already set.
-pub fn init_active_config(config: RgcConfig) {
-    ACTIVE_CONFIG.init(config);
 }
 
 /// Set (or replace) the active global configuration.
@@ -469,13 +457,6 @@ fn get_user_candidate_config_paths() -> Vec<PathBuf> {
         candidates.push(home.join(".config").join("rgc").join("config.toml"));
         candidates.push(home.join(".rgc.toml"));
     }
-    candidates
-}
-
-/// Return candidate paths for configuration discovery.
-pub fn get_candidate_config_paths() -> Vec<PathBuf> {
-    let mut candidates = get_cwd_candidate_config_paths();
-    candidates.extend(get_user_candidate_config_paths());
     candidates
 }
 
@@ -872,19 +853,6 @@ max_dimension = 1280
         });
         assert_eq!(second.security.max_dimension, Some(1024));
         assert_eq!(load_calls, 1);
-
-        // init() does not overwrite an already initialized store
-        store.init(RgcConfig {
-            security: SecurityConfig {
-                max_dimension: Some(2048),
-                ..Default::default()
-            },
-            ..Default::default()
-        });
-        assert_eq!(
-            store.get_or_load(RgcConfig::default).security.max_dimension,
-            Some(1024)
-        );
 
         // set() overwrites active config (CLI startup / tests)
         store.set(RgcConfig {

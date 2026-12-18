@@ -703,14 +703,6 @@ pub fn select_window<'a>(
     Ok(&windows[idx])
 }
 
-/// Find a window matching the query string:
-/// 1. Pass 1 fast-path: if query parses as decimal ID or `0x`-prefixed hex HWND, matches `w.id()` only.
-/// 2. Pass 2: scored case-insensitive match on window title or application name (exact 100 > prefix 80 >
-///    substring 60; tie-broken by non-minimized first, then shorter title).
-pub fn find_window<'a>(windows: &'a [Window], query: &str) -> Result<&'a Window, CaptureError> {
-    select_window(windows, &WindowSelector::from_query(query))
-}
-
 /// Compute monitor-relative crop bounds `(x, y, width, height)` for a window in an explicit coordinate space.
 ///
 /// - In [`WindowCoordSpace::Physical`] (Windows), window and monitor bounds are already in physical pixels,
@@ -769,36 +761,6 @@ pub fn compute_monitor_relative_window_crop_in_space(
     }
 
     Some((x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
-}
-
-/// Compute monitor-relative crop bounds `(x, y, width, height)` for a window using the platform's
-/// native xcap coordinate space.
-///
-/// Returns `None` if the window has zero area or does not overlap the monitor.
-#[allow(clippy::too_many_arguments)]
-pub fn compute_monitor_relative_window_crop(
-    win_x: i32,
-    win_y: i32,
-    win_w: u32,
-    win_h: u32,
-    mon_x: i32,
-    mon_y: i32,
-    mon_w: u32,
-    mon_h: u32,
-    scale_factor: f32,
-) -> Option<(u32, u32, u32, u32)> {
-    compute_monitor_relative_window_crop_in_space(
-        win_x,
-        win_y,
-        win_w,
-        win_h,
-        mon_x,
-        mon_y,
-        mon_w,
-        mon_h,
-        scale_factor,
-        platform_window_coord_space(),
-    )
 }
 
 /// Compute unscaled 1:1 monitor-relative crop bounds `(x, y, width, height)` when window and
@@ -1259,23 +1221,6 @@ fn lock_window_cache() -> MutexGuard<'static, WindowHandleCache> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Capture screenshot of an application window identified by ID or title substring.
-pub fn capture_window(query: &str) -> Result<DynamicImage, CaptureError> {
-    let windows = get_windows()?;
-    let target = find_window(&windows, query)?;
-
-    let is_minimized = target.is_minimized().unwrap_or(false);
-    let title = target.title().unwrap_or_else(|_| "Untitled".to_string());
-    let id = target.id().unwrap_or(0);
-
-    if is_minimized {
-        return Err(CaptureError::WindowMinimized(id, title));
-    }
-
-    debug!("Capturing window id={}, title={:?}", id, title);
-    capture_target_image(target, false, DEFAULT_CAPTURE_TIMEOUT_MS).map(|raw| raw.image)
-}
-
 /// Compute non-transparent bounding box and client area inset to trim system drop shadows and titlebars.
 pub fn calculate_client_area_bounds(
     rgba: &image::RgbaImage,
@@ -1611,23 +1556,6 @@ pub fn capture_window_instance_with_options(
     }
 }
 
-/// Capture screenshot of an application window instance with optional region crop and client-only area trimming.
-pub fn capture_window_instance(
-    target: &Window,
-    region: Option<&Region>,
-    client_only: bool,
-) -> Result<CapturedWindow, CaptureError> {
-    capture_window_instance_with_options(
-        target,
-        region,
-        WindowCaptureOptions {
-            client_only,
-            coords: CoordMode::Physical,
-            ..Default::default()
-        },
-    )
-}
-
 /// Find the currently focused/active desktop window.
 /// Scans desktop windows for one reporting `is_focused() == Ok(true)` and not minimized.
 pub fn find_active_window(windows: &[Window]) -> Result<&Window, CaptureError> {
@@ -1651,21 +1579,6 @@ pub fn capture_active_window_with_opts(
     let windows = get_windows()?;
     let target = find_active_window(&windows)?;
     capture_window_instance_with_options(target, region, options)
-}
-
-/// Capture screenshot of the currently active/focused window with optional region crop and client-only area trimming.
-pub fn capture_active_window_with_options(
-    region: Option<&Region>,
-    client_only: bool,
-) -> Result<CapturedWindow, CaptureError> {
-    capture_active_window_with_opts(
-        region,
-        WindowCaptureOptions {
-            client_only,
-            coords: CoordMode::Physical,
-            ..Default::default()
-        },
-    )
 }
 
 /// Capture screenshot of an application window resolved by a deterministic [`WindowSelector`].
@@ -1730,40 +1643,6 @@ pub fn capture_window_by_selector(
     capture_window_instance_with_options(target, region, options)
 }
 
-/// Capture screenshot of an application window with explicit options.
-pub fn capture_window_with_opts(
-    query: &str,
-    region: Option<&Region>,
-    options: WindowCaptureOptions,
-) -> Result<CapturedWindow, CaptureError> {
-    capture_window_by_selector(&WindowSelector::from_query(query), region, options)
-}
-
-/// Capture screenshot of an application window with optional region crop and client-only area trimming.
-pub fn capture_window_with_options(
-    query: &str,
-    region: Option<&Region>,
-    client_only: bool,
-) -> Result<CapturedWindow, CaptureError> {
-    capture_window_with_opts(
-        query,
-        region,
-        WindowCaptureOptions {
-            client_only,
-            coords: CoordMode::Physical,
-            ..Default::default()
-        },
-    )
-}
-
-/// Capture screenshot of an application window along with display metrics and crop offsets.
-pub fn capture_window_with_details(
-    query: &str,
-    region: Option<&Region>,
-) -> Result<CapturedWindow, CaptureError> {
-    capture_window_with_options(query, region, false)
-}
-
 /// Wait until an application window matching `selector` appears, is not minimized, and can be captured,
 /// or until `timeout` expires, with explicit capture options.
 pub fn wait_for_window_by_selector(
@@ -1790,62 +1669,18 @@ pub fn wait_for_window_by_selector(
     }
 }
 
-/// Wait until an application window matching `query` appears, is not minimized, and can be captured,
-/// or until `timeout` expires, with explicit capture options.
-pub fn wait_for_window_with_opts(
-    query: &str,
-    region: Option<&Region>,
-    options: WindowCaptureOptions,
-    timeout: Duration,
-    interval: Duration,
-) -> Result<CapturedWindow, CaptureError> {
-    wait_for_window_by_selector(
-        &WindowSelector::from_query(query),
-        region,
-        options,
-        timeout,
-        interval,
-    )
-}
-
-/// Wait until an application window matching `query` appears, is not minimized, and can be captured,
-/// or until `timeout` expires.
-pub fn wait_for_window_with_options(
-    query: &str,
-    region: Option<&Region>,
-    client_only: bool,
-    timeout: Duration,
-    interval: Duration,
-) -> Result<CapturedWindow, CaptureError> {
-    wait_for_window_with_opts(
-        query,
-        region,
-        WindowCaptureOptions {
-            client_only,
-            coords: CoordMode::Physical,
-            ..Default::default()
-        },
-        timeout,
-        interval,
-    )
-}
-
-/// Capture screenshot of a window and optionally crop to a specified sub-region.
-#[allow(dead_code)]
-pub fn capture_window_with_crop(
-    query: &str,
-    region: Option<&Region>,
-) -> Result<DynamicImage, CaptureError> {
-    capture_window_with_details(query, region).map(|c| c.image)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_capture_window_nonexistent() {
-        let err = capture_window("nonexistent_test_window_query_123456").unwrap_err();
+        let err = capture_window_by_selector(
+            &WindowSelector::from_query("nonexistent_test_window_query_123456"),
+            None,
+            WindowCaptureOptions::default(),
+        )
+        .unwrap_err();
         match err {
             CaptureError::WindowNotFound(_) | CaptureError::ListWindowsFailed(_) => {}
             other => panic!("Expected WindowNotFound or ListWindowsFailed, got: {other:?}"),
@@ -1854,10 +1689,10 @@ mod tests {
 
     #[test]
     fn test_wait_for_window_timeout_nonexistent() {
-        let err = wait_for_window_with_options(
-            "nonexistent_test_window_query_123456",
+        let err = wait_for_window_by_selector(
+            &WindowSelector::from_query("nonexistent_test_window_query_123456"),
             None,
-            false,
+            WindowCaptureOptions::default(),
             Duration::from_millis(50),
             Duration::from_millis(10),
         )
@@ -2222,19 +2057,26 @@ mod tests {
 
     #[test]
     fn test_compute_monitor_relative_window_crop_platform_default() {
-        // Platform default helper works cleanly at 1.0x on all OSes
+        let space = platform_window_coord_space();
+        // Platform default space works cleanly at 1.0x on all OSes
         assert_eq!(
-            compute_monitor_relative_window_crop(100, 200, 800, 600, 0, 0, 1920, 1080, 1.0),
+            compute_monitor_relative_window_crop_in_space(
+                100, 200, 800, 600, 0, 0, 1920, 1080, 1.0, space
+            ),
             Some((100, 200, 800, 600))
         );
         #[cfg(not(target_os = "macos"))]
         assert_eq!(
-            compute_monitor_relative_window_crop(261, 10, 2228, 1417, 0, 0, 2560, 1440, 1.5),
+            compute_monitor_relative_window_crop_in_space(
+                261, 10, 2228, 1417, 0, 0, 2560, 1440, 1.5, space
+            ),
             Some((261, 10, 2228, 1417))
         );
         #[cfg(target_os = "macos")]
         assert_eq!(
-            compute_monitor_relative_window_crop(100, 50, 800, 600, 0, 0, 2880, 1800, 2.0),
+            compute_monitor_relative_window_crop_in_space(
+                100, 50, 800, 600, 0, 0, 2880, 1800, 2.0, space
+            ),
             Some((200, 100, 1600, 1200))
         );
     }

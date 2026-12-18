@@ -99,23 +99,6 @@ pub fn resolve_crop_region(
     Ok((phys_x, phys_y, phys_w, phys_h))
 }
 
-/// Backward compatibility alias for resolve_crop_region in Logical mode.
-#[allow(dead_code)]
-pub fn logical_to_physical_region(
-    region: &Region,
-    scale_factor: f32,
-    monitor_width: u32,
-    monitor_height: u32,
-) -> Result<(u32, u32, u32, u32), CaptureError> {
-    resolve_crop_region(
-        region,
-        CoordMode::Logical,
-        scale_factor,
-        monitor_width,
-        monitor_height,
-    )
-}
-
 /// Calculate crop rectangle centered around a target point (e.g. cursor position) with boundary clamping.
 ///
 /// Given center coordinate `(center_x, center_y)` and `radius`, calculates a bounding box of
@@ -228,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn test_logical_to_physical_region() {
+    fn test_resolve_crop_region_logical_edge_and_error_cases() {
         let region = Region {
             x: 100,
             y: 100,
@@ -237,11 +220,9 @@ mod tests {
         };
 
         // Scale 1.5x on 1920x1080 display
-        let (x, y, w, h) = logical_to_physical_region(&region, 1.5, 1920, 1080).unwrap();
-        assert_eq!(x, 150);
-        assert_eq!(y, 150);
-        assert_eq!(w, 300);
-        assert_eq!(h, 300);
+        let (x, y, w, h) =
+            resolve_crop_region(&region, CoordMode::Logical, 1.5, 1920, 1080).unwrap();
+        assert_eq!((x, y, w, h), (150, 150, 300, 300));
 
         // Edge-aligned boundary: exactly fits monitor (100 + 1820 = 1920, 100 + 980 = 1080)
         let edge_region = Region {
@@ -250,7 +231,8 @@ mod tests {
             width: 1820,
             height: 980,
         };
-        let (ex, ey, ew, eh) = logical_to_physical_region(&edge_region, 1.0, 1920, 1080).unwrap();
+        let (ex, ey, ew, eh) =
+            resolve_crop_region(&edge_region, CoordMode::Logical, 1.0, 1920, 1080).unwrap();
         assert_eq!((ex, ey, ew, eh), (100, 100, 1820, 980));
 
         // 1 pixel out of bounds
@@ -260,7 +242,7 @@ mod tests {
             width: 1821,
             height: 980,
         };
-        assert!(logical_to_physical_region(&out_by_one, 1.0, 1920, 1080).is_err());
+        assert!(resolve_crop_region(&out_by_one, CoordMode::Logical, 1.0, 1920, 1080).is_err());
 
         // Arithmetic overflow safety with u32::MAX width
         let overflow_region = Region {
@@ -269,7 +251,9 @@ mod tests {
             width: u32::MAX,
             height: 100,
         };
-        assert!(logical_to_physical_region(&overflow_region, 1.0, 1920, 1080).is_err());
+        assert!(
+            resolve_crop_region(&overflow_region, CoordMode::Logical, 1.0, 1920, 1080).is_err()
+        );
 
         // Negative coordinates preserve accurate x/y in error
         let neg_region = Region {
@@ -278,7 +262,7 @@ mod tests {
             width: 100,
             height: 100,
         };
-        match logical_to_physical_region(&neg_region, 1.0, 1920, 1080).unwrap_err() {
+        match resolve_crop_region(&neg_region, CoordMode::Logical, 1.0, 1920, 1080).unwrap_err() {
             CaptureError::RegionOutOfBounds { x, y, .. } => {
                 assert_eq!(x, -25);
                 assert_eq!(y, -10);
@@ -287,10 +271,11 @@ mod tests {
         }
 
         // Invalid scale factors (zero, negative, NaN, infinite)
-        assert!(logical_to_physical_region(&region, 0.0, 1920, 1080).is_err());
-        assert!(logical_to_physical_region(&region, -1.0, 1920, 1080).is_err());
-        assert!(logical_to_physical_region(&region, f32::NAN, 1920, 1080).is_err());
-        assert!(logical_to_physical_region(&region, f32::INFINITY, 1920, 1080).is_err());
+        for bad_scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(
+                resolve_crop_region(&region, CoordMode::Logical, bad_scale, 1920, 1080).is_err()
+            );
+        }
     }
 
     #[test]

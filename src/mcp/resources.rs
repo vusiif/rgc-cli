@@ -101,16 +101,6 @@ pub fn create_resource_updated_notification(uri: &str) -> String {
     serde_json::to_string(&notif).unwrap_or_default()
 }
 
-/// Create a JSON-RPC notification when the list of available resources has changed.
-pub fn create_resource_list_changed_notification() -> String {
-    let notif = JsonRpcNotification {
-        jsonrpc: "2.0",
-        method: "notifications/resources/list_changed".to_string(),
-        params: None::<serde_json::Value>,
-    };
-    serde_json::to_string(&notif).unwrap_or_default()
-}
-
 pub fn image_to_blob_resource(
     uri: &str,
     image: &image::DynamicImage,

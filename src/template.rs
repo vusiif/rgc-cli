@@ -102,8 +102,6 @@ impl IntegralImages {
 /// Internal representation of a grayscale image with optional lazily-computed 2D integral images.
 struct GrayscaleSearchCanvas {
     width: usize,
-    #[allow(dead_code)]
-    height: usize,
     pixels: Vec<f32>,
     integral: Option<IntegralImages>,
 }
@@ -141,7 +139,6 @@ impl GrayscaleSearchCanvas {
 
         Self {
             width,
-            height,
             pixels,
             integral,
         }

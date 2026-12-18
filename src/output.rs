@@ -220,28 +220,6 @@ pub fn validate_and_infer_format(
     Ok(explicit_format.unwrap_or(ImageFormat::Png))
 }
 
-/// Automatically infer the image format (fallback for backwards compatibility).
-#[allow(dead_code)]
-pub fn infer_format(path: Option<&Path>, explicit_format: Option<ImageFormat>) -> ImageFormat {
-    if let Some(fmt) = explicit_format {
-        return fmt;
-    }
-
-    if let Some(p) = path {
-        if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-            match ext.to_ascii_lowercase().as_str() {
-                "jpg" | "jpeg" => return ImageFormat::Jpeg,
-                "webp" => return ImageFormat::Webp,
-                "png" => return ImageFormat::Png,
-                "gif" => return ImageFormat::Gif,
-                _ => {}
-            }
-        }
-    }
-
-    ImageFormat::Png
-}
-
 /// Copy the captured image directly into the system clipboard with zero-copy RGBA borrowing.
 pub fn copy_to_clipboard(image: &DynamicImage) -> Result<(), OutputError> {
     debug!("Borrowing or converting image to RGBA8 for system clipboard");
@@ -375,15 +353,6 @@ pub fn encode_image_base64_with_options(
     Ok((b64, format.mime_type(), size_bytes))
 }
 
-/// Encodes `DynamicImage` into a base64 string along with its MIME type and byte length.
-pub fn encode_image_base64(
-    image: &DynamicImage,
-    format: ImageFormat,
-    quality: Option<u8>,
-) -> Result<(String, &'static str, u64), OutputError> {
-    encode_image_base64_with_options(image, format, quality, PngCompression::Fast)
-}
-
 /// Writes image bytes directly to standard output for shell pipeline workflows with explicit PNG preset.
 pub fn write_to_stdout_with_options(
     image: &DynamicImage,
@@ -413,15 +382,6 @@ pub fn write_to_stdout_with_options(
         return Err(OutputError::StdoutIoFailed(e));
     }
     Ok(())
-}
-
-/// Writes image bytes directly to standard output for shell pipeline workflows.
-pub fn write_to_stdout(
-    image: &DynamicImage,
-    format: ImageFormat,
-    quality: Option<u8>,
-) -> Result<(), OutputError> {
-    write_to_stdout_with_options(image, format, quality, PngCompression::Fast)
 }
 
 /// Generates a millisecond-precision, collision-resistant screenshot filename.
@@ -716,16 +676,6 @@ pub fn save_image_with_options(
     save_image_with_policy(image, destination, format, quality, png_compression, true)
 }
 
-/// Save a `DynamicImage` to the filesystem destination with optional JPEG quality (default fast PNG).
-pub fn save_image(
-    image: &DynamicImage,
-    destination: &OutputDestination,
-    format: ImageFormat,
-    quality: Option<u8>,
-) -> Result<PathBuf, OutputError> {
-    save_image_with_options(image, destination, format, quality, PngCompression::Fast)
-}
-
 /// Opens a saved image file using the system's default image viewer.
 pub fn open_file_in_viewer(path: &Path) -> Result<(), OutputError> {
     use std::process::Command;
@@ -881,27 +831,6 @@ impl GifStreamEncoder<std::io::BufWriter<std::fs::File>> {
         let writer = std::io::BufWriter::with_capacity(128 * 1024, file);
         Self::new(writer, fps)
     }
-}
-
-/// Save a sequence of image frames into an animated GIF file.
-pub fn save_animated_gif(
-    frames: &[DynamicImage],
-    fps: u32,
-    path: &Path,
-) -> Result<(), OutputError> {
-    if frames.is_empty() {
-        return Err(OutputError::InvalidPath(
-            "Cannot encode animated GIF: frame buffer is empty".to_string(),
-        ));
-    }
-
-    let mut stream = GifStreamEncoder::create_file(path, fps)?;
-    for frame in frames {
-        stream.encode_frame_owned(frame.to_rgba8())?;
-    }
-    stream.finish()?;
-
-    Ok(())
 }
 
 /// Helper to extract valid frame bitstream subchunks (optional ALPH + VP8/VP8L) from a single encoded WebP image.
@@ -1212,26 +1141,6 @@ impl WebpStreamEncoder<std::io::BufWriter<std::fs::File>> {
     }
 }
 
-/// Save a sequence of image frames into an animated WebP file.
-pub fn save_animated_webp(
-    frames: &[DynamicImage],
-    fps: u32,
-    path: &Path,
-) -> Result<(), OutputError> {
-    if frames.is_empty() {
-        return Err(OutputError::InvalidPath(
-            "Cannot encode animated WebP: frame buffer is empty".to_string(),
-        ));
-    }
-
-    let mut stream = WebpStreamEncoder::create_file(path, fps)?;
-    for frame in frames {
-        stream.encode_frame(&frame.to_rgba8())?;
-    }
-    stream.finish()?;
-    Ok(())
-}
-
 /// Unified streaming recording encoder supporting both GIF and truecolor Animated WebP.
 pub enum RecordingStreamEncoder<W: std::io::Write + std::io::Seek> {
     Gif(GifStreamEncoder<W>),
@@ -1271,20 +1180,6 @@ impl<W: std::io::Write + std::io::Seek> RecordingStreamEncoder<W> {
         match self {
             RecordingStreamEncoder::Gif(s) => s.finish(),
             RecordingStreamEncoder::Webp(s) => s.finish(),
-        }
-    }
-}
-
-impl RecordingStreamEncoder<std::io::BufWriter<std::fs::File>> {
-    pub fn create_file(path: &Path, fps: u32, is_webp: bool) -> Result<Self, OutputError> {
-        if is_webp {
-            Ok(RecordingStreamEncoder::Webp(
-                WebpStreamEncoder::create_file(path, fps)?,
-            ))
-        } else {
-            Ok(RecordingStreamEncoder::Gif(GifStreamEncoder::create_file(
-                path, fps,
-            )?))
         }
     }
 }
@@ -1350,22 +1245,32 @@ mod tests {
     #[test]
     fn test_infer_format() {
         assert_eq!(
-            infer_format(Some(Path::new("test.jpg")), None),
+            validate_and_infer_format(&OutputDestination::File(PathBuf::from("test.jpg")), None)
+                .unwrap(),
             ImageFormat::Jpeg
         );
         assert_eq!(
-            infer_format(Some(Path::new("test.webp")), None),
+            validate_and_infer_format(&OutputDestination::File(PathBuf::from("test.webp")), None)
+                .unwrap(),
             ImageFormat::Webp
         );
         assert_eq!(
-            infer_format(Some(Path::new("test.png")), None),
+            validate_and_infer_format(&OutputDestination::File(PathBuf::from("test.png")), None)
+                .unwrap(),
             ImageFormat::Png
         );
         assert_eq!(
-            infer_format(Some(Path::new("test.unknown")), None),
+            validate_and_infer_format(
+                &OutputDestination::File(PathBuf::from("test.unknown")),
+                None
+            )
+            .unwrap(),
             ImageFormat::Png
         );
-        assert_eq!(infer_format(None, None), ImageFormat::Png);
+        assert_eq!(
+            validate_and_infer_format(&OutputDestination::Auto, None).unwrap(),
+            ImageFormat::Png
+        );
     }
 
     #[test]
@@ -1393,21 +1298,23 @@ mod tests {
         let temp_png = PathBuf::from("temp_test.png");
         let temp_webp = PathBuf::from("temp_test.webp");
 
-        save_image(
+        save_image_with_options(
             &img,
             &OutputDestination::File(temp_png.clone()),
             ImageFormat::Png,
             None,
+            PngCompression::Fast,
         )
         .unwrap();
         assert!(temp_png.exists());
         let _ = fs::remove_file(temp_png);
 
-        save_image(
+        save_image_with_options(
             &img,
             &OutputDestination::File(temp_webp.clone()),
             ImageFormat::Webp,
             None,
+            PngCompression::Fast,
         )
         .unwrap();
         assert!(temp_webp.exists());
@@ -1431,11 +1338,13 @@ mod tests {
 
     #[test]
     fn test_save_animated_gif() {
-        let f1 = DynamicImage::ImageRgba8(RgbaImage::from_pixel(16, 16, Rgba([255, 0, 0, 255])));
-        let f2 = DynamicImage::ImageRgba8(RgbaImage::from_pixel(16, 16, Rgba([0, 255, 0, 255])));
+        let f1 = RgbaImage::from_pixel(16, 16, Rgba([255, 0, 0, 255]));
+        let f2 = RgbaImage::from_pixel(16, 16, Rgba([0, 255, 0, 255]));
         let target = PathBuf::from("temp_anim_test.gif");
-        let res = save_animated_gif(&[f1, f2], 5, &target);
-        assert!(res.is_ok());
+        let mut stream = GifStreamEncoder::create_file(&target, 5).unwrap();
+        stream.encode_frame_owned(f1).unwrap();
+        stream.encode_frame_owned(f2).unwrap();
+        stream.finish().unwrap();
         assert!(target.exists());
         let _ = fs::remove_file(target);
     }
@@ -1557,11 +1466,13 @@ mod tests {
 
     #[test]
     fn test_save_animated_webp() {
-        let f1 = DynamicImage::ImageRgba8(RgbaImage::from_pixel(16, 16, Rgba([255, 0, 0, 255])));
-        let f2 = DynamicImage::ImageRgba8(RgbaImage::from_pixel(16, 16, Rgba([0, 255, 0, 255])));
+        let f1 = RgbaImage::from_pixel(16, 16, Rgba([255, 0, 0, 255]));
+        let f2 = RgbaImage::from_pixel(16, 16, Rgba([0, 255, 0, 255]));
         let target = PathBuf::from("temp_anim_test.webp");
-        let res = save_animated_webp(&[f1, f2], 5, &target);
-        assert!(res.is_ok());
+        let mut stream = WebpStreamEncoder::create_file(&target, 5).unwrap();
+        stream.encode_frame(&f1).unwrap();
+        stream.encode_frame(&f2).unwrap();
+        stream.finish().unwrap();
         assert!(target.exists());
         let _ = fs::remove_file(target);
     }
@@ -1637,7 +1548,9 @@ mod tests {
             (ImageFormat::Jpeg, "image/jpeg"),
             (ImageFormat::Gif, "image/gif"),
         ] {
-            let (b64, mime, size) = encode_image_base64(&img, fmt, Some(80)).unwrap();
+            let (b64, mime, size) =
+                encode_image_base64_with_options(&img, fmt, Some(80), PngCompression::Fast)
+                    .unwrap();
             assert_eq!(mime, expected_mime);
             assert!(size > 0);
             let raw = crate::mcp::base64::base64_decode(&b64).unwrap();

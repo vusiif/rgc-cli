@@ -145,31 +145,24 @@ pub fn capture_all_monitors_with_details(
     })
 }
 
-/// Capture all connected monitors stitched together into a unified virtual desktop panorama.
-#[allow(dead_code)]
-pub fn capture_all_monitors(
-    region: Option<&Region>,
-    coords: CoordMode,
-) -> Result<DynamicImage, CaptureError> {
-    capture_all_monitors_with_details(region, coords).map(|c| c.image)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_capture_all_monitors_headless_safe() {
-        // In headless CI or graphical sessions, capture_all_monitors must either succeed or return a valid CaptureError, never panic.
-        match capture_all_monitors(None, CoordMode::Logical) {
-            Ok(img) => {
-                assert!(img.width() > 0);
-                assert!(img.height() > 0);
+        // In headless CI or graphical sessions, capture_all_monitors_with_details must either succeed or return a valid CaptureError, never panic.
+        match capture_all_monitors_with_details(None, CoordMode::Logical) {
+            Ok(captured) => {
+                assert!(captured.image.width() > 0);
+                assert!(captured.image.height() > 0);
             }
             Err(CaptureError::NoMonitorsFound)
             | Err(CaptureError::ListMonitorsFailed(_))
             | Err(CaptureError::CaptureFailed(_)) => {}
-            Err(other) => panic!("Unexpected error from capture_all_monitors: {other:?}"),
+            Err(other) => {
+                panic!("Unexpected error from capture_all_monitors_with_details: {other:?}")
+            }
         }
     }
 
