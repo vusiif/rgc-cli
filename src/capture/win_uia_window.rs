@@ -7,10 +7,50 @@
 //! unresponsive target windows can never stall capture indefinitely.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::fmt;
+use std::time::{Duration, Instant};
 
 /// Default outer timeout for batched Win32 class-name lookups via UIA.
 pub(crate) const DEFAULT_CLASS_NAME_QUERY_TIMEOUT: Duration = Duration::from_millis(200);
+/// Upper bound in milliseconds spent restoring a minimized window and waiting for it to un-minimize.
+pub(crate) const DEFAULT_RESTORE_MAX_WAIT_MS: u64 = 1000;
+/// Polling interval while waiting for a restored window to report non-minimized geometry.
+pub(crate) const RESTORE_POLL_INTERVAL: Duration = Duration::from_millis(30);
+
+/// Structured reason explaining why explicit `--restore` failed to un-minimize a window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RestoreWindowError {
+    InvalidHandle,
+    WorkerSaturated,
+    TimedOut,
+    UnsupportedPattern(String),
+    Failed(String),
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    UnsupportedPlatform,
+}
+
+impl fmt::Display for RestoreWindowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RestoreWindowError::InvalidHandle => {
+                f.write_str("window handle is invalid (0) and cannot be restored")
+            }
+            RestoreWindowError::WorkerSaturated => {
+                f.write_str("Windows UIA COM helper worker limit reached")
+            }
+            RestoreWindowError::TimedOut => {
+                f.write_str("timed out while issuing Windows UIA restore request")
+            }
+            RestoreWindowError::UnsupportedPattern(msg) => {
+                write!(f, "target window does not support UIWindowPattern: {msg}")
+            }
+            RestoreWindowError::Failed(msg) => write!(f, "{msg}"),
+            RestoreWindowError::UnsupportedPlatform => {
+                f.write_str("--restore is currently supported on Windows only")
+            }
+        }
+    }
+}
 
 #[cfg(target_os = "windows")]
 mod imp {
@@ -22,7 +62,10 @@ mod imp {
 
     use log::debug;
     use uiautomation::core::{UIAutomation, UICacheRequest};
-    use uiautomation::types::{ElementMode, Handle, TreeScope, UIProperty};
+    use uiautomation::patterns::UIWindowPattern;
+    use uiautomation::types::{ElementMode, Handle, TreeScope, UIProperty, WindowVisualState};
+
+    use super::RestoreWindowError;
 
     /// Maximum concurrent in-flight window COM helper worker threads (including detached timed-out threads).
     const MAX_INFLIGHT_WINDOW_COM_WORKERS: usize = 2;
@@ -179,6 +222,68 @@ mod imp {
             Err(mpsc::RecvTimeoutError::Disconnected) => HashMap::new(),
         }
     }
+
+    pub(super) fn restore_minimized_window(
+        hwnd: u32,
+        timeout: Duration,
+    ) -> Result<(), RestoreWindowError> {
+        if hwnd == 0 {
+            return Err(RestoreWindowError::InvalidHandle);
+        }
+        if timeout.is_zero() {
+            return Err(RestoreWindowError::TimedOut);
+        }
+
+        let Some(guard) = InflightWorkerGuard::try_acquire(
+            &INFLIGHT_WINDOW_COM_WORKERS,
+            MAX_INFLIGHT_WINDOW_COM_WORKERS,
+        ) else {
+            return Err(RestoreWindowError::WorkerSaturated);
+        };
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let spawn_res = thread::Builder::new()
+            .name("rgc-win-restore".to_string())
+            .spawn(move || {
+                let _guard = guard;
+                let res = (|| -> Result<(), RestoreWindowError> {
+                    let automation = UIAutomation::new().map_err(|e| {
+                        RestoreWindowError::Failed(format!("UIAutomation init failed: {e}"))
+                    })?;
+                    let element = automation
+                        .element_from_handle(Handle::from(hwnd as isize))
+                        .map_err(|e| {
+                            RestoreWindowError::Failed(format!("element_from_handle failed: {e}"))
+                        })?;
+                    let pattern = element
+                        .get_pattern::<UIWindowPattern>()
+                        .map_err(|e| RestoreWindowError::UnsupportedPattern(e.to_string()))?;
+                    pattern
+                        .set_window_visual_state(WindowVisualState::Normal)
+                        .map_err(|e| {
+                            RestoreWindowError::Failed(format!(
+                                "set_window_visual_state(Normal) failed: {e}"
+                            ))
+                        })?;
+                    Ok(())
+                })();
+                let _ = tx.send(res);
+            });
+
+        if let Err(e) = spawn_res {
+            return Err(RestoreWindowError::Failed(format!(
+                "failed to spawn Windows restore worker thread: {e}"
+            )));
+        }
+
+        match rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(RestoreWindowError::TimedOut),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(RestoreWindowError::Failed(
+                "Windows restore worker thread terminated unexpectedly".to_string(),
+            )),
+        }
+    }
 }
 
 /// Query Win32 window class names for a batch of HWNDs in a single isolated COM worker thread.
@@ -199,6 +304,57 @@ pub(crate) fn batch_query_window_class_names(
     }
 }
 
+/// Restore a minimized top-level window to `Normal` visual state via safe Windows UIA `UIWindowPattern`.
+///
+/// On non-Windows platforms, returns [`RestoreWindowError::UnsupportedPlatform`].
+pub(crate) fn restore_minimized_window(
+    hwnd: u32,
+    timeout: Duration,
+) -> Result<(), RestoreWindowError> {
+    #[cfg(target_os = "windows")]
+    {
+        imp::restore_minimized_window(hwnd, timeout)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd, timeout);
+        Err(RestoreWindowError::UnsupportedPlatform)
+    }
+}
+
+/// Poll `check_ready` until it returns `true` or `budget` elapses.
+pub(crate) fn wait_until_window_restored<F>(
+    budget: Duration,
+    poll_interval: Duration,
+    mut check_ready: F,
+) -> bool
+where
+    F: FnMut() -> bool,
+{
+    if check_ready() {
+        return true;
+    }
+    if budget.is_zero() {
+        return false;
+    }
+
+    let start = Instant::now();
+    let step = poll_interval.max(Duration::from_millis(1));
+    loop {
+        let elapsed = start.elapsed();
+        if elapsed >= budget {
+            return false;
+        }
+        let sleep_for = step.min(budget.saturating_sub(elapsed));
+        if !sleep_for.is_zero() {
+            std::thread::sleep(sleep_for);
+        }
+        if check_ready() {
+            return true;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,6 +366,46 @@ mod tests {
 
         let zero_only = batch_query_window_class_names(&[0, 0], DEFAULT_CLASS_NAME_QUERY_TIMEOUT);
         assert!(zero_only.is_empty());
+    }
+
+    #[test]
+    fn test_wait_until_window_restored_immediate_delayed_and_timeout() {
+        let mut calls = 0usize;
+        assert!(wait_until_window_restored(
+            Duration::from_millis(100),
+            Duration::from_millis(5),
+            || {
+                calls += 1;
+                true
+            }
+        ));
+        assert_eq!(calls, 1);
+
+        let mut polls = 0usize;
+        assert!(wait_until_window_restored(
+            Duration::from_millis(200),
+            Duration::from_millis(5),
+            || {
+                polls += 1;
+                polls >= 3
+            }
+        ));
+        assert_eq!(polls, 3);
+
+        assert!(!wait_until_window_restored(
+            Duration::from_millis(15),
+            Duration::from_millis(5),
+            || false
+        ));
+    }
+
+    #[test]
+    fn test_restore_minimized_window_invalid_handle_or_platform() {
+        let err = restore_minimized_window(0, Duration::from_millis(50)).unwrap_err();
+        #[cfg(target_os = "windows")]
+        assert_eq!(err, RestoreWindowError::InvalidHandle);
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(err, RestoreWindowError::UnsupportedPlatform);
     }
 
     #[cfg(target_os = "windows")]

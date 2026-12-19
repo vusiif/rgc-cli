@@ -46,6 +46,8 @@ pub struct WindowCaptureOptions {
     pub no_fallback: bool,
     pub capture_timeout_ms: u64,
     pub use_window_cache: bool,
+    /// Explicitly restore a minimized target window before capture (Windows only, default: false).
+    pub restore: bool,
 }
 
 impl Default for WindowCaptureOptions {
@@ -56,6 +58,7 @@ impl Default for WindowCaptureOptions {
             no_fallback: false,
             capture_timeout_ms: DEFAULT_CAPTURE_TIMEOUT_MS,
             use_window_cache: false,
+            restore: false,
         }
     }
 }
@@ -1559,6 +1562,63 @@ pub fn find_best_monitor_scale_factor(
     )
 }
 
+/// Ensure a target window is not minimized before capture, optionally attempting explicit
+/// programmatic restore (`--restore`) and waiting for non-minimized geometry within a bounded budget.
+#[allow(clippy::too_many_arguments)]
+fn ensure_window_not_minimized_with<R, P>(
+    id: u32,
+    title: &str,
+    is_minimized: bool,
+    restore: bool,
+    capture_timeout_ms: u64,
+    poll_interval: Duration,
+    restore_fn: R,
+    is_ready_fn: P,
+) -> Result<Option<String>, CaptureError>
+where
+    R: FnOnce(u32, Duration) -> Result<(), crate::capture::win_uia_window::RestoreWindowError>,
+    P: FnMut() -> bool,
+{
+    if !is_minimized {
+        return Ok(None);
+    }
+    if !restore {
+        return Err(CaptureError::WindowMinimized(id, title.to_string()));
+    }
+
+    let restore_budget = Duration::from_millis(capture_timeout_ms.clamp(
+        MIN_CAPTURE_TIMEOUT_MS,
+        crate::capture::win_uia_window::DEFAULT_RESTORE_MAX_WAIT_MS,
+    ));
+    let started = Instant::now();
+
+    restore_fn(id, restore_budget).map_err(|err| CaptureError::WindowRestoreFailed {
+        id,
+        title: title.to_string(),
+        reason: err.to_string(),
+    })?;
+
+    let remaining = restore_budget.saturating_sub(started.elapsed());
+    if !crate::capture::win_uia_window::wait_until_window_restored(
+        remaining,
+        poll_interval,
+        is_ready_fn,
+    ) {
+        return Err(CaptureError::WindowRestoreFailed {
+            id,
+            title: title.to_string(),
+            reason: format!(
+                "window remained minimized after restore request (waited {} ms)",
+                restore_budget.as_millis()
+            ),
+        });
+    }
+
+    Ok(Some(format!(
+        "Window #{id} ('{title}') was minimized and automatically restored via --restore."
+    )))
+}
+
 /// Capture screenshot of an application window instance with explicit options.
 pub fn capture_window_instance_with_options(
     target: &Window,
@@ -1569,9 +1629,20 @@ pub fn capture_window_instance_with_options(
     let title = target.title().unwrap_or_else(|_| "Untitled".to_string());
     let id = target.id().unwrap_or(0);
 
-    if is_minimized {
-        return Err(CaptureError::WindowMinimized(id, title));
-    }
+    let restore_warning = ensure_window_not_minimized_with(
+        id,
+        &title,
+        is_minimized,
+        options.restore,
+        options.capture_timeout_ms,
+        crate::capture::win_uia_window::RESTORE_POLL_INTERVAL,
+        crate::capture::win_uia_window::restore_minimized_window,
+        || {
+            !target.is_minimized().unwrap_or(true)
+                && target.width().unwrap_or(0) > 1
+                && target.height().unwrap_or(0) > 1
+        },
+    )?;
 
     let win_x = target.x().unwrap_or(0);
     let win_y = target.y().unwrap_or(0);
@@ -1579,14 +1650,17 @@ pub fn capture_window_instance_with_options(
     let win_h = target.height().unwrap_or(0);
 
     debug!(
-        "Capturing window id={}, title={:?}, bounds=({}, {}) {}x{}, no_fallback={}, timeout_ms={}",
-        id, title, win_x, win_y, win_w, win_h, options.no_fallback, options.capture_timeout_ms
+        "Capturing window id={}, title={:?}, bounds=({}, {}) {}x{}, no_fallback={}, restore={}, timeout_ms={}",
+        id, title, win_x, win_y, win_w, win_h, options.no_fallback, options.restore, options.capture_timeout_ms
     );
     let raw_capture =
         capture_target_image(target, options.no_fallback, options.capture_timeout_ms)?;
     let mut img = raw_capture.image;
     let capture_method = raw_capture.capture_method;
-    let warnings = raw_capture.warnings;
+    let mut warnings = raw_capture.warnings;
+    if let Some(warning) = restore_warning {
+        warnings.insert(0, warning);
+    }
     let fallback_crop_offset = raw_capture.fallback_crop_offset;
 
     // Fast path: query the window's containing monitor directly (avoids full monitor enumeration).
@@ -1719,6 +1793,11 @@ pub fn capture_window_by_selector(
                     let mut guard = lock_window_cache();
                     guard.evict_selector_on_minimized(selector);
                     return Err(CaptureError::WindowMinimized(id, title));
+                }
+                Err(CaptureError::WindowRestoreFailed { id, title, reason }) => {
+                    let mut guard = lock_window_cache();
+                    guard.evict(cached_id, selector);
+                    return Err(CaptureError::WindowRestoreFailed { id, title, reason });
                 }
                 Err(_) => {
                     debug!(
@@ -2625,6 +2704,120 @@ mod tests {
         );
         assert_eq!(timeout_err.exit_code, 14);
         assert_eq!(timeout_err.details.unwrap()["timeoutMs"], 1500);
+
+        let restore_err = crate::api::ApiError::from(CaptureError::WindowRestoreFailed {
+            id: 0x000B_0CAC,
+            title: "Notepad".to_string(),
+            reason: "unsupported pattern".to_string(),
+        });
+        assert_eq!(
+            restore_err.error_code,
+            crate::api::ErrorCode::WindowMinimized
+        );
+        assert_eq!(restore_err.exit_code, 15);
+        let restore_details = restore_err.details.expect("restore error details");
+        assert_eq!(restore_details["restoreAttempted"], true);
+        assert_eq!(restore_details["restoreError"], "unsupported pattern");
+        assert_eq!(restore_details["state"], "minimized");
+    }
+
+    #[test]
+    fn test_ensure_window_not_minimized_restore_state_machine() {
+        use crate::capture::win_uia_window::RestoreWindowError;
+
+        // 1. Non-minimized window: zero restore calls, returns Ok(None)
+        let mut restore_called = false;
+        let res = ensure_window_not_minimized_with(
+            42,
+            "App",
+            false,
+            true,
+            3000,
+            Duration::from_millis(5),
+            |_, _| {
+                restore_called = true;
+                Ok(())
+            },
+            || true,
+        )
+        .unwrap();
+        assert!(res.is_none());
+        assert!(!restore_called);
+
+        // 2. Minimized with restore=false: fails fast with WindowMinimized and zero restore calls
+        let err = ensure_window_not_minimized_with(
+            42,
+            "App",
+            true,
+            false,
+            3000,
+            Duration::from_millis(5),
+            |_, _| {
+                restore_called = true;
+                Ok(())
+            },
+            || true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CaptureError::WindowMinimized(42, _)));
+        assert!(!restore_called);
+
+        // 3. Minimized with restore=true: succeeds after 2 polls and returns transparent warning
+        let mut polls = 0usize;
+        let warning = ensure_window_not_minimized_with(
+            42,
+            "App",
+            true,
+            true,
+            500,
+            Duration::from_millis(5),
+            |hwnd, _| {
+                assert_eq!(hwnd, 42);
+                Ok(())
+            },
+            || {
+                polls += 1;
+                polls >= 2
+            },
+        )
+        .unwrap()
+        .expect("restore warning expected");
+        assert!(warning.contains("--restore"));
+        assert_eq!(polls, 2);
+
+        // 4. Restore call itself fails (e.g. unsupported pattern or non-Windows platform)
+        let err_pat = ensure_window_not_minimized_with(
+            42,
+            "App",
+            true,
+            true,
+            500,
+            Duration::from_millis(5),
+            |_, _| Err(RestoreWindowError::UnsupportedPattern("no pattern".into())),
+            || true,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_pat,
+            CaptureError::WindowRestoreFailed { id: 42, .. }
+        ));
+
+        // 5. Restore call succeeds but window stays minimized until budget expires
+        let err_stuck = ensure_window_not_minimized_with(
+            42,
+            "App",
+            true,
+            true,
+            100,
+            Duration::from_millis(10),
+            |_, _| Ok(()),
+            || false,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_stuck,
+            CaptureError::WindowRestoreFailed { id: 42, .. }
+        ));
     }
 
     #[test]

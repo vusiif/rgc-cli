@@ -1087,11 +1087,46 @@ mod tests {
             "exact",
             "requireUnique",
             "includeNoise",
+            "restore",
             "captureTimeoutMs",
             "pngCompression",
         ] {
             assert!(resp.contains(prop), "tools/list missing property '{prop}'");
         }
+
+        // Verify restore defaults to false and parses true in parse_mcp_capture_target
+        let target_default = crate::mcp::validation::parse_mcp_capture_target(
+            &serde_json::json!({ "window": "Notepad" }),
+            crate::cli::CoordMode::Logical,
+            true,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(matches!(
+            target_default,
+            crate::capture::CaptureTarget::Window {
+                options: crate::capture::WindowCaptureOptions { restore: false, .. },
+                ..
+            }
+        ));
+        let target_restore = crate::mcp::validation::parse_mcp_capture_target(
+            &serde_json::json!({ "window": "Notepad", "restore": true }),
+            crate::cli::CoordMode::Logical,
+            true,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(matches!(
+            target_restore,
+            crate::capture::CaptureTarget::Window {
+                options: crate::capture::WindowCaptureOptions { restore: true, .. },
+                ..
+            }
+        ));
 
         // Valid className selector parsing and invalid empty/non-string rejection
         let parsed_sel = crate::mcp::validation::parse_mcp_window_selector(&serde_json::json!({

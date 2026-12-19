@@ -281,7 +281,7 @@ pub fn parse_template_max_matches(s: &str) -> Result<usize, String> {
         ArgGroup::new("capture_common_opts")
             .args([
                 "monitor", "window", "hwnd", "pid", "process", "class_name", "exact",
-                "require_unique", "active_window", "client_only", "no_fallback",
+                "require_unique", "active_window", "client_only", "no_fallback", "restore",
                 "capture_timeout_ms", "all_monitors", "region", "around_cursor", "output",
                 "output_file", "output_dir", "clipboard", "delay", "coords", "scale",
                 "max_dimension", "quality", "png_compression", "open", "mask", "mask_window",
@@ -429,7 +429,7 @@ pub struct Cli {
     #[arg(
         long = "active-window",
         visible_alias = "active",
-        conflicts_with_all = ["monitor", "window", "hwnd", "pid", "process", "class_name", "wait_window", "exact", "require_unique", "all_monitors"]
+        conflicts_with_all = ["monitor", "window", "hwnd", "pid", "process", "class_name", "wait_window", "exact", "require_unique", "restore", "all_monitors"]
     )]
     pub active_window: bool,
 
@@ -440,6 +440,10 @@ pub struct Cli {
     /// Fail fast instead of falling back to monitor-region cropping when direct window capture fails
     #[arg(long = "no-fallback")]
     pub no_fallback: bool,
+
+    /// Explicitly restore a minimized target window before capture (Windows only; off by default to avoid stealing focus)
+    #[arg(long = "restore", requires = "window_selector")]
+    pub restore: bool,
 
     /// Per-window capture timeout in milliseconds (100-60000, default: 3000)
     #[arg(
@@ -1641,17 +1645,24 @@ mod tests {
             Some("CASCADIA_HOSTING_WINDOW_CLASS")
         );
 
-        // Standalone --class-name with --exact and --client-only is valid
+        // Standalone --class-name with --exact, --client-only, and --restore is valid
         let cli_cn = Cli::try_parse_from([
             "rgc-cli",
             "--class-name",
             "Notepad",
             "--exact",
             "--client-only",
+            "--restore",
         ])
         .unwrap();
         assert!(cli_cn.has_window_selector());
         assert_eq!(cli_cn.class_name.as_deref(), Some("Notepad"));
+        assert!(cli_cn.restore);
+
+        // --wait-window with --restore is valid
+        let cli_wait_restore =
+            Cli::try_parse_from(["rgc-cli", "--wait-window", "Notepad", "--restore"]).unwrap();
+        assert!(cli_wait_restore.restore);
 
         // --list-windows --include-noise is permitted
         let cli_lw = Cli::try_parse_from(["rgc-cli", "--list-windows", "--include-noise"]).unwrap();
@@ -1661,7 +1672,9 @@ mod tests {
         assert_cli_err(&[
             &["--exact"],
             &["--require-unique"],
+            &["--restore"],
             &["--active-window", "--exact"],
+            &["--active-window", "--restore"],
             &["--hwnd", "0x1234", "-m", "0"],
             &["--pid", "123", "--all-monitors"],
             &["--process", "Code", "--active-window"],
@@ -1669,6 +1682,8 @@ mod tests {
             &["--class-name", "Notepad", "--all-monitors"],
             &["--class-name", "Notepad", "--active-window"],
             &["--class-name", "Notepad", "--list-windows"],
+            &["--restore", "-m", "0"],
+            &["--restore", "--all-monitors"],
             &["--hwnd", "not-hex"],
             &["--capture-timeout-ms", "50"],
             &["--capture-timeout-ms", "70000"],

@@ -41,6 +41,13 @@ pub enum CaptureError {
     #[error("Cannot capture window #{0} ('{1}') because it is minimized")]
     WindowMinimized(u32, String),
 
+    #[error("Failed to restore minimized window #{id} ('{title}'): {reason}")]
+    WindowRestoreFailed {
+        id: u32,
+        title: String,
+        reason: String,
+    },
+
     #[error("Window capture timed out after {timeout_ms} ms")]
     CaptureTimeout { timeout_ms: u64 },
 
@@ -176,7 +183,32 @@ impl From<CaptureError> for ApiError {
                 )
                 .with_stage("window_capture")
                 .with_details(details)
-                .with_suggestion("Restore or un-minimize the window before attempting capture.")
+                .with_suggestion(
+                    "Restore or un-minimize the window manually, or pass --restore (Windows) to automatically restore minimized windows before capture.",
+                )
+            }
+            CaptureError::WindowRestoreFailed { id, title, reason } => {
+                let mut details = serde_json::json!({
+                    "id": id,
+                    "title": title,
+                    "state": WindowState::Minimized,
+                    "restoreAttempted": true,
+                    "restoreError": reason,
+                });
+                if let Some(hwnd) = format_hwnd(id) {
+                    details["hwnd"] = serde_json::Value::String(hwnd);
+                }
+                ApiError::new(
+                    ErrorCode::WindowMinimized,
+                    format!(
+                        "Cannot capture minimized window #{id} ('{title}'): automatic restore failed ({reason})."
+                    ),
+                )
+                .with_stage("window_capture")
+                .with_details(details)
+                .with_suggestion(
+                    "Restore the target window manually before capture or check whether the window permits programmatic restore.",
+                )
             }
             CaptureError::CaptureTimeout { timeout_ms } => ApiError::new(
                 ErrorCode::CaptureTimeout,

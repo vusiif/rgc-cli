@@ -775,6 +775,7 @@ fn execute_find_template_tool_inner(
     let monitor = parse_mcp_monitor(arguments).map_err(tool_error)?;
     let window_selector = parse_mcp_window_selector(arguments).map_err(tool_error)?;
     let no_fallback = parse_bool_arg(arguments, "noFallback", false);
+    let restore = parse_bool_arg(arguments, "restore", false);
     let capture_timeout_ms = parse_mcp_capture_timeout_ms(arguments).map_err(tool_error)?;
     let wait_timeout_ms = parse_optional_u32_range(arguments, "waitTimeoutMs", 0, 60_000)
         .map_err(tool_error)?
@@ -812,6 +813,7 @@ fn execute_find_template_tool_inner(
                 no_fallback,
                 capture_timeout_ms,
                 use_window_cache: true,
+                restore,
             };
             capture::capture_window_by_selector(selector, None, win_opts)
                 .map(|c| {

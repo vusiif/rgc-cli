@@ -751,6 +751,7 @@ pub fn parse_mcp_capture_target(
     let active_window = allow_active_window && parse_bool_arg(arguments, "activeWindow", false);
     let client_only = allow_client_only && parse_bool_arg(arguments, "clientOnly", false);
     let no_fallback = parse_bool_arg(arguments, "noFallback", false);
+    let restore = parse_bool_arg(arguments, "restore", false);
     let capture_timeout_ms = parse_mcp_capture_timeout_ms(arguments)?;
 
     if reject_conflicts {
@@ -760,7 +761,7 @@ pub fn parse_mcp_capture_target(
             + usize::from(window_selector.is_some());
         if target_count > 1 {
             return Err(
-                "Conflicting recording targets: specify at most one of 'allMonitors', 'monitor', or a window selector ('window'/'hwnd'/'pid'/'process')."
+                "Conflicting recording targets: specify at most one of 'allMonitors', 'monitor', or a window selector ('window'/'hwnd'/'pid'/'process'/'className')."
                     .to_string(),
             );
         }
@@ -772,6 +773,7 @@ pub fn parse_mcp_capture_target(
         no_fallback,
         capture_timeout_ms,
         use_window_cache: true,
+        restore,
     };
 
     Ok(if active_window {
@@ -944,6 +946,13 @@ pub fn insert_window_selector_props(props: &mut SchemaProps) {
         schema_prop(
             "boolean",
             "Optional flag to fail fast instead of falling back to monitor-region cropping when direct window capture fails.",
+        ),
+    );
+    props.insert(
+        "restore".to_string(),
+        schema_prop(
+            "boolean",
+            "Optional flag (Windows only) to automatically restore a minimized target window before capture. Defaults to false.",
         ),
     );
     props.insert(

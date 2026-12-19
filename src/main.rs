@@ -226,6 +226,7 @@ fn capture_target_with_cache(
         no_fallback: args.no_fallback,
         capture_timeout_ms: args.capture_timeout_ms,
         use_window_cache,
+        restore: args.restore,
     };
     let target = if args.active_window {
         capture::CaptureTarget::ActiveWindow { options: win_opts }
@@ -561,6 +562,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
                 no_fallback: args.no_fallback,
                 capture_timeout_ms: args.capture_timeout_ms,
                 use_window_cache: false,
+                restore: args.restore,
             },
             timeout,
             interval,

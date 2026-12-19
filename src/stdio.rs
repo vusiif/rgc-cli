@@ -457,6 +457,8 @@ struct StdioCaptureParams {
     client_only: bool,
     #[serde(default, alias = "noFallback")]
     no_fallback: bool,
+    #[serde(default)]
+    restore: bool,
     #[serde(default, alias = "captureTimeoutMs")]
     capture_timeout_ms: Option<u64>,
     #[serde(default)]
@@ -668,6 +670,7 @@ fn resolve_target(
         no_fallback: params.no_fallback,
         capture_timeout_ms,
         use_window_cache: true,
+        restore: params.restore,
     };
 
     let build_selector = || WindowSelector {
@@ -1029,6 +1032,7 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
                 no_fallback: params.no_fallback,
                 capture_timeout_ms,
                 use_window_cache: true,
+                restore: params.restore,
             },
             wait_timeout,
             wait_interval,
@@ -1950,12 +1954,14 @@ mod tests {
         }
 
         let params_snake: StdioCaptureParams =
-            serde_json::from_str(r#"{"target":"window","class_name":"Notepad"}"#).unwrap();
+            serde_json::from_str(r#"{"target":"window","class_name":"Notepad","restore":true}"#)
+                .unwrap();
         let target_snake =
             resolve_target(&params_snake, None, 3000, CoordMode::Logical, false).unwrap();
         match target_snake {
-            CaptureTarget::Window { selector, .. } => {
+            CaptureTarget::Window { selector, options } => {
                 assert_eq!(selector.class_name.as_deref(), Some("Notepad"));
+                assert!(options.restore);
             }
             other => panic!("expected CaptureTarget::Window, got {other:?}"),
         }
