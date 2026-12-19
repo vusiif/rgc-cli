@@ -71,6 +71,8 @@ pub struct WindowSelector {
     pub pid: Option<u32>,
     /// Application / process name filter (`--process`).
     pub process: Option<String>,
+    /// Native window class name filter (`--class-name`, Windows Win32 class name).
+    pub class_name: Option<String>,
     /// Require exact case-insensitive equality instead of prefix/substring matching (`--exact`).
     pub exact: bool,
     /// Fail with `AmbiguousWindowMatch` when more than one candidate window matches (`--require-unique`).
@@ -88,7 +90,7 @@ impl WindowSelector {
         }
     }
 
-    /// Returns true if no targeting criteria (`query`, `hwnd`, `pid`, `process`) were provided.
+    /// Returns true if no targeting criteria (`query`, `hwnd`, `pid`, `process`, `class_name`) were provided.
     pub fn is_empty(&self) -> bool {
         self.hwnd.is_none()
             && self.pid.is_none()
@@ -100,6 +102,12 @@ impl WindowSelector {
                 .is_none()
             && self
                 .process
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            && self
+                .class_name
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -123,6 +131,14 @@ impl WindowSelector {
         {
             parts.push(format!("process={proc_name}"));
         }
+        if let Some(class_name) = self
+            .class_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("className={class_name}"));
+        }
         if let Some(query) = self
             .query
             .as_deref()
@@ -142,7 +158,7 @@ impl WindowSelector {
     }
 
     /// Returns an explicit target window ID if this selector identifies a single ID/HWND directly
-    /// with no additional filtering constraints (`pid`, `process`, or non-matching text `query`).
+    /// with no additional filtering constraints (`pid`, `process`, `class_name`, or non-matching text `query`).
     fn direct_target_id(&self) -> Option<u32> {
         let has_process = self
             .process
@@ -150,7 +166,13 @@ impl WindowSelector {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .is_some();
-        if self.pid.is_some() || has_process {
+        let has_class_name = self
+            .class_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+        if self.pid.is_some() || has_process || has_class_name {
             return None;
         }
 
@@ -265,6 +287,9 @@ trait WindowCandidate {
     fn cand_is_minimized(&self) -> bool;
     fn cand_is_maximized(&self) -> bool;
     fn cand_is_focused(&self) -> bool;
+    fn batch_class_names(windows: &[Self], ids: &[u32]) -> HashMap<u32, String>
+    where
+        Self: Sized;
 }
 
 impl WindowCandidate for Window {
@@ -311,6 +336,13 @@ impl WindowCandidate for Window {
     fn cand_is_focused(&self) -> bool {
         self.is_focused().unwrap_or(false)
     }
+
+    fn batch_class_names(_windows: &[Self], ids: &[u32]) -> HashMap<u32, String> {
+        crate::capture::win_uia_window::batch_query_window_class_names(
+            ids,
+            crate::capture::win_uia_window::DEFAULT_CLASS_NAME_QUERY_TIMEOUT,
+        )
+    }
 }
 
 fn cached_app_name<W: WindowCandidate>(
@@ -333,11 +365,13 @@ fn cached_app_name<W: WindowCandidate>(
 fn candidate_to_window_info<W: WindowCandidate>(
     w: &W,
     pid_app_cache: &mut HashMap<u32, String>,
+    class_names: &HashMap<u32, String>,
 ) -> WindowInfo {
     let id = w.cand_id().unwrap_or(0);
     let pid = w.cand_pid();
     let title = w.cand_title();
     let app_name = cached_app_name(w, pid, pid_app_cache);
+    let class_name = class_names.get(&id).cloned();
     let x = w.cand_x();
     let y = w.cand_y();
     let width = w.cand_width();
@@ -353,6 +387,7 @@ fn candidate_to_window_info<W: WindowCandidate>(
         pid,
         title,
         app_name,
+        class_name,
         x,
         y,
         width,
@@ -411,6 +446,7 @@ fn collect_window_infos_generic<W: WindowCandidate>(
             pid,
             title,
             app_name,
+            class_name: None,
             x,
             y,
             width,
@@ -420,6 +456,16 @@ fn collect_window_infos_generic<W: WindowCandidate>(
             is_focused,
             state,
         });
+    }
+
+    if !infos.is_empty() {
+        let ids: Vec<u32> = infos.iter().map(|info| info.id).collect();
+        let mut class_map = W::batch_class_names(windows, &ids);
+        if !class_map.is_empty() {
+            for info in &mut infos {
+                info.class_name = class_map.remove(&info.id);
+            }
+        }
     }
 
     infos
@@ -453,6 +499,7 @@ fn finalize_ranked_matches<W: WindowCandidate>(
     mut matches: Vec<RankedMatch>,
     selector: &WindowSelector,
     pid_app_cache: &mut HashMap<u32, String>,
+    class_names: Option<&HashMap<u32, String>>,
 ) -> Result<usize, CaptureError> {
     if matches.is_empty() {
         return Err(CaptureError::WindowNotFound(selector.describe()));
@@ -472,9 +519,21 @@ fn finalize_ranked_matches<W: WindowCandidate>(
     });
 
     if matches.len() > 1 && selector.require_unique {
+        let owned_class_names;
+        let resolved_class_names = match class_names {
+            Some(map) => map,
+            None => {
+                let ids: Vec<u32> = matches
+                    .iter()
+                    .filter_map(|m| windows[m.idx].cand_id())
+                    .collect();
+                owned_class_names = W::batch_class_names(windows, &ids);
+                &owned_class_names
+            }
+        };
         let candidates = matches
             .iter()
-            .map(|m| candidate_to_window_info(&windows[m.idx], pid_app_cache))
+            .map(|m| candidate_to_window_info(&windows[m.idx], pid_app_cache, resolved_class_names))
             .collect();
         return Err(CaptureError::AmbiguousWindowMatch {
             query: selector.describe(),
@@ -499,21 +558,29 @@ fn select_window_index_generic<W: WindowCandidate>(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let class_trimmed = selector
+        .class_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     if selector.hwnd.is_none()
         && selector.pid.is_none()
         && proc_trimmed.is_none()
+        && class_trimmed.is_none()
         && query_trimmed.is_none()
     {
         return Err(CaptureError::WindowNotFound(selector.describe()));
     }
 
     let mut pid_app_cache: HashMap<u32, String> = HashMap::new();
+    let mut class_names_cache: Option<HashMap<u32, String>> = None;
     let proc_norm = proc_trimmed.map(normalize_process_name);
+    let class_lower = class_trimmed.map(|c| c.to_lowercase());
     let query_lower = query_trimmed.map(|q| q.to_lowercase());
 
     // Pass 1 (Fast-Path): Explicit `--hwnd` or numeric/hex ID in `query`.
-    // Checks ONLY `cand_id()` across windows before touching `title()` or `app_name()`.
+    // Checks ONLY `cand_id()` across windows before touching `title()`, `app_name()`, or `class_name`.
     // Never applies noise filtering so explicit ID/HWND lookups always succeed.
     let explicit_id = selector
         .hwnd
@@ -535,6 +602,16 @@ fn select_window_index_generic<W: WindowCandidate>(
                 let app = cached_app_name(w, pid, &mut pid_app_cache);
                 let app_norm = normalize_process_name(&app);
                 if score_text_match(&app_norm, p_norm, selector.exact).is_none() {
+                    continue;
+                }
+            }
+            if let Some(ref cn_low) = class_lower {
+                let map = class_names_cache
+                    .get_or_insert_with(|| W::batch_class_names(windows, &[target_id]));
+                let Some(cand_cn) = map.get(&target_id) else {
+                    continue;
+                };
+                if score_text_match(&cand_cn.to_lowercase(), cn_low, selector.exact).is_none() {
                     continue;
                 }
             }
@@ -573,7 +650,13 @@ fn select_window_index_generic<W: WindowCandidate>(
                 m.is_minimized = windows[m.idx].cand_is_minimized();
                 m.title_len = windows[m.idx].cand_title().chars().count();
             }
-            return finalize_ranked_matches(windows, id_matches, selector, &mut pid_app_cache);
+            return finalize_ranked_matches(
+                windows,
+                id_matches,
+                selector,
+                &mut pid_app_cache,
+                class_names_cache.as_ref(),
+            );
         }
 
         // If `--hwnd` was explicitly supplied and no window matched that handle, fail immediately.
@@ -582,8 +665,23 @@ fn select_window_index_generic<W: WindowCandidate>(
         }
     }
 
-    // Pass 2: Filter by `--pid` (fast syscall), then `--process` (cached by PID), then `query`
-    // (checking `title` before `app_name` to avoid unnecessary `GetFileVersionInfoW` calls).
+    // Pre-fetch class names in a single batched COM call ONLY when `--class-name` is requested,
+    // scoped to windows that pass the fast PID check.
+    if class_lower.is_some() {
+        let candidate_ids: Vec<u32> = windows
+            .iter()
+            .filter(|w| {
+                selector
+                    .pid
+                    .is_none_or(|target_pid| w.cand_pid() == target_pid)
+            })
+            .filter_map(|w| w.cand_id())
+            .collect();
+        class_names_cache = Some(W::batch_class_names(windows, &candidate_ids));
+    }
+
+    // Pass 2: Filter by `--pid` (fast syscall), `--class-name` (single batched query when requested),
+    // `--process` (cached by PID), then `query` (checking `title` before `app_name`).
     let mut ranked = Vec::new();
     for (idx, w) in windows.iter().enumerate() {
         // 1. Fast PID filter before touching title/app_name.
@@ -593,7 +691,23 @@ fn select_window_index_generic<W: WindowCandidate>(
             }
         }
 
-        // 2. Process name filter (cached per PID).
+        // 2. Class name filter (uses pre-fetched batch map; zero calls when not requested).
+        let class_score = if let Some(ref cn_low) = class_lower {
+            let Some(id) = w.cand_id() else {
+                continue;
+            };
+            let Some(cand_cn) = class_names_cache.as_ref().and_then(|m| m.get(&id)) else {
+                continue;
+            };
+            let Some(s) = score_text_match(&cand_cn.to_lowercase(), cn_low, selector.exact) else {
+                continue;
+            };
+            Some(s)
+        } else {
+            None
+        };
+
+        // 3. Process name filter (cached per PID).
         let mut cached_app_for_window: Option<String> = None;
         let proc_score = if let Some(ref p_norm) = proc_norm {
             let pid = w.cand_pid();
@@ -608,7 +722,14 @@ fn select_window_index_generic<W: WindowCandidate>(
             None
         };
 
-        // 3. Query text filter: check `title` before `app_name`.
+        let base_score = match (class_score, proc_score) {
+            (Some(cs), Some(ps)) => Some(cs.min(ps)),
+            (Some(cs), None) => Some(cs),
+            (None, Some(ps)) => Some(ps),
+            (None, None) => None,
+        };
+
+        // 4. Query text filter: check `title` before `app_name`.
         let (title_for_check, final_score) = if let Some(ref q_low) = query_lower {
             let title = w.cand_title();
             if !selector.include_noise && is_noise_window_title(&title) {
@@ -641,8 +762,8 @@ fn select_window_index_generic<W: WindowCandidate>(
                 }
             };
 
-            let combined = match proc_score {
-                Some(ps) => query_score.min(ps),
+            let combined = match base_score {
+                Some(bs) => query_score.min(bs),
                 None => query_score,
             };
             (title, combined)
@@ -651,7 +772,7 @@ fn select_window_index_generic<W: WindowCandidate>(
             if !selector.include_noise && is_noise_window_title(&title) {
                 continue;
             }
-            (title, proc_score.unwrap_or(100))
+            (title, base_score.unwrap_or(100))
         };
 
         let is_minimized = w.cand_is_minimized();
@@ -671,7 +792,13 @@ fn select_window_index_generic<W: WindowCandidate>(
         });
     }
 
-    finalize_ranked_matches(windows, ranked, selector, &mut pid_app_cache)
+    finalize_ranked_matches(
+        windows,
+        ranked,
+        selector,
+        &mut pid_app_cache,
+        class_names_cache.as_ref(),
+    )
 }
 
 /// Select a window matching deterministic `WindowSelector` criteria (HWND/ID, PID, process, title/app,
@@ -2067,6 +2194,7 @@ mod tests {
         pid: u32,
         title: String,
         app_name: String,
+        class_name: Option<String>,
         x: i32,
         y: i32,
         width: u32,
@@ -2076,6 +2204,7 @@ mod tests {
         is_focused: bool,
         title_calls: std::cell::Cell<usize>,
         app_name_calls: std::cell::Cell<usize>,
+        class_name_calls: std::cell::Cell<usize>,
     }
 
     impl MockWindow {
@@ -2085,6 +2214,7 @@ mod tests {
                 pid,
                 title: title.to_string(),
                 app_name: app_name.to_string(),
+                class_name: None,
                 x: 100,
                 y: 100,
                 width: 1200,
@@ -2094,7 +2224,13 @@ mod tests {
                 is_focused: false,
                 title_calls: std::cell::Cell::new(0),
                 app_name_calls: std::cell::Cell::new(0),
+                class_name_calls: std::cell::Cell::new(0),
             }
+        }
+
+        fn with_class_name(mut self, class_name: &str) -> Self {
+            self.class_name = Some(class_name.to_string());
+            self
         }
     }
 
@@ -2133,6 +2269,18 @@ mod tests {
         }
         fn cand_is_focused(&self) -> bool {
             self.is_focused
+        }
+        fn batch_class_names(windows: &[Self], ids: &[u32]) -> HashMap<u32, String> {
+            let mut out = HashMap::new();
+            for w in windows {
+                if ids.contains(&w.id) {
+                    w.class_name_calls.set(w.class_name_calls.get() + 1);
+                    if let Some(ref cn) = w.class_name {
+                        out.insert(w.id, cn.clone());
+                    }
+                }
+            }
+            out
         }
     }
 
@@ -2249,13 +2397,14 @@ mod tests {
             MockWindow::new(200, 30, "Terminal", "WindowsTerminal"),
         ];
 
-        // Hex HWND via `-w 0x000B0CAC` hits Pass 1 with ZERO title/app_name calls!
+        // Hex HWND via `-w 0x000B0CAC` hits Pass 1 with ZERO title/app_name/class_name calls!
         let idx = select_window_index_generic(&windows, &WindowSelector::from_query("0x000B0CAC"))
             .expect("should resolve hex HWND");
         assert_eq!(idx, 1);
         for w in &windows {
             assert_eq!(w.title_calls.get(), 0);
             assert_eq!(w.app_name_calls.get(), 0);
+            assert_eq!(w.class_name_calls.get(), 0);
         }
 
         // Explicit ID/HWND bypasses noise filtering (even for "Program Manager").
@@ -2352,6 +2501,105 @@ mod tests {
     }
 
     #[test]
+    fn test_select_window_class_name_filtering_exact_combo_and_zero_calls_when_unused() {
+        let windows = vec![
+            MockWindow::new(1, 1000, "Docs - Chrome", "chrome.exe")
+                .with_class_name("Chrome_WidgetWin_1"),
+            MockWindow::new(2, 1000, "Settings - Chrome", "chrome.exe")
+                .with_class_name("Chrome_WidgetWin_1"),
+            MockWindow::new(3, 2000, "Untitled - Notepad", "notepad.exe")
+                .with_class_name("Notepad"),
+            MockWindow::new(4, 3000, "Notepad++", "notepad++.exe").with_class_name("Notepad++"),
+        ];
+
+        // 1. Selecting without `class_name` triggers ZERO class-name lookups.
+        let idx_no_class =
+            select_window_index_generic(&windows, &WindowSelector::from_query("Untitled"))
+                .expect("should match title without class lookup");
+        assert_eq!(idx_no_class, 2);
+        for w in &windows {
+            assert_eq!(w.class_name_calls.get(), 0);
+        }
+
+        // 2. Exact class name match distinguishes "Notepad" from "Notepad++".
+        let sel_exact = WindowSelector {
+            class_name: Some("notepad".to_string()),
+            exact: true,
+            require_unique: true,
+            ..Default::default()
+        };
+        let idx_exact = select_window_index_generic(&windows, &sel_exact).unwrap();
+        assert_eq!(idx_exact, 2);
+
+        // 3. Explicit --hwnd combined with mismatching --class-name fails fast.
+        let sel_hwnd_mismatch = WindowSelector {
+            hwnd: Some(3),
+            class_name: Some("Chrome_WidgetWin_1".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            select_window_index_generic(&windows, &sel_hwnd_mismatch),
+            Err(CaptureError::WindowNotFound(_))
+        ));
+
+        // 4. Explicit --hwnd combined with matching --class-name succeeds.
+        let sel_hwnd_ok = WindowSelector {
+            hwnd: Some(3),
+            class_name: Some("Notepad".to_string()),
+            exact: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            select_window_index_generic(&windows, &sel_hwnd_ok).unwrap(),
+            2
+        );
+
+        // 5. Ambiguous --class-name + --require-unique populates className on returned candidates.
+        let sel_ambig = WindowSelector {
+            class_name: Some("Chrome_WidgetWin_1".to_string()),
+            require_unique: true,
+            ..Default::default()
+        };
+        let err = select_window_index_generic(&windows, &sel_ambig).unwrap_err();
+        match err {
+            CaptureError::AmbiguousWindowMatch { candidates, .. } => {
+                assert_eq!(candidates.len(), 2);
+                assert_eq!(
+                    candidates[0].class_name.as_deref(),
+                    Some("Chrome_WidgetWin_1")
+                );
+                assert_eq!(
+                    candidates[1].class_name.as_deref(),
+                    Some("Chrome_WidgetWin_1")
+                );
+            }
+            other => panic!("Expected AmbiguousWindowMatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_collect_window_infos_populates_class_name_for_kept_windows_only() {
+        let mut zero_win = MockWindow::new(1, 100, "Zero", "ZeroApp").with_class_name("ZeroClass");
+        zero_win.width = 0;
+        zero_win.height = 0;
+
+        let noise_win =
+            MockWindow::new(2, 101, "Program Manager", "Explorer").with_class_name("Progman");
+        let app_win =
+            MockWindow::new(3, 102, "Editor", "Code").with_class_name("Chrome_WidgetWin_1");
+
+        let windows = vec![zero_win, noise_win, app_win];
+        let infos = collect_window_infos_generic(&windows, false);
+
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].id, 3);
+        assert_eq!(infos[0].class_name.as_deref(), Some("Chrome_WidgetWin_1"));
+        assert_eq!(windows[0].class_name_calls.get(), 0);
+        assert_eq!(windows[1].class_name_calls.get(), 0);
+        assert_eq!(windows[2].class_name_calls.get(), 1);
+    }
+
+    #[test]
     fn test_window_minimized_and_timeout_error_contracts() {
         let min_err = crate::api::ApiError::from(CaptureError::WindowMinimized(
             0x000B_0CAC,
@@ -2403,6 +2651,16 @@ mod tests {
             }
             .direct_target_id(),
             Some(0x1234)
+        );
+        // HWND + class_name is a composite selector and must NOT bypass validation via direct_target_id().
+        assert_eq!(
+            WindowSelector {
+                hwnd: Some(0x1234),
+                class_name: Some("Notepad".to_string()),
+                ..Default::default()
+            }
+            .direct_target_id(),
+            None
         );
         // HWND + whitespace-only process/query is still a direct target.
         assert_eq!(

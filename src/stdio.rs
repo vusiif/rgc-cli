@@ -439,6 +439,8 @@ struct StdioCaptureParams {
     pid: Option<u32>,
     #[serde(default)]
     process: Option<String>,
+    #[serde(default, alias = "className")]
+    class_name: Option<String>,
     #[serde(default)]
     exact: bool,
     #[serde(default, alias = "requireUnique")]
@@ -641,13 +643,22 @@ fn resolve_target(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let class_name = params
+        .class_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
-    let has_window_selector =
-        query.is_some() || hwnd.is_some() || params.pid.is_some() || process.is_some();
+    let has_window_selector = query.is_some()
+        || hwnd.is_some()
+        || params.pid.is_some()
+        || process.is_some()
+        || class_name.is_some();
 
     if (params.exact || params.require_unique) && !has_window_selector {
         return Err(bad_args(
-            "'exact' and 'require_unique' require at least one window selector ('window', 'hwnd', 'pid', 'process', or 'wait_window')",
+            "'exact' and 'require_unique' require at least one window selector ('window', 'hwnd', 'pid', 'process', 'class_name', or 'wait_window')",
         ));
     }
 
@@ -664,6 +675,7 @@ fn resolve_target(
         hwnd,
         pid: params.pid,
         process: process.clone(),
+        class_name: class_name.clone(),
         exact: params.exact,
         require_unique: params.require_unique,
         include_noise: params.include_noise,
@@ -699,7 +711,7 @@ fn resolve_target(
             }
             if !has_window_selector {
                 return Err(bad_args(
-                    "Target 'window' requires at least one of 'window', 'hwnd', 'pid', or 'process'",
+                    "Target 'window' requires at least one of 'window', 'hwnd', 'pid', 'process', or 'class_name'",
                 ));
             }
             Ok(CaptureTarget::Window {
@@ -1488,6 +1500,7 @@ mod tests {
                 pid: 1234,
                 title: "MockWindow".to_string(),
                 app_name: "MockApp".to_string(),
+                class_name: Some("MockWindowClass".to_string()),
                 x: 10,
                 y: 20,
                 width: 800,
@@ -1921,5 +1934,35 @@ mod tests {
         assert_eq!((res.width, res.height), (64, 64));
         // Frame 2 change was completely masked, so wait_change had to advance to Frame 3!
         assert_eq!(backend.call_count, 3);
+    }
+
+    #[test]
+    fn test_stdio_class_name_selector_and_list_windows_serialization() {
+        let params: StdioCaptureParams =
+            serde_json::from_str(r#"{"className":"Chrome_WidgetWin_1","exact":true}"#).unwrap();
+        let target = resolve_target(&params, None, 3000, CoordMode::Logical, false).unwrap();
+        match target {
+            CaptureTarget::Window { selector, .. } => {
+                assert_eq!(selector.class_name.as_deref(), Some("Chrome_WidgetWin_1"));
+                assert!(selector.exact);
+            }
+            other => panic!("expected CaptureTarget::Window, got {other:?}"),
+        }
+
+        let params_snake: StdioCaptureParams =
+            serde_json::from_str(r#"{"target":"window","class_name":"Notepad"}"#).unwrap();
+        let target_snake =
+            resolve_target(&params_snake, None, 3000, CoordMode::Logical, false).unwrap();
+        match target_snake {
+            CaptureTarget::Window { selector, .. } => {
+                assert_eq!(selector.class_name.as_deref(), Some("Notepad"));
+            }
+            other => panic!("expected CaptureTarget::Window, got {other:?}"),
+        }
+
+        let mut backend = MockBackend::new(vec![]);
+        let windows = backend.list_windows(false).unwrap();
+        let serialized = serde_json::to_value(&windows).unwrap();
+        assert_eq!(serialized[0]["className"], "MockWindowClass");
     }
 }

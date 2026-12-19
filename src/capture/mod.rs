@@ -5,6 +5,7 @@ pub mod panorama;
 pub mod redaction;
 pub mod screen;
 pub mod types;
+pub(crate) mod win_uia_window;
 pub mod window;
 
 pub use crop::*;

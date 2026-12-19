@@ -110,12 +110,23 @@ impl From<CaptureError> for ApiError {
             )
             .with_stage("window_enumeration")
             .with_suggestion("Ensure application window server permissions are granted."),
-            CaptureError::WindowNotFound(pattern) => ApiError::new(
-                ErrorCode::WindowNotFound,
-                format!("No window found matching '{pattern}'."),
-            )
-            .with_stage("window_selection")
-            .with_suggestion("Run 'rgc-cli --list-windows' to inspect all active window titles and IDs."),
+            CaptureError::WindowNotFound(pattern) => {
+                #[cfg(target_os = "windows")]
+                let suggestion =
+                    "Run 'rgc-cli --list-windows' to inspect all active window titles, IDs, and class names.";
+                #[cfg(not(target_os = "windows"))]
+                let suggestion = if pattern.contains("className=") {
+                    "Run 'rgc-cli --list-windows' to inspect active windows. Note: --class-name filtering is currently supported on Windows only."
+                } else {
+                    "Run 'rgc-cli --list-windows' to inspect all active window titles and IDs."
+                };
+                ApiError::new(
+                    ErrorCode::WindowNotFound,
+                    format!("No window found matching '{pattern}'."),
+                )
+                .with_stage("window_selection")
+                .with_suggestion(suggestion)
+            }
             CaptureError::AmbiguousWindowMatch { query, candidates } => {
                 let count = candidates.len();
                 ApiError::new(
@@ -127,7 +138,7 @@ impl From<CaptureError> for ApiError {
                 .with_stage("window_selection")
                 .with_details(serde_json::json!({ "candidates": candidates }))
                 .with_suggestion(
-                    "Refine selection with -w <ID|0xHWND>, --hwnd, --pid, --process, or --exact.",
+                    "Refine selection with -w <ID|0xHWND>, --hwnd, --pid, --process, --class-name, or --exact.",
                 )
             }
             CaptureError::MaskWindowNotFound(pattern) => ApiError::new(
@@ -311,6 +322,8 @@ pub struct WindowInfo {
     pub pid: u32,
     pub title: String,
     pub app_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_name: Option<String>,
     pub x: i32,
     pub y: i32,
     pub width: u32,

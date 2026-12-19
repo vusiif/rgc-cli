@@ -468,8 +468,8 @@ pub fn parse_mcp_png_compression(arguments: &serde_json::Value) -> Result<PngCom
     PngCompression::from_str(s)
 }
 
-/// Parse deterministic window selector fields (`window`, `hwnd`, `pid`, `process`, `exact`,
-/// `requireUnique`, `includeNoise`) from MCP JSON arguments.
+/// Parse deterministic window selector fields (`window`, `hwnd`, `pid`, `process`, `className`,
+/// `exact`, `requireUnique`, `includeNoise`) from MCP JSON arguments.
 ///
 /// Returns `Ok(Some(WindowSelector))` when at least one targeting criterion was specified,
 /// `Ok(None)` when none were specified, or `Err(...)` on invalid types or orphaned modifier flags.
@@ -509,6 +509,23 @@ pub fn parse_mcp_window_selector(
         },
     };
 
+    let class_name = match arguments.get("className") {
+        None => None,
+        Some(v) if v.is_null() => None,
+        Some(v) => match v.as_str() {
+            Some(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Some(_) => {
+                return Err("Invalid 'className' parameter: must be a non-empty string".to_string());
+            }
+            None => {
+                return Err(
+                    "Invalid 'className' parameter: expected a window class name string"
+                        .to_string(),
+                );
+            }
+        },
+    };
+
     let exact = arguments
         .get("exact")
         .and_then(|v| v.as_bool())
@@ -522,11 +539,15 @@ pub fn parse_mcp_window_selector(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let has_selector = query.is_some() || hwnd.is_some() || pid.is_some() || process.is_some();
+    let has_selector = query.is_some()
+        || hwnd.is_some()
+        || pid.is_some()
+        || process.is_some()
+        || class_name.is_some();
     if !has_selector {
         if exact || require_unique {
             return Err(
-                "'exact' and 'requireUnique' require at least one window selector ('window', 'hwnd', 'pid', or 'process')"
+                "'exact' and 'requireUnique' require at least one window selector ('window', 'hwnd', 'pid', 'process', or 'className')"
                     .to_string(),
             );
         }
@@ -538,6 +559,7 @@ pub fn parse_mcp_window_selector(
         hwnd,
         pid,
         process,
+        class_name,
         exact,
         require_unique,
         include_noise,
@@ -890,10 +912,17 @@ pub fn insert_window_selector_props(props: &mut SchemaProps) {
         ),
     );
     props.insert(
+        "className".to_string(),
+        schema_prop(
+            "string",
+            "Optional native window class name filter (Windows Win32 class name, case-insensitive).",
+        ),
+    );
+    props.insert(
         "exact".to_string(),
         schema_prop(
             "boolean",
-            "Optional flag requiring exact case-insensitive window title / process matching.",
+            "Optional flag requiring exact case-insensitive window title / process / className matching.",
         ),
     );
     props.insert(

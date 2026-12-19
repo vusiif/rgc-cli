@@ -1083,6 +1083,7 @@ mod tests {
             "hwnd",
             "pid",
             "process",
+            "className",
             "exact",
             "requireUnique",
             "includeNoise",
@@ -1091,6 +1092,28 @@ mod tests {
         ] {
             assert!(resp.contains(prop), "tools/list missing property '{prop}'");
         }
+
+        // Valid className selector parsing and invalid empty/non-string rejection
+        let parsed_sel = crate::mcp::validation::parse_mcp_window_selector(&serde_json::json!({
+            "className": "Chrome_WidgetWin_1",
+            "exact": true
+        }))
+        .expect("valid className selector")
+        .expect("selector must be Some");
+        assert_eq!(parsed_sel.class_name.as_deref(), Some("Chrome_WidgetWin_1"));
+        assert!(parsed_sel.exact);
+        assert!(
+            crate::mcp::validation::parse_mcp_window_selector(&serde_json::json!({
+                "className": "   "
+            }))
+            .is_err()
+        );
+        assert!(
+            crate::mcp::validation::parse_mcp_window_selector(&serde_json::json!({
+                "className": 123
+            }))
+            .is_err()
+        );
 
         // Orphaned requireUnique without selector returns error
         let req_bad = r#"{"jsonrpc":"2.0","id":96,"method":"tools/call","params":{"name":"capture_screen","arguments":{"requireUnique":true}}}"#;
@@ -1108,6 +1131,7 @@ mod tests {
                     pid: 4242,
                     title: "Code - A".to_string(),
                     app_name: "Code".to_string(),
+                    class_name: Some("Chrome_WidgetWin_1".to_string()),
                     x: 0,
                     y: 0,
                     width: 1200,
@@ -1127,6 +1151,10 @@ mod tests {
         assert_eq!(parsed["errorCode"], "AMBIGUOUS_WINDOW_MATCH");
         assert_eq!(parsed["exitCode"], 13);
         assert_eq!(parsed["details"]["candidates"][0]["pid"], 4242);
+        assert_eq!(
+            parsed["details"]["candidates"][0]["className"],
+            "Chrome_WidgetWin_1"
+        );
 
         let min_res = crate::mcp::tools::capture_error_to_tool_result(
             "Window capture failed",

@@ -391,6 +391,9 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
                 "[ID: {}{} | PID: {}] {} ({})",
                 w.id, hwnd_part, w.pid, w.title, app
             );
+            if let Some(ref class_name) = w.class_name {
+                println!("    Class:        {class_name}");
+            }
             println!(
                 "    Position:     {}, {} ({} x {})",
                 w.x, w.y, w.width, w.height

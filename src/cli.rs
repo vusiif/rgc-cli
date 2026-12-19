@@ -280,15 +280,16 @@ pub fn parse_template_max_matches(s: &str) -> Result<usize, String> {
     group(
         ArgGroup::new("capture_common_opts")
             .args([
-                "monitor", "window", "hwnd", "pid", "process", "exact", "require_unique",
-                "active_window", "client_only", "no_fallback", "capture_timeout_ms",
-                "all_monitors", "region", "around_cursor", "output", "output_file", "output_dir",
-                "clipboard", "delay", "coords", "scale", "max_dimension", "quality",
-                "png_compression", "open", "mask", "mask_window", "exclude_window", "grid",
-                "diff_with", "diff_threshold", "crop_changed", "highlight_diff", "tile_diff",
-                "tile_size", "timestamp", "tag", "wait_change", "wait_stable", "wait_window",
-                "wait_template", "wait_timeout", "wait_interval", "click_at", "drag",
-                "verify_click", "verify_radius", "verify_timeout", "verify_threshold",
+                "monitor", "window", "hwnd", "pid", "process", "class_name", "exact",
+                "require_unique", "active_window", "client_only", "no_fallback",
+                "capture_timeout_ms", "all_monitors", "region", "around_cursor", "output",
+                "output_file", "output_dir", "clipboard", "delay", "coords", "scale",
+                "max_dimension", "quality", "png_compression", "open", "mask", "mask_window",
+                "exclude_window", "grid", "diff_with", "diff_threshold", "crop_changed",
+                "highlight_diff", "tile_diff", "tile_size", "timestamp", "tag", "wait_change",
+                "wait_stable", "wait_window", "wait_template", "wait_timeout", "wait_interval",
+                "click_at", "drag", "verify_click", "verify_radius", "verify_timeout",
+                "verify_threshold",
             ])
             .multiple(true)
     ),
@@ -302,12 +303,12 @@ pub fn parse_template_max_matches(s: &str) -> Result<usize, String> {
     ),
     group(
         ArgGroup::new("window_target")
-            .args(["window", "hwnd", "pid", "process", "active_window"])
+            .args(["window", "hwnd", "pid", "process", "class_name", "active_window"])
             .multiple(true)
     ),
     group(
         ArgGroup::new("window_selector")
-            .args(["window", "hwnd", "pid", "process", "wait_window"])
+            .args(["window", "hwnd", "pid", "process", "class_name", "wait_window"])
             .multiple(true)
     )
 )]
@@ -363,7 +364,7 @@ pub struct Cli {
         short = 'm',
         long = "monitor",
         value_name = "INDEX",
-        conflicts_with_all = ["window", "hwnd", "pid", "process", "active_window", "all_monitors"]
+        conflicts_with_all = ["window", "hwnd", "pid", "process", "class_name", "active_window", "all_monitors"]
     )]
     pub monitor: Option<usize>,
 
@@ -393,7 +394,7 @@ pub struct Cli {
     )]
     pub pid: Option<u32>,
 
-    /// Filter target window by process / application name (case-insensitive, optional .exe suffix); composable with -w / --hwnd / --pid
+    /// Filter target window by process / application name (case-insensitive, optional .exe suffix); composable with -w / --hwnd / --pid / --class-name
     #[arg(
         long = "process",
         value_name = "NAME",
@@ -401,7 +402,15 @@ pub struct Cli {
     )]
     pub process: Option<String>,
 
-    /// Require exact case-insensitive match on window title / process name instead of prefix/substring
+    /// Filter target window by native window class name (Windows Win32 class name, case-insensitive); composable with -w / --hwnd / --pid / --process
+    #[arg(
+        long = "class-name",
+        value_name = "CLASS",
+        conflicts_with_all = ["monitor", "active_window", "all_monitors"]
+    )]
+    pub class_name: Option<String>,
+
+    /// Require exact case-insensitive match on window title / process / class name instead of prefix/substring
     #[arg(long = "exact", requires = "window_selector")]
     pub exact: bool,
 
@@ -420,7 +429,7 @@ pub struct Cli {
     #[arg(
         long = "active-window",
         visible_alias = "active",
-        conflicts_with_all = ["monitor", "window", "hwnd", "pid", "process", "wait_window", "exact", "require_unique", "all_monitors"]
+        conflicts_with_all = ["monitor", "window", "hwnd", "pid", "process", "class_name", "wait_window", "exact", "require_unique", "all_monitors"]
     )]
     pub active_window: bool,
 
@@ -445,7 +454,7 @@ pub struct Cli {
     #[arg(
         short = 'a',
         long = "all-monitors",
-        conflicts_with_all = ["monitor", "window", "hwnd", "pid", "process", "active_window"]
+        conflicts_with_all = ["monitor", "window", "hwnd", "pid", "process", "class_name", "active_window"]
     )]
     pub all_monitors: bool,
 
@@ -820,6 +829,7 @@ impl Cli {
             || self.hwnd.is_some()
             || self.pid.is_some()
             || self.process.is_some()
+            || self.class_name.is_some()
     }
 
     /// Build a [`crate::capture::WindowSelector`] from CLI flags.
@@ -829,6 +839,7 @@ impl Cli {
             hwnd: self.hwnd,
             pid: self.pid,
             process: self.process.clone(),
+            class_name: self.class_name.clone(),
             exact: self.exact,
             require_unique: self.require_unique,
             include_noise: self.include_noise,
@@ -1598,6 +1609,8 @@ mod tests {
             "4242",
             "--process",
             "WindowsTerminal.exe",
+            "--class-name",
+            "CASCADIA_HOSTING_WINDOW_CLASS",
             "--exact",
             "--require-unique",
             "--include-noise",
@@ -1612,6 +1625,10 @@ mod tests {
         assert_eq!(cli.hwnd, Some(0x000B_0CAC));
         assert_eq!(cli.pid, Some(4242));
         assert_eq!(cli.process.as_deref(), Some("WindowsTerminal.exe"));
+        assert_eq!(
+            cli.class_name.as_deref(),
+            Some("CASCADIA_HOSTING_WINDOW_CLASS")
+        );
         assert!(cli.exact);
         assert!(cli.require_unique);
         assert!(cli.include_noise);
@@ -1619,6 +1636,22 @@ mod tests {
         assert_eq!(cli.capture_timeout_ms, 1500);
         assert_eq!(cli.png_compression, PngCompression::Balanced);
         assert!(cli.has_window_selector());
+        assert_eq!(
+            cli.build_window_selector().class_name.as_deref(),
+            Some("CASCADIA_HOSTING_WINDOW_CLASS")
+        );
+
+        // Standalone --class-name with --exact and --client-only is valid
+        let cli_cn = Cli::try_parse_from([
+            "rgc-cli",
+            "--class-name",
+            "Notepad",
+            "--exact",
+            "--client-only",
+        ])
+        .unwrap();
+        assert!(cli_cn.has_window_selector());
+        assert_eq!(cli_cn.class_name.as_deref(), Some("Notepad"));
 
         // --list-windows --include-noise is permitted
         let cli_lw = Cli::try_parse_from(["rgc-cli", "--list-windows", "--include-noise"]).unwrap();
@@ -1632,6 +1665,10 @@ mod tests {
             &["--hwnd", "0x1234", "-m", "0"],
             &["--pid", "123", "--all-monitors"],
             &["--process", "Code", "--active-window"],
+            &["--class-name", "Notepad", "-m", "0"],
+            &["--class-name", "Notepad", "--all-monitors"],
+            &["--class-name", "Notepad", "--active-window"],
+            &["--class-name", "Notepad", "--list-windows"],
             &["--hwnd", "not-hex"],
             &["--capture-timeout-ms", "50"],
             &["--capture-timeout-ms", "70000"],
