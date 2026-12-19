@@ -1,3 +1,4 @@
+#[cfg(not(target_os = "linux"))]
 use mouse_position::mouse_position::Mouse;
 
 use crate::api::CursorInfo;
@@ -6,21 +7,24 @@ use crate::coords::{CoordinateTransform, ScreenCoordSpace};
 /// Retrieve the current global OS desktop coordinates of the mouse cursor.
 /// Returns `None` if the platform or environment cannot query the cursor position.
 pub fn get_global_cursor_position() -> Option<(i32, i32)> {
-    // On Linux, `mouse_position` opens raw libX11 connections without `XInitThreads()`;
-    // serialize concurrent queries to prevent libX11 race SIGSEGVs across threads.
     #[cfg(target_os = "linux")]
-    let _guard = {
-        use std::sync::{Mutex, OnceLock};
-        static X11_CURSOR_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        X11_CURSOR_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    };
+    {
+        // Use pure-safe `x11rb` instead of `mouse_position` (which calls `XDefaultScreen(NULL)`
+        // and SIGSEGVs when `XOpenDisplay` fails on headless/Wayland/saturated X11 servers).
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto;
 
-    match Mouse::get_mouse_position() {
-        Mouse::Position { x, y } => Some((x, y)),
-        Mouse::Error => None,
+        let (conn, screen_num) = x11rb::connect(None).ok()?;
+        let root = conn.setup().roots.get(screen_num)?.root;
+        let reply = xproto::query_pointer(&conn, root).ok()?.reply().ok()?;
+        Some((i32::from(reply.root_x), i32::from(reply.root_y)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        match Mouse::get_mouse_position() {
+            Mouse::Position { x, y } => Some((x, y)),
+            Mouse::Error => None,
+        }
     }
 }
 
