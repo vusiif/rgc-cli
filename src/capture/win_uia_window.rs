@@ -20,10 +20,15 @@ pub(crate) const RESTORE_POLL_INTERVAL: Duration = Duration::from_millis(30);
 /// Structured reason explaining why explicit `--restore` failed to un-minimize a window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RestoreWindowError {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     InvalidHandle,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     WorkerSaturated,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     TimedOut,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     UnsupportedPattern(String),
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     Failed(String),
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     UnsupportedPlatform,
