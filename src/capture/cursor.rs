@@ -6,6 +6,18 @@ use crate::coords::{CoordinateTransform, ScreenCoordSpace};
 /// Retrieve the current global OS desktop coordinates of the mouse cursor.
 /// Returns `None` if the platform or environment cannot query the cursor position.
 pub fn get_global_cursor_position() -> Option<(i32, i32)> {
+    // On Linux, `mouse_position` opens raw libX11 connections without `XInitThreads()`;
+    // serialize concurrent queries to prevent libX11 race SIGSEGVs across threads.
+    #[cfg(target_os = "linux")]
+    let _guard = {
+        use std::sync::{Mutex, OnceLock};
+        static X11_CURSOR_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        X11_CURSOR_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+
     match Mouse::get_mouse_position() {
         Mouse::Position { x, y } => Some((x, y)),
         Mouse::Error => None,
