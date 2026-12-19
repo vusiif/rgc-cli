@@ -17,7 +17,7 @@
 
 ## 🌟 核心特性
 
-- **确定性窗口选择与 PerMonitorV2 WGC 直抓**: 内置 Windows `PerMonitorV2` DPI 感知清单，消除高分屏超时与裁偏，支持原生窗口直抓（显式返回 `captureMethod: "direct_window"`），提供 `-w`（十进制 ID / `0x` 十六进制 HWND / 标题）、`--hwnd`、`--pid`、`--process`、`--exact`、`--require-unique` 组合选择器、默认系统噪声过滤（`--include-noise`）、三级打分排序、`--no-fallback` 严格模式与 `--capture-timeout-ms` 超时控制。
+- **确定性窗口选择与 PerMonitorV2 WGC 直抓**: 内置 Windows `PerMonitorV2` DPI 感知清单，消除高分屏超时与裁偏，支持原生窗口直抓（显式返回 `captureMethod: "direct_window"`），提供 `-w`（十进制 ID / `0x` 十六进制 HWND / 标题）、`--hwnd`、`--pid`、`--process`、`--class-name`、`--exact`、`--require-unique` 组合选择器、默认系统噪声过滤（`--include-noise`）、三级打分排序、`--no-fallback` 严格模式、显式 `--restore` 最小化窗口恢复（仅 Windows，默认关闭不抢焦点）与 `--capture-timeout-ms` 超时控制。
 - **持久化 JSONL Stdio 管道模式**: `--stdio` 常驻进程复用内存上一帧差异缓存与短 TTL 窗口句柄缓存，连续单窗口抓图直出 Base64 延迟压进 50 ms 以内。
 - **动态 WebP 录屏与 GIF 编码**: 支持长时录屏（`--record <SECS>`），原生编码为真彩色动态 WebP（`-o rec.webp`）或流式 GIF 动图，极大提升画质与压缩率，内存占用极低。
 - **窗口工作区自动裁剪**: 支持 `--client-only`（配合 `-w`/`--hwnd`/`--pid`/`--process`/`--active-window`），自动剔除 OS 阴影发光留白与系统标题栏，仅保留应用实际工作画布，并自适应重映射点击坐标。
@@ -47,7 +47,7 @@
 cargo build --release
 ```
 
-编译产物位于 `target/release/rgc-cli`（Windows 下为 `rgc-cli.exe`），在 LTO 与符号裁剪（strip）优化下，二进制体积约 **~5 MB**。
+编译产物位于 `target/release/rgc-cli`（Windows 下为 `rgc-cli.exe`），在 LTO、启动解析冷路径体积优化与符号裁剪（strip）下，二进制体积约 **~4.1 MB**。
 
 ---
 
@@ -65,16 +65,18 @@ cargo build --release
   -m, --monitor <INDEX>       指定要捕获的显示器索引 (从 0 开始，默认为主显示器)
   -w, --window <ID|HWND|TITLE> 通过十进制 ID、0x 十六进制 HWND 或标题/进程子串捕获窗口 (如 -w 1234, -w 0x000B0CAC, -w "Code")
       --hwnd <HEX|DEC>        显式指定窗口句柄/ID (支持十进制 ID 或 0x 前缀十六进制 HWND)
-      --pid <PID>             按所属进程 ID (PID) 过滤目标窗口；可与 -w / --hwnd / --process 组合使用
-      --process <NAME>        按进程/应用名过滤目标窗口 (忽略大小写，可选 .exe 后缀)；可与 -w / --hwnd / --pid 组合使用
-      --exact                 要求窗口标题或进程名精确匹配 (忽略大小写)，而非前缀或子串匹配
+      --pid <PID>             按所属进程 ID (PID) 过滤目标窗口；可与 -w / --hwnd / --process / --class-name 组合使用
+      --process <NAME>        按进程/应用名过滤目标窗口 (忽略大小写，可选 .exe 后缀)；可与 -w / --hwnd / --pid / --class-name 组合使用
+      --class-name <CLASS>    按原生 Win32 窗口类名过滤目标窗口 (仅 Windows，忽略大小写)；可与 -w / --hwnd / --pid / --process 组合使用
+      --exact                 要求窗口标题、进程名或类名精确匹配 (忽略大小写)，而非前缀或子串匹配
       --require-unique        命中多个窗口时直接返回 AMBIGUOUS_WINDOW_MATCH (退出码 13) 及候选窗口列表 JSON
       --include-noise         在 --list-windows 与窗口匹配中包含系统/壳层噪声窗口 (如 IME、Program Manager、<=1x1 工具窗)
       --active-window         自动捕获当前聚焦/活动桌面窗口 (别名: --active)
       --client-only           仅截取应用程序客户区/工作画布 (自动剔除 OS 透明阴影留白与标题栏)
       --no-fallback           窗口原生捕获失败时快速报错，禁止静默降级为整屏区域裁剪
+      --restore               目标窗口最小化时显式自动恢复后再抓图 (仅 Windows；默认关闭避免抢焦点)
       --capture-timeout-ms <MS> 单窗口捕获超时毫秒数 (100-60000，默认: 3000)
-  -a, --all-monitors          捕获所有已连接显示器并自动拼接为虚拟桌面全景大图 (与 -m、-w、--hwnd、--pid、--process、--active-window 互斥)
+  -a, --all-monitors          捕获所有已连接显示器并自动拼接为虚拟桌面全景大图 (与 -m、-w、--hwnd、--pid、--process、--class-name、--active-window 互斥)
   -r, --region <x,y,w,h>      指定截取矩形区域坐标: 'x,y,w,h' (例如 '100,100,800,600')
       --around-cursor [RAD]   围绕鼠标光标动态裁切正方形微视野区域 (默认半径: 200 像素，有效范围: 10..=4096)
       --coords <MODE>         区域坐标系: 'logical' (默认，按 DPI 缩放) 或 'physical' (原始物理像素)
@@ -293,6 +295,9 @@ rgc-cli --hwnd 0x000B0CAC --no-fallback --png-compression balanced --json -o app
 
 # 组合确定性选择器 + 唯一性校验（命中多窗时以退出码 13 返回候选窗口 JSON）
 rgc-cli --pid 824 --process "Antigravity" --exact --require-unique --capture-timeout-ms 2000 --json -o app.png
+
+# 按 Windows 原生 Win32 类名精确匹配，并在窗口最小化时显式恢复后抓图（仅 Windows）
+rgc-cli --class-name "Notepad" --exact --restore --require-unique --json -o notepad.png
 
 # 窗口内局部坐标二次裁剪
 rgc-cli -w "Chrome" -r 0,0,800,600 -o browser_top.png

@@ -17,7 +17,7 @@ Fast, lightweight, and cross-platform command-line screen capture utility and Mo
 
 ## 🌟 Features
 
-- **Deterministic Window Selection & PerMonitorV2 WGC Capture**: Native Windows Per-Monitor V2 DPI awareness for fast, zero-drift direct window capture (`captureMethod: "direct_window"`), composable selectors (`-w` with decimal ID / `0x` hex HWND, `--hwnd`, `--pid`, `--process`, `--exact`, `--require-unique`), default OS noise filtering (`--include-noise`), scored tie-breaking, explicit `--no-fallback`, and configurable `--capture-timeout-ms`.
+- **Deterministic Window Selection & PerMonitorV2 WGC Capture**: Native Windows Per-Monitor V2 DPI awareness for fast, zero-drift direct window capture (`captureMethod: "direct_window"`), composable selectors (`-w` with decimal ID / `0x` hex HWND, `--hwnd`, `--pid`, `--process`, `--class-name`, `--exact`, `--require-unique`), default OS noise filtering (`--include-noise`), scored tie-breaking, explicit `--no-fallback`, opt-in `--restore` for minimized Windows windows (off by default to avoid stealing focus), and configurable `--capture-timeout-ms`.
 - **Persistent JSONL Stdio Pipe Mode**: `--stdio` keeps the process warm with in-memory previous-frame diff caching and short-TTL window handle reuse for sub-50ms repeated captures.
 - **Animated WebP Recording & GIF Streaming**: Continuous screen recording (`--record <SECS>`) saving into truecolor Animated WebP (`-o rec.webp`) or streaming GIF (`-o rec.gif`) with low memory footprint and high compression.
 - **Client-Area Window Trimming**: Use `--client-only` with `-w, --window` (or `--hwnd`/`--pid`/`--process`/`--active-window`) to automatically trim OS drop shadows, blur margins, and titlebars, returning exclusively the application workspace while auto-remapping coordinate systems.
@@ -47,7 +47,7 @@ Ensure you have the Rust toolchain installed (MSRV 1.89+):
 cargo build --release
 ```
 
-The compiled release binary is located at `target/release/rgc-cli` (or `rgc-cli.exe` on Windows), typically weighing in at approximately **~5 MB** with LTO and binary stripping.
+The compiled release binary is located at `target/release/rgc-cli` (or `rgc-cli.exe` on Windows), typically weighing in at approximately **~4.1 MB** with LTO, cold-path size optimization, and binary stripping.
 
 ---
 
@@ -65,16 +65,18 @@ Options:
   -m, --monitor <INDEX>       Monitor index to capture (0-indexed). Defaults to primary monitor
   -w, --window <ID|HWND|TITLE> Capture window by decimal ID, 0x-prefixed hex HWND, or title/app substring (e.g. -w 1234, -w 0x000B0CAC, or -w "Code")
       --hwnd <HEX|DEC>        Explicit window handle / ID to capture (supports decimal ID or 0x-prefixed hex HWND)
-      --pid <PID>             Filter target window by owning process ID (PID); composable with -w / --hwnd / --process
-      --process <NAME>        Filter target window by process / application name (case-insensitive, optional .exe suffix); composable with -w / --hwnd / --pid
-      --exact                 Require exact case-insensitive match on window title / process name instead of prefix/substring
+      --pid <PID>             Filter target window by owning process ID (PID); composable with -w / --hwnd / --process / --class-name
+      --process <NAME>        Filter target window by process / application name (case-insensitive, optional .exe suffix); composable with -w / --hwnd / --pid / --class-name
+      --class-name <CLASS>    Filter target window by native Win32 class name (Windows only, case-insensitive); composable with -w / --hwnd / --pid / --process
+      --exact                 Require exact case-insensitive match on window title / process / class name instead of prefix/substring
       --require-unique        Fail with AMBIGUOUS_WINDOW_MATCH (exit code 13) and candidate list JSON when >1 window matches
       --include-noise         Include OS/shell utility noise windows (e.g. IME, Program Manager, <=1x1 windows) in --list-windows and window selection
       --active-window         Capture currently focused/active desktop window (alias: --active)
       --client-only           Capture only the application window client/working area (trims system drop shadows and titlebars)
       --no-fallback           Fail fast instead of falling back to monitor-region cropping when direct window capture fails
+      --restore               Explicitly restore a minimized target window before capture (Windows only; off by default to avoid stealing focus)
       --capture-timeout-ms <MS> Per-window capture timeout in milliseconds (100-60000, default: 3000)
-  -a, --all-monitors          Capture all connected monitors stitched into a virtual desktop panorama (conflicts with -m, -w, --hwnd, --pid, --process, --active-window)
+  -a, --all-monitors          Capture all connected monitors stitched into a virtual desktop panorama (conflicts with -m, -w, --hwnd, --pid, --process, --class-name, --active-window)
   -r, --region <x,y,w,h>      Region to capture in coordinates: 'x,y,w,h' (e.g. 100,100,800,600)
       --around-cursor [RAD]   Dynamically crop a square bounding box centered around the mouse cursor (default radius: 200px, range: 10..=4096)
       --coords <MODE>         Coordinate system for region: 'logical' (default, scaled by DPI) or 'physical' (raw pixels)
@@ -293,6 +295,9 @@ rgc-cli --hwnd 0x000B0CAC --no-fallback --png-compression balanced --json -o app
 
 # Composable deterministic selector with ambiguity guard (fails with exit code 13 + candidates JSON if >1 match)
 rgc-cli --pid 824 --process "Antigravity" --exact --require-unique --capture-timeout-ms 2000 --json -o app.png
+
+# Filter by native Windows Win32 class name and explicitly restore if minimized (Windows only)
+rgc-cli --class-name "Notepad" --exact --restore --require-unique --json -o notepad.png
 
 # Window capture with regional crop inside the window
 rgc-cli -w "Chrome" -r 0,0,800,600 -o browser_top.png
