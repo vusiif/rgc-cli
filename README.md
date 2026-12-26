@@ -5,9 +5,10 @@
 **Fast, Lightweight, Pure-Rust Screen Capture CLI, Persistent Stdio Pipe & MCP Server for Humans and AI Agents**
 
 [![CI](https://github.com/vusiif/rgc-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/vusiif/rgc-cli/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/rgc-cli?color=orange)](https://crates.io/crates/rgc-cli)
 [![Release](https://img.shields.io/github/v/release/vusiif/rgc-cli?color=blue)](https://github.com/vusiif/rgc-cli/releases)
 [![Downloads](https://img.shields.io/github/downloads/vusiif/rgc-cli/total?color=brightgreen)](https://github.com/vusiif/rgc-cli/releases)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPLv3%2B-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B%20%7C%20forbid(unsafe)-orange.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](https://github.com/vusiif/rgc-cli/releases)
 [![MCP Compatible](https://img.shields.io/badge/MCP-2024--11--05-brightgreen.svg)](https://modelcontextprotocol.io)
@@ -47,7 +48,23 @@ rgc-cli --mcp
 
 ## 📦 Installation
 
-### Option 1: Download Prebuilt Binary (Recommended)
+### Option 1: Package Managers (Recommended)
+
+```bash
+# Cargo (crates.io — builds from source, Rust 1.89+)
+cargo install rgc-cli --locked
+
+# Cargo Binstall (downloads prebuilt binary directly from GitHub Releases)
+cargo binstall rgc-cli
+```
+
+```powershell
+# Scoop (Windows)
+scoop bucket add vusiif https://github.com/vusiif/scoop-bucket
+scoop install vusiif/rgc-cli
+```
+
+### Option 2: Download Prebuilt Binary
 
 Grab the latest standalone binary for your OS from [**GitHub Releases**](https://github.com/vusiif/rgc-cli/releases) (Windows `x86_64`, macOS `aarch64` & `x86_64`, Linux `x86_64`) — no runtime or C++ dependencies required.
 
@@ -76,7 +93,7 @@ chmod +x rgc-cli && ./rgc-cli --doctor
 
 </details>
 
-### Option 2: Build from Source (Rust 1.89+)
+### Option 3: Build from Source (Rust 1.89+)
 
 ```bash
 git clone https://github.com/vusiif/rgc-cli.git
@@ -460,4 +477,4 @@ Looking for an **ultra-tiny (~185 KB) Windows-only native C++/WinRT binary** wit
 
 ## 📄 License
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+Licensed under the [GNU General Public License v3.0 or later](LICENSE) (`GPL-3.0-or-later`).

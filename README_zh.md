@@ -5,9 +5,10 @@
 **极速、轻量、100% 纯安全 Rust 跨平台截屏 CLI、持久化 Stdio 管道与 AI Agent MCP 服务端**
 
 [![CI](https://github.com/vusiif/rgc-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/vusiif/rgc-cli/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/rgc-cli?color=orange)](https://crates.io/crates/rgc-cli)
 [![Release](https://img.shields.io/github/v/release/vusiif/rgc-cli?color=blue)](https://github.com/vusiif/rgc-cli/releases)
 [![Downloads](https://img.shields.io/github/downloads/vusiif/rgc-cli/total?color=brightgreen)](https://github.com/vusiif/rgc-cli/releases)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPLv3%2B-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B%20%7C%20forbid(unsafe)-orange.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](https://github.com/vusiif/rgc-cli/releases)
 [![MCP Compatible](https://img.shields.io/badge/MCP-2024--11--05-brightgreen.svg)](https://modelcontextprotocol.io)
@@ -47,7 +48,23 @@ rgc-cli --mcp
 
 ## 📦 安装指南
 
-### 方式一：直接下载预编译二进制（推荐）
+### 方式一：包管理器一键安装（推荐）
+
+```bash
+# Cargo（crates.io 源码编译安装，需 Rust 1.89+）
+cargo install rgc-cli --locked
+
+# Cargo Binstall（直接拉取 GitHub Releases 预编译二进制，免编译）
+cargo binstall rgc-cli
+```
+
+```powershell
+# Scoop（Windows）
+scoop bucket add vusiif https://github.com/vusiif/scoop-bucket
+scoop install vusiif/rgc-cli
+```
+
+### 方式二：直接下载预编译二进制
 
 前往 [**GitHub Releases**](https://github.com/vusiif/rgc-cli/releases) 获取对应平台的独立可执行文件（支持 Windows `x86_64`、macOS `aarch64`/`x86_64`、Linux `x86_64`），开箱即用，无需安装任何运行时或 C++ 依赖。
 
@@ -76,7 +93,7 @@ chmod +x rgc-cli && ./rgc-cli --doctor
 
 </details>
 
-### 方式二：源码编译（Rust 1.89+）
+### 方式三：源码编译（Rust 1.89+）
 
 ```bash
 git clone https://github.com/vusiif/rgc-cli.git
@@ -460,4 +477,4 @@ rgc-cli --benchmark 10 --json
 
 ## 📄 开源协议
 
-基于 [Apache License, Version 2.0](LICENSE) 开源。
+基于 [GNU General Public License v3.0 or later](LICENSE)（`GPL-3.0-or-later`）开源。
