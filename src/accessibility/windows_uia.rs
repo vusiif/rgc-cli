@@ -528,7 +528,7 @@ pub(super) fn query_windows_uia_nodes(
         debug!(
             "In-flight Windows UIA worker cap ({MAX_INFLIGHT_UIA_WORKERS}) reached; using xcap fallback"
         );
-        return super::query_xcap_fallback_nodes(screen_bounds, target_window_id);
+        return super::query_xcap_fallback_nodes(screen_bounds, target_window_id, excluded_queries);
     };
 
     let (tx, rx) = mpsc::sync_channel::<Result<Vec<AccessibilityNode>, String>>(1);
@@ -544,27 +544,27 @@ pub(super) fn query_windows_uia_nodes(
 
     if let Err(err) = spawn_result {
         debug!("Failed to spawn Windows UIA worker thread ({err}); using xcap fallback");
-        return super::query_xcap_fallback_nodes(screen_bounds, target_window_id);
+        return super::query_xcap_fallback_nodes(screen_bounds, target_window_id, excluded_queries);
     }
 
     match rx.recv_timeout(OUTER_TIMEOUT) {
         Ok(Ok(nodes)) => nodes,
         Ok(Err(err)) => {
             debug!("Windows UIA query failed ({err}); falling back to xcap window enumeration");
-            super::query_xcap_fallback_nodes(screen_bounds, target_window_id)
+            super::query_xcap_fallback_nodes(screen_bounds, target_window_id, excluded_queries)
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
             debug!(
                 "Windows UIA query timed out after {}ms; falling back to xcap window enumeration",
                 OUTER_TIMEOUT.as_millis()
             );
-            super::query_xcap_fallback_nodes(screen_bounds, target_window_id)
+            super::query_xcap_fallback_nodes(screen_bounds, target_window_id, excluded_queries)
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             debug!(
                 "Windows UIA worker exited unexpectedly; falling back to xcap window enumeration"
             );
-            super::query_xcap_fallback_nodes(screen_bounds, target_window_id)
+            super::query_xcap_fallback_nodes(screen_bounds, target_window_id, excluded_queries)
         }
     }
 }

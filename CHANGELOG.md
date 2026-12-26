@@ -7,7 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+## [2.13.1] - 2026-12-26
+
 ### Security & Hardening
+- **Full-Codebase Audit Hardening**:
+  - Enforced strict config validation (`RgcConfig::validate`, `#[serde(deny_unknown_fields)]`), rejecting `max_dimension = 0` and unknown/invalid config or `--stdio` fields; ensured `RGC_ALLOWED_OUTPUT_DIRS` takes precedence over CWD config and applies centrally to image and recording outputs.
+  - Hardened MCP input/output validation: strict RFC 4648 base64 decoding, unconditional symlink read checks, Windows ADS and drive-relative path rejection, strict privacy policy type checking, and bounded streaming file writes (`BoundedFileWriter`).
+  - Eliminated non-Windows and UIA-fallback accessibility metadata leaks by passing `excluded_queries` into `query_xcap_fallback_nodes`, adding pre-traversal UIA window exclusion, and filtering higher-Z occluded UIA controls.
+  - Fixed panic and DoS vectors in vision/action modules: non-transitive SoM `sort_by` panic (Rust 1.81+), unclipped Bresenham CPU DoS (Liang-Barsky clipping), `i32` overflow and 0x0 image panics in `action.rs`, >16384px panorama slice bounds checks, and `build.rs` cross-compilation/manifest fail-fast checks.
+- **HiDPI, Vision, MCP & Packaging Fixes**:
+  - Normalized `xcap 0.9.10` logical/physical monitor bounds on macOS Retina & Linux HiDPI; fixed `WindowHandleCache` lock-held drops, `--wait-template` + `--region` double-cropping, `capture_session` `som: true` default thresholds, transactional session reset, subscription poller shutdown hang, and JSON-RPC `-32700`/`-32600`/`id: null` compliance.
+  - Upgraded template matching to true 2x box-downsampled pyramid + `f64` NCC + bounding-box IoU NMS + negative ROI clipping; moved SoM/template detection before overlays; fixed GIF encoder speed/trailer flushing and `Pixelate`/diff edge cases.
+  - Added crates.io publishing metadata, `exclude` rules, and `[package.metadata.binstall]` overrides; updated 5 yanked `Cargo.lock` transitive dependencies; expanded CI/Release verification to 3 OSes with serialized `build -> publish` release jobs.
 - **Dependency CVE Remediation**: Upgraded `serde_json` to `>= 1.0.157`, resolving `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659`.
 - **Complete Privacy Redaction & Side-Channel Prevention**:
   - Updated `build_redactions` to mask all visible matching windows per rule instead of stopping at the top-1 match.

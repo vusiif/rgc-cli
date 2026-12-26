@@ -426,11 +426,13 @@ pub fn fuse_accessibility_and_vision(
 pub(crate) fn query_xcap_fallback_nodes(
     screen_bounds: Option<(i32, i32, u32, u32)>,
     target_window_id: Option<u32>,
+    excluded_queries: &[String],
 ) -> Vec<AccessibilityNode> {
     let mut nodes = Vec::new();
 
     if let Ok(windows) = crate::capture::window::get_windows() {
         for w in windows {
+            let win_id = w.id().unwrap_or(0);
             if let Some(target_id) = target_window_id {
                 if w.id().ok() != Some(target_id) {
                     continue;
@@ -455,10 +457,18 @@ pub(crate) fn query_xcap_fallback_nodes(
             }
 
             let title = w.title().unwrap_or_default();
+            let app_name = if !excluded_queries.is_empty() || title.is_empty() {
+                w.app_name().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if window_matches_any_exclusion(win_id, &title, &app_name, excluded_queries) {
+                continue;
+            }
+
             let label = if !title.is_empty() {
                 Some(title)
             } else {
-                let app_name = w.app_name().unwrap_or_default();
                 if app_name.is_empty() {
                     continue;
                 }
@@ -519,8 +529,7 @@ pub fn query_system_accessibility_nodes_filtered(
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = excluded_queries;
-        query_xcap_fallback_nodes(screen_bounds, target_window_id)
+        query_xcap_fallback_nodes(screen_bounds, target_window_id, excluded_queries)
     }
 }
 
