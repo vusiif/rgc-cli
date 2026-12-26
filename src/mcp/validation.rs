@@ -14,7 +14,8 @@ use crate::config::{get_active_config, PrivacyPolicy};
 use crate::mcp::base64::base64_decode;
 
 /// Reject Windows device namespaces (`\\.\`, `//./`), extended-length prefixes (`\\?\`, `//?/`),
-/// and UNC network paths (`\\server\...`, `//server/...`, or any mixed leading double separator).
+/// UNC network paths (`\\server\...`, `//server/...`), Windows Alternate Data Streams (`foo.png:ads`),
+/// and drive-relative paths (`C:foo.png` without root separator).
 pub fn reject_unsafe_windows_path(trimmed: &str, label: &str) -> Result<(), String> {
     let bytes = trimmed.as_bytes();
     let is_sep = |b: u8| b == b'\\' || b == b'/';
@@ -35,22 +36,60 @@ pub fn reject_unsafe_windows_path(trimmed: &str, label: &str) -> Result<(), Stri
         ));
     }
 
-    Ok(())
-}
-
-/// Collect configured allowed directories from active config and `RGC_ALLOWED_OUTPUT_DIRS`.
-fn get_configured_allowed_dirs() -> Vec<String> {
-    let active_cfg = get_active_config();
-    let mut configured_allowed: Vec<String> = active_cfg.security.allowed_output_dirs.clone();
-    if let Ok(allowed_dirs_var) = std::env::var("RGC_ALLOWED_OUTPUT_DIRS") {
-        for part in allowed_dirs_var.split([',', ';']) {
-            let t = part.trim();
-            if !t.is_empty() {
-                configured_allowed.push(t.to_string());
+    // Check colons: only allow a single drive prefix `X:\` or `X:/` at index 1.
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':' {
+            let is_valid_drive_prefix = idx == 1
+                && bytes[0].is_ascii_alphabetic()
+                && bytes.get(2).is_some_and(|&next| is_sep(next));
+            if !is_valid_drive_prefix {
+                return Err(format!(
+                    "Drive-relative paths and alternate data streams (':') are not permitted in '{label}': '{trimmed}'"
+                ));
             }
         }
     }
-    configured_allowed
+
+    Ok(())
+}
+
+/// Collect configured allowed directories.
+///
+/// When `RGC_ALLOWED_OUTPUT_DIRS` is set and non-empty in the environment, it takes precedence
+/// so an untrusted CWD `rgc.toml` cannot widen environment-enforced directory restrictions.
+fn get_configured_allowed_dirs() -> Vec<String> {
+    if let Ok(allowed_dirs_var) = std::env::var("RGC_ALLOWED_OUTPUT_DIRS") {
+        let env_dirs: Vec<String> = allowed_dirs_var
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !env_dirs.is_empty() {
+            return env_dirs;
+        }
+    }
+    let active_cfg = get_active_config();
+    active_cfg.security.allowed_output_dirs.clone()
+}
+
+/// Enforce configured `security.allowed_output_dirs` / `RGC_ALLOWED_OUTPUT_DIRS` for any
+/// filesystem output destination (shared by CLI, `--record`, `--watch`, `--stdio`, and MCP).
+///
+/// Returns `Ok(())` immediately if no allowed directories are configured.
+pub fn enforce_allowed_output_path(path: &Path) -> Result<(), String> {
+    let configured_allowed = get_configured_allowed_dirs();
+    if configured_allowed.is_empty() {
+        return Ok(());
+    }
+    let abs_path = to_absolute_path(path)?;
+    let resolved_target = resolve_canonical_target_path(&abs_path)?;
+    verify_within_allowed_dirs(
+        &resolved_target,
+        &configured_allowed,
+        &format!("Target output path '{}'", path.display()),
+        "file write",
+    )
 }
 
 /// Build strict reader limits protecting against image decompression bombs (16384x16384, 256MB).
@@ -276,11 +315,15 @@ pub fn load_untrusted_image_input(
 
     let limits = bounded_image_limits();
 
-    let is_base64 = trimmed.starts_with("data:image/")
-        || (!trimmed.contains('/')
-            && !trimmed.contains('\\')
-            && !trimmed.contains('.')
-            && trimmed.len() > 100);
+    let looks_like_raw_base64 = !trimmed.contains('\\')
+        && !trimmed.contains('.')
+        && !trimmed.contains(':')
+        && trimmed.len() >= 32
+        && !Path::new(trimmed).exists()
+        && trimmed.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'\n' | b'\r' | b' ')
+        });
+    let is_base64 = trimmed.starts_with("data:image/") || looks_like_raw_base64;
 
     let img = if is_base64 {
         let raw_b64 = if let Some((_, rest)) = trimmed.split_once(";base64,") {
@@ -308,24 +351,24 @@ pub fn load_untrusted_image_input(
             .map_err(|e| format!("Failed to decode image from memory in '{param_name}': {e}"))?
     } else {
         let p = check_basic_path_safety(trimmed, param_name)?;
+        let abs_path = to_absolute_path(p)?;
+
+        let reject_read_symlink = |candidate: &Path| -> Result<(), String> {
+            if let Ok(meta) = std::fs::symlink_metadata(candidate) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing to read symbolic link target '{trimmed}' in '{param_name}'"
+                    ));
+                }
+            }
+            Ok(())
+        };
+
+        // Always reject symlinks on raw and canonicalized paths regardless of allowlist configuration.
+        reject_read_symlink(&abs_path)?;
 
         let configured_allowed = get_configured_allowed_dirs();
         let read_path = if !configured_allowed.is_empty() {
-            let abs_path = to_absolute_path(p)?;
-
-            let reject_read_symlink = |candidate: &Path| -> Result<(), String> {
-                if let Ok(meta) = std::fs::symlink_metadata(candidate) {
-                    if meta.file_type().is_symlink() {
-                        return Err(format!(
-                            "Refusing to read symbolic link target '{trimmed}' in '{param_name}'"
-                        ));
-                    }
-                }
-                Ok(())
-            };
-
-            reject_read_symlink(&abs_path)?;
-
             let resolved_target = resolve_canonical_target_path(&abs_path).map_err(|_| {
                 format!(
                     "Target path '{trimmed}' in '{param_name}' cannot be resolved within allowed directories: {configured_allowed:?}"
@@ -342,7 +385,12 @@ pub fn load_untrusted_image_input(
 
             resolved_target
         } else {
-            p.to_path_buf()
+            if let Ok(resolved_target) = resolve_canonical_target_path(&abs_path) {
+                reject_read_symlink(&resolved_target)?;
+                resolved_target
+            } else {
+                abs_path
+            }
         };
 
         let mut reader = image::ImageReader::open(&read_path)
@@ -571,7 +619,11 @@ pub fn parse_mcp_window_selector(
 pub fn parse_mcp_privacy_policy(arguments: &serde_json::Value) -> Result<PrivacyPolicy, String> {
     let mut manual_masks = Vec::new();
     if let Some(redacts_val) = arguments.get("redactions") {
-        if let Some(arr) = redacts_val.as_array() {
+        if !redacts_val.is_null() {
+            let arr = redacts_val.as_array().ok_or_else(|| {
+                "Invalid 'redactions' parameter: expected an array of mask strings or objects"
+                    .to_string()
+            })?;
             for item in arr {
                 if let Some(s) = item.as_str() {
                     let mr = s
@@ -582,10 +634,17 @@ pub fn parse_mcp_privacy_policy(arguments: &serde_json::Value) -> Result<Privacy
                     let reg_str = obj.get("region").and_then(|v| v.as_str()).ok_or_else(|| {
                         "Invalid redaction object: missing 'region' field".to_string()
                     })?;
-                    let effect = if let Some(eff_str) = obj.get("effect").and_then(|v| v.as_str()) {
-                        eff_str
-                            .parse::<MaskEffect>()
-                            .map_err(|e| format!("Invalid redaction effect '{eff_str}': {e}"))?
+                    let effect = if let Some(eff_val) = obj.get("effect") {
+                        if eff_val.is_null() {
+                            MaskEffect::Transparent
+                        } else {
+                            let eff_str = eff_val.as_str().ok_or_else(|| {
+                                format!("Invalid redaction effect '{eff_val}': expected string")
+                            })?;
+                            eff_str
+                                .parse::<MaskEffect>()
+                                .map_err(|e| format!("Invalid redaction effect '{eff_str}': {e}"))?
+                        }
                     } else {
                         MaskEffect::Transparent
                     };
@@ -603,7 +662,11 @@ pub fn parse_mcp_privacy_policy(arguments: &serde_json::Value) -> Result<Privacy
 
     let mut window_masks = Vec::new();
     if let Some(win_masks_val) = arguments.get("maskWindows") {
-        if let Some(arr) = win_masks_val.as_array() {
+        if !win_masks_val.is_null() {
+            let arr = win_masks_val.as_array().ok_or_else(|| {
+                "Invalid 'maskWindows' parameter: expected an array of window selectors or objects"
+                    .to_string()
+            })?;
             for item in arr {
                 if let Some(s) = item.as_str() {
                     let mw = s
@@ -611,13 +674,26 @@ pub fn parse_mcp_privacy_policy(arguments: &serde_json::Value) -> Result<Privacy
                         .map_err(|e| format!("Invalid maskWindows entry '{s}': {e}"))?;
                     window_masks.push(mw);
                 } else if let Some(obj) = item.as_object() {
-                    let win_str = obj.get("window").and_then(|v| v.as_str()).ok_or_else(|| {
-                        "Invalid maskWindows object: missing 'window' field".to_string()
-                    })?;
-                    let effect = if let Some(eff_str) = obj.get("effect").and_then(|v| v.as_str()) {
-                        eff_str
-                            .parse::<MaskEffect>()
-                            .map_err(|e| format!("Invalid maskWindows effect '{eff_str}': {e}"))?
+                    let win_str = obj
+                        .get("window")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            "Invalid maskWindows object: missing or empty 'window' field"
+                                .to_string()
+                        })?;
+                    let effect = if let Some(eff_val) = obj.get("effect") {
+                        if eff_val.is_null() {
+                            MaskEffect::Transparent
+                        } else {
+                            let eff_str = eff_val.as_str().ok_or_else(|| {
+                                format!("Invalid maskWindows effect '{eff_val}': expected string")
+                            })?;
+                            eff_str.parse::<MaskEffect>().map_err(|e| {
+                                format!("Invalid maskWindows effect '{eff_str}': {e}")
+                            })?
+                        }
                     } else {
                         MaskEffect::Transparent
                     };
@@ -625,18 +701,31 @@ pub fn parse_mcp_privacy_policy(arguments: &serde_json::Value) -> Result<Privacy
                         query: win_str.to_string(),
                         effect,
                     });
+                } else {
+                    return Err(format!(
+                        "Invalid maskWindows entry '{item}': expected string or object"
+                    ));
                 }
             }
         }
     }
 
     let mut exclude_windows = Vec::new();
-    if let Some(arr) = arguments.get("excludeWindows").and_then(|v| v.as_array()) {
-        for item in arr {
-            if let Some(s) = item.as_str() {
-                if !s.trim().is_empty() {
-                    exclude_windows.push(s.to_string());
-                }
+    if let Some(excl_val) = arguments.get("excludeWindows") {
+        if !excl_val.is_null() {
+            let arr = excl_val.as_array().ok_or_else(|| {
+                "Invalid 'excludeWindows' parameter: expected an array of non-empty strings"
+                    .to_string()
+            })?;
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        format!("Invalid excludeWindows entry '{item}': expected non-empty string")
+                    })?;
+                exclude_windows.push(s.to_string());
             }
         }
     }
@@ -1278,6 +1367,29 @@ mod tests {
     fn test_parse_mcp_privacy_policy_rejects_invalid_entries() {
         let bad = serde_json::json!({ "redactions": ["not_a_region"] });
         assert!(parse_mcp_privacy_policy(&bad).is_err());
+
+        // Malformed non-array / wrong-type privacy entries must fail closed instead of being skipped.
+        assert!(parse_mcp_privacy_policy(&serde_json::json!({
+            "excludeWindows": "1Password"
+        }))
+        .is_err());
+        assert!(parse_mcp_privacy_policy(&serde_json::json!({
+            "maskWindows": [1234]
+        }))
+        .is_err());
+        assert!(parse_mcp_privacy_policy(&serde_json::json!({
+            "maskWindows": [{ "window": "   " }]
+        }))
+        .is_err());
+        assert!(parse_mcp_privacy_policy(&serde_json::json!({
+            "redactions": "0,0,10,10"
+        }))
+        .is_err());
+
+        // Drive-relative and ADS Windows paths must be rejected.
+        assert!(reject_unsafe_windows_path("C:shot.png", "outputPath").is_err());
+        assert!(reject_unsafe_windows_path("shot.png:hidden", "outputPath").is_err());
+        assert!(reject_unsafe_windows_path(r"C:\safe\shot.png", "outputPath").is_ok());
 
         let valid = serde_json::json!({
             "redactions": ["10,20,30,40:blur"],

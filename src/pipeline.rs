@@ -199,7 +199,23 @@ fn apply_privacy_redactions(
     }
 
     let windows = if !combined_mask_windows.is_empty() {
-        capture::get_windows().ok()
+        match capture::get_windows() {
+            Ok(w) => Some(w),
+            Err(e) => {
+                if !allow_missing_mask {
+                    return Err(ApiError::from(
+                        capture::CaptureError::MaskWindowResolutionFailed {
+                            query: combined_mask_windows[0].query.clone(),
+                            reason: format!("Failed to enumerate desktop windows: {e}"),
+                        },
+                    ));
+                }
+                log::warn!(
+                    "Failed to enumerate desktop windows for privacy redaction ({e}); skipping window masks because allow_missing_mask is enabled"
+                );
+                None
+            }
+        }
     } else {
         None
     };
@@ -409,7 +425,104 @@ pub fn execute_image_pipeline(
 
     let mut rgba = current_img.into_rgba8();
 
-    // Stage 5: Highlight diff bounding box
+    // Construct final CoordinateTransform before detection & overlays so all analytical stages
+    // map coordinates accurately against the clean post-resize / post-diff-crop image.
+    let transform = CoordinateTransform::new(
+        origin,
+        scale_factor,
+        effective_crop_offset,
+        actual_scale,
+        diff_crop_offset,
+        (canvas_w, canvas_h),
+        (rgba.width(), rgba.height()),
+    )
+    .with_screen_coord_space(screen_coord_space);
+
+    // Stage 5 (Analysis): Set-of-Mark (SoM) UI element detection & OS accessibility fusion
+    // Executed on the clean buffer BEFORE visual overlays (grid, diff box, watermark) so
+    // synthetic overlay lines/text never pollute edge detection or template matching.
+    let detected_elements = if options.som {
+        let effective_som_threshold = if options.som_threshold == 0 {
+            25
+        } else {
+            options.som_threshold
+        };
+        let effective_som_max = if options.som_max_elements == 0 {
+            50
+        } else {
+            options.som_max_elements
+        };
+        let mut elements =
+            som::detect_ui_elements_from_rgba(&rgba, effective_som_threshold, effective_som_max);
+
+        // Enrich each detected UI element with exact global OS desktop coordinates
+        for elem in &mut elements {
+            let (screen_cx, screen_cy) = transform.image_to_screen(elem.center_x, elem.center_y);
+            let (screen_tl_x, screen_tl_y) = transform.image_to_screen(elem.x, elem.y);
+            elem.screen_center_x = Some(screen_cx);
+            elem.screen_center_y = Some(screen_cy);
+            elem.screen_x = Some(screen_tl_x);
+            elem.screen_y = Some(screen_tl_y);
+        }
+
+        // Spatial fusion with OS accessibility semantics (exclude BOTH exclude_windows & mask_windows)
+        if options.accessibility {
+            let mut excluded_a11y_queries: Vec<String> = options.exclude_windows.clone();
+            for mw in &options.mask_windows {
+                excluded_a11y_queries.push(mw.query.clone());
+            }
+
+            let a11y_nodes = if let Some(ref override_nodes) = options.a11y_nodes_override {
+                override_nodes.clone()
+            } else {
+                let a11y_screen_bounds = compute_a11y_screen_bounds(&transform);
+                log::debug!(
+                    "Querying OS accessibility nodes for bounds={:?}, target_window_id={:?}",
+                    a11y_screen_bounds,
+                    options.target_window_id
+                );
+                crate::accessibility::query_system_accessibility_nodes_filtered(
+                    Some(a11y_screen_bounds),
+                    options.target_window_id,
+                    &excluded_a11y_queries,
+                )
+            };
+
+            let a11y_nodes = crate::accessibility::filter_redacted_a11y_nodes(
+                a11y_nodes,
+                &redactions,
+                &transform,
+                &excluded_a11y_queries,
+            );
+
+            crate::accessibility::fuse_accessibility_and_vision(
+                &mut elements,
+                &a11y_nodes,
+                &transform,
+                true,
+            );
+        }
+
+        Some(elements)
+    } else {
+        None
+    };
+
+    // Stage 6 (Analysis): Visual template/icon matching on clean buffer BEFORE painting overlays
+    let template_matches = if let Some(ref tpl_opts) = options.template_match {
+        let mut matches = crate::template::find_template_matches(
+            &rgba,
+            &tpl_opts.template,
+            tpl_opts.threshold,
+            tpl_opts.max_matches,
+        );
+        crate::template::enrich_matches_with_coordinates(&mut matches, &transform);
+        Some(matches)
+    } else {
+        None
+    };
+
+    // Stage 7 (Overlays): Diff highlight, grounding grid, watermark, SoM badges, template boxes, action markers
     if options.highlight_diff {
         if let Some(ref diff) = diff_result {
             if let Some(ref bbox) = diff.bbox {
@@ -424,7 +537,6 @@ pub fn execute_image_pipeline(
         }
     }
 
-    // Stage 6-7: Visual grounding grid and watermark/tag badge overlays
     apply_grid_and_watermark_in_place(
         &mut rgba,
         options.grid,
@@ -432,92 +544,15 @@ pub fn execute_image_pipeline(
         options.tag.as_deref(),
     );
 
-    // Construct final CoordinateTransform
-    let transform = CoordinateTransform::new(
-        origin,
-        scale_factor,
-        effective_crop_offset,
-        actual_scale,
-        diff_crop_offset,
-        (canvas_w, canvas_h),
-        (rgba.width(), rgba.height()),
-    )
-    .with_screen_coord_space(screen_coord_space);
+    if let Some(ref elements) = detected_elements {
+        som::draw_som_overlay_in_place(&mut rgba, elements);
+    }
 
-    // Stage 8: Set-of-Mark (SoM) UI element detection, accessibility fusion & overlay
-    let detected_elements = if options.som {
-        let mut elements = som::detect_ui_elements_from_rgba(
-            &rgba,
-            options.som_threshold,
-            options.som_max_elements,
-        );
-
-        // Enrich each detected UI element with exact global OS desktop coordinates
-        for elem in &mut elements {
-            let (screen_cx, screen_cy) = transform.image_to_screen(elem.center_x, elem.center_y);
-            let (screen_tl_x, screen_tl_y) = transform.image_to_screen(elem.x, elem.y);
-            elem.screen_center_x = Some(screen_cx);
-            elem.screen_center_y = Some(screen_cy);
-            elem.screen_x = Some(screen_tl_x);
-            elem.screen_y = Some(screen_tl_y);
-        }
-
-        // Stage 8b: Spatial fusion with OS accessibility semantics
-        if options.accessibility {
-            let a11y_nodes = if let Some(ref override_nodes) = options.a11y_nodes_override {
-                override_nodes.clone()
-            } else {
-                let a11y_screen_bounds = compute_a11y_screen_bounds(&transform);
-                log::debug!(
-                    "Querying OS accessibility nodes for bounds={:?}, target_window_id={:?}",
-                    a11y_screen_bounds,
-                    options.target_window_id
-                );
-                crate::accessibility::query_system_accessibility_nodes_for_window(
-                    Some(a11y_screen_bounds),
-                    options.target_window_id,
-                )
-            };
-
-            let a11y_nodes = crate::accessibility::filter_redacted_a11y_nodes(
-                a11y_nodes,
-                &redactions,
-                &transform,
-                &options.exclude_windows,
-            );
-
-            crate::accessibility::fuse_accessibility_and_vision(
-                &mut elements,
-                &a11y_nodes,
-                &transform,
-                true,
-            );
-        }
-
-        som::draw_som_overlay_in_place(&mut rgba, &elements);
-        Some(elements)
-    } else {
-        None
-    };
-
-    // Stage 8c: Visual template/icon matching
-    let template_matches = if let Some(ref tpl_opts) = options.template_match {
-        let mut matches = crate::template::find_template_matches(
-            &rgba,
-            &tpl_opts.template,
-            tpl_opts.threshold,
-            tpl_opts.max_matches,
-        );
-        crate::template::enrich_matches_with_coordinates(&mut matches, &transform);
-
+    if let (Some(ref tpl_opts), Some(ref matches)) = (&options.template_match, &template_matches) {
         if tpl_opts.highlight {
-            crate::template::draw_template_matches_in_place(&mut rgba, &matches);
+            crate::template::draw_template_matches_in_place(&mut rgba, matches);
         }
-
-        Some(matches)
-    } else {
-        None
-    };
+    }
 
     // Stage 9: Action markers (clicks and drags)
     let clicks = if !options.clicks.is_empty() {

@@ -669,14 +669,36 @@ fn select_window_index_generic<W: WindowCandidate>(
     }
 
     // Pre-fetch class names in a single batched COM call ONLY when `--class-name` is requested,
-    // scoped to windows that pass the fast PID check.
+    // scoped to non-noise windows that already pass cheap PID / process / title checks.
     if class_lower.is_some() {
         let candidate_ids: Vec<u32> = windows
             .iter()
             .filter(|w| {
-                selector
-                    .pid
-                    .is_none_or(|target_pid| w.cand_pid() == target_pid)
+                if let Some(target_pid) = selector.pid {
+                    if w.cand_pid() != target_pid {
+                        return false;
+                    }
+                }
+                if !selector.include_noise {
+                    let title = w.cand_title();
+                    if is_noise_window(
+                        &title,
+                        w.cand_width(),
+                        w.cand_height(),
+                        w.cand_is_minimized(),
+                    ) {
+                        return false;
+                    }
+                }
+                if let Some(ref p_norm) = proc_norm {
+                    let pid = w.cand_pid();
+                    let app = cached_app_name(*w, pid, &mut pid_app_cache);
+                    let app_norm = normalize_process_name(&app);
+                    if score_text_match(&app_norm, p_norm, selector.exact).is_none() {
+                        return false;
+                    }
+                }
+                true
             })
             .filter_map(|w| w.cand_id())
             .collect();
@@ -742,13 +764,23 @@ fn select_window_index_generic<W: WindowCandidate>(
             let title_score = score_text_match(&title_low, q_low, selector.exact);
 
             let query_score = if let Some(ts) = title_score {
-                // Title already satisfies the match; only check app_name if already fetched.
-                if let Some(ref app) = cached_app_for_window {
+                // Only short-circuit app_name lookup when title already achieved an exact (100) match;
+                // otherwise check PID-cached app_name so an exact app match is not outscored unfairly.
+                if ts == 100 {
+                    ts
+                } else {
+                    let app = match cached_app_for_window {
+                        Some(ref a) => a.as_str(),
+                        None => {
+                            let pid = w.cand_pid();
+                            let a = cached_app_name(w, pid, &mut pid_app_cache);
+                            cached_app_for_window = Some(a);
+                            cached_app_for_window.as_deref().unwrap_or("")
+                        }
+                    };
                     let app_low = app.to_lowercase();
                     let app_s = score_text_match(&app_low, q_low, selector.exact).unwrap_or(0);
                     ts.max(app_s)
-                } else {
-                    ts
                 }
             } else {
                 let app = match cached_app_for_window {
@@ -1061,9 +1093,9 @@ fn capture_image_spawned_with_timeout(
         Err(mpsc::RecvTimeoutError::Timeout) => DirectCaptureOutcome::TimedOut {
             timeout_ms: reported_timeout_ms,
         },
-        Err(mpsc::RecvTimeoutError::Disconnected) => DirectCaptureOutcome::TimedOut {
-            timeout_ms: reported_timeout_ms,
-        },
+        Err(mpsc::RecvTimeoutError::Disconnected) => DirectCaptureOutcome::Failed(
+            xcap::XCapError::new("window capture worker terminated unexpectedly"),
+        ),
     }
 }
 
@@ -1207,6 +1239,8 @@ fn capture_target_image(
 /// Persistent short-TTL cache holding live `Arc<xcap::Window>` handles by window ID so xcap's
 /// internal `WINDOW_GRAPHICS_CAPTURE_ITEM` cache stays warm across consecutive MCP / `--stdio`
 /// calls without holding the global mutex across blocking OS capture calls.
+type CachedHandleLookup<W> = (Option<(u32, Arc<W>)>, Vec<Arc<W>>);
+
 struct WindowHandleCache<W = Window> {
     windows: HashMap<u32, (Arc<W>, Instant)>,
     selector_to_id: HashMap<WindowSelector, (u32, Instant)>,
@@ -1222,14 +1256,23 @@ impl<W> Default for WindowHandleCache<W> {
 }
 
 impl<W> WindowHandleCache<W> {
-    fn prune_expired(&mut self, now: Instant) {
-        self.windows
-            .retain(|_, (_, ts)| now.saturating_duration_since(*ts) < WINDOW_CACHE_TTL);
+    fn prune_expired(&mut self, now: Instant) -> Vec<Arc<W>> {
+        let mut evicted = Vec::new();
+        self.windows.retain(|_, (handle, ts)| {
+            if now.saturating_duration_since(*ts) < WINDOW_CACHE_TTL {
+                true
+            } else {
+                evicted.push(Arc::clone(handle));
+                false
+            }
+        });
         self.selector_to_id
             .retain(|_, (_, ts)| now.saturating_duration_since(*ts) < WINDOW_CACHE_TTL);
+        evicted
     }
 
-    fn evict_capacity_if_needed(&mut self) {
+    fn evict_capacity_if_needed(&mut self) -> Vec<Arc<W>> {
+        let mut evicted = Vec::new();
         while self.windows.len() >= MAX_CACHED_WINDOWS {
             if let Some(oldest_id) = self
                 .windows
@@ -1237,12 +1280,15 @@ impl<W> WindowHandleCache<W> {
                 .min_by_key(|(_, (_, ts))| *ts)
                 .map(|(id, _)| *id)
             {
-                self.windows.remove(&oldest_id);
+                if let Some((handle, _)) = self.windows.remove(&oldest_id) {
+                    evicted.push(handle);
+                }
                 self.selector_to_id.retain(|_, (id, _)| *id != oldest_id);
             } else {
                 break;
             }
         }
+        evicted
     }
 
     fn evict_selector_capacity_if_needed(&mut self) {
@@ -1260,42 +1306,59 @@ impl<W> WindowHandleCache<W> {
         }
     }
 
-    fn insert_entry(&mut self, id: u32, selector: WindowSelector, handle: Arc<W>, now: Instant) {
-        self.prune_expired(now);
+    fn insert_entry(
+        &mut self,
+        id: u32,
+        selector: WindowSelector,
+        handle: Arc<W>,
+        now: Instant,
+    ) -> Vec<Arc<W>> {
+        let mut evicted = self.prune_expired(now);
         if !self.windows.contains_key(&id) {
-            self.evict_capacity_if_needed();
+            evicted.extend(self.evict_capacity_if_needed());
         }
-        self.windows.insert(id, (handle, now));
+        if let Some((old, _)) = self.windows.insert(id, (handle, now)) {
+            evicted.push(old);
+        }
 
         if !self.selector_to_id.contains_key(&selector) {
             self.evict_selector_capacity_if_needed();
         }
         self.selector_to_id.insert(selector, (id, now));
+        evicted
     }
 
-    fn resolve_cached_id(&mut self, selector: &WindowSelector, now: Instant) -> Option<u32> {
-        self.prune_expired(now);
+    fn resolve_cached_id(
+        &mut self,
+        selector: &WindowSelector,
+        now: Instant,
+    ) -> (Option<u32>, Vec<Arc<W>>) {
+        let evicted = self.prune_expired(now);
         if let Some(id) = selector.direct_target_id() {
             if self.windows.contains_key(&id) {
-                return Some(id);
+                return (Some(id), evicted);
             }
         }
         if let Some(&(id, _)) = self.selector_to_id.get(selector) {
             if self.windows.contains_key(&id) {
-                return Some(id);
+                return (Some(id), evicted);
             }
         }
-        None
+        (None, evicted)
     }
 
     fn resolve_cached_handle(
         &mut self,
         selector: &WindowSelector,
         now: Instant,
-    ) -> Option<(u32, Arc<W>)> {
-        let cached_id = self.resolve_cached_id(selector, now)?;
-        let (handle, _) = self.windows.get(&cached_id)?;
-        Some((cached_id, Arc::clone(handle)))
+    ) -> CachedHandleLookup<W> {
+        let (cached_id, evicted) = self.resolve_cached_id(selector, now);
+        let hit = cached_id.and_then(|id| {
+            self.windows
+                .get(&id)
+                .map(|(handle, _)| (id, Arc::clone(handle)))
+        });
+        (hit, evicted)
     }
 
     fn refresh_ttl(&mut self, id: u32, selector: &WindowSelector, now: Instant) {
@@ -1307,10 +1370,11 @@ impl<W> WindowHandleCache<W> {
         }
     }
 
-    fn evict(&mut self, id: u32, selector: &WindowSelector) {
-        self.windows.remove(&id);
+    fn evict(&mut self, id: u32, selector: &WindowSelector) -> Option<Arc<W>> {
+        let removed = self.windows.remove(&id).map(|(handle, _)| handle);
         self.selector_to_id.remove(selector);
         self.selector_to_id.retain(|_, (mapped, _)| *mapped != id);
+        removed
     }
 
     fn evict_selector_on_minimized(&mut self, selector: &WindowSelector) {
@@ -1448,20 +1512,12 @@ pub fn find_best_monitor_scale_factor_in_space(
         return 1.0;
     }
 
+    // Both `MonitorBounds` and `win_x/y/w/h` are already normalized into `coord_space`
+    // (physical pixels on Windows/Linux, logical points on macOS — xcap::Monitor::width/height
+    // on macOS already returns logical points, so we must NOT divide by scale_factor again).
     let monitor_extent = |m: &MonitorBounds| -> (i64, i64) {
-        match coord_space {
-            ScreenCoordSpace::Physical => (m.width as i64, m.height as i64),
-            ScreenCoordSpace::Logical => {
-                let scale = if m.scale_factor.is_finite() && m.scale_factor > 0.0 {
-                    m.scale_factor as f64
-                } else {
-                    1.0
-                };
-                let log_w = (m.width as f64 / scale).round().max(1.0) as i64;
-                let log_h = (m.height as f64 / scale).round().max(1.0) as i64;
-                (log_w, log_h)
-            }
-        }
+        let _ = coord_space;
+        (m.width as i64, m.height as i64)
     };
 
     let mut best_overlap_area: u64 = 0;
@@ -1675,13 +1731,35 @@ pub fn capture_window_instance_with_options(
                 .map(|monitors| {
                     let bounds: Vec<MonitorBounds> = monitors
                         .iter()
-                        .map(|m| MonitorBounds {
-                            x: m.x().unwrap_or(0),
-                            y: m.y().unwrap_or(0),
-                            width: m.width().unwrap_or(0),
-                            height: m.height().unwrap_or(0),
-                            scale_factor: m.scale_factor().unwrap_or(1.0),
-                            is_primary: m.is_primary().unwrap_or(false),
+                        .map(|m| {
+                            let raw_x = m.x().unwrap_or(0);
+                            let raw_y = m.y().unwrap_or(0);
+                            let raw_w = m.width().unwrap_or(0);
+                            let raw_h = m.height().unwrap_or(0);
+                            let scale = m.scale_factor().unwrap_or(1.0);
+                            #[cfg(target_os = "linux")]
+                            let (mx, my, mw, mh) = {
+                                let (px, py, pw, ph) =
+                                    crate::capture::screen::monitor_bounds_to_physical(
+                                        raw_x, raw_y, raw_w, raw_h, scale,
+                                    );
+                                (
+                                    px.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                                    py.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                                    pw,
+                                    ph,
+                                )
+                            };
+                            #[cfg(not(target_os = "linux"))]
+                            let (mx, my, mw, mh) = (raw_x, raw_y, raw_w, raw_h);
+                            MonitorBounds {
+                                x: mx,
+                                y: my,
+                                width: mw,
+                                height: mh,
+                                scale_factor: scale,
+                                is_primary: m.is_primary().unwrap_or(false),
+                            }
                         })
                         .collect();
                     find_best_monitor_scale_factor(&bounds, win_x, win_y, win_w, win_h)
@@ -1691,11 +1769,13 @@ pub fn capture_window_instance_with_options(
 
     let mut base_crop_offset = fallback_crop_offset;
 
-    // Apply client-only trimming if requested
+    // Apply client-only trimming if requested (borrow RGBA zero-copy when already RGBA8)
     if options.client_only {
-        let rgba = img.to_rgba8();
-        let (cx, cy, cw, ch) = calculate_client_area_bounds(&rgba, scale_factor, true);
-        if (cx, cy, cw, ch) != (0, 0, rgba.width(), rgba.height()) {
+        let rgba_cow = crate::transform::borrow_or_convert_rgba8(&img);
+        let (cx, cy, cw, ch) = calculate_client_area_bounds(&rgba_cow, scale_factor, true);
+        let (orig_w, orig_h) = (rgba_cow.width(), rgba_cow.height());
+        drop(rgba_cow);
+        if (cx, cy, cw, ch) != (0, 0, orig_w, orig_h) {
             debug!(
                 "Applying client-only trim: x={}, y={}, w={}, h={}",
                 cx, cy, cw, ch
@@ -1777,10 +1857,13 @@ pub fn capture_window_by_selector(
 
     if allow_cache {
         let now = Instant::now();
-        let cached_hit = {
+        let (cached_hit, expired_handles) = {
             let mut guard = lock_window_cache();
             guard.resolve_cached_handle(selector, now)
         };
+        // Drop evicted handles strictly outside `GLOBAL_WINDOW_CACHE` lock to avoid blocking
+        // other callers on xcap's global `WINDOW_GRAPHICS_CAPTURE_ITEM` mutex.
+        drop(expired_handles);
 
         if let Some((cached_id, cached_win)) = cached_hit {
             match capture_window_instance_with_options(&cached_win, region, options) {
@@ -1795,17 +1878,33 @@ pub fn capture_window_by_selector(
                     return Err(CaptureError::WindowMinimized(id, title));
                 }
                 Err(CaptureError::WindowRestoreFailed { id, title, reason }) => {
-                    let mut guard = lock_window_cache();
-                    guard.evict(cached_id, selector);
+                    let evicted = {
+                        let mut guard = lock_window_cache();
+                        guard.evict(cached_id, selector)
+                    };
+                    drop(evicted);
                     return Err(CaptureError::WindowRestoreFailed { id, title, reason });
+                }
+                // Non-staleness errors must return immediately instead of triggering redundant
+                // re-enumeration and a second full capture timeout.
+                Err(
+                    e @ (CaptureError::CaptureTimeout { .. }
+                    | CaptureError::WindowCaptureFailedNoFallback(_)
+                    | CaptureError::RegionOutOfBounds { .. }
+                    | CaptureError::InvalidScaleFactor(_)),
+                ) => {
+                    return Err(e);
                 }
                 Err(_) => {
                     debug!(
                         "Cached window handle id={} failed or went stale; evicting and refreshing",
                         cached_id
                     );
-                    let mut guard = lock_window_cache();
-                    guard.evict(cached_id, selector);
+                    let evicted = {
+                        let mut guard = lock_window_cache();
+                        guard.evict(cached_id, selector)
+                    };
+                    drop(evicted);
                 }
             }
         }
@@ -1819,8 +1918,11 @@ pub fn capture_window_by_selector(
         let arc_target = Arc::new(target);
         let res = capture_window_instance_with_options(&arc_target, region, options);
         if res.is_ok() && id != 0 {
-            let mut guard = lock_window_cache();
-            guard.insert_entry(id, selector.clone(), arc_target, Instant::now());
+            let evicted = {
+                let mut guard = lock_window_cache();
+                guard.insert_entry(id, selector.clone(), arc_target, Instant::now())
+            };
+            drop(evicted);
         }
         return res;
     }
@@ -1843,16 +1945,35 @@ pub fn wait_for_window_by_selector(
     let poll_interval = interval.max(Duration::from_millis(50));
 
     loop {
-        match capture_window_by_selector(selector, region, options) {
-            Ok(captured) => return Ok(captured),
-            Err(e) => {
-                if start_time.elapsed() >= timeout {
-                    return Err(e);
-                }
-            }
+        let remaining_ms = timeout
+            .saturating_sub(start_time.elapsed())
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        let mut attempt_opts = options;
+        if remaining_ms > 0 {
+            attempt_opts.capture_timeout_ms =
+                attempt_opts.capture_timeout_ms.min(remaining_ms.max(100));
         }
 
-        std::thread::sleep(poll_interval);
+        match capture_window_by_selector(selector, region, attempt_opts) {
+            Ok(captured) => return Ok(captured),
+            // Immediately propagate non-transient / configuration errors rather than retrying until timeout.
+            Err(
+                e @ (CaptureError::AmbiguousWindowMatch { .. }
+                | CaptureError::RegionOutOfBounds { .. }
+                | CaptureError::InvalidScaleFactor(_)
+                | CaptureError::WindowRestoreFailed { .. }
+                | CaptureError::ListWindowsFailed(_)
+                | CaptureError::WindowCaptureFailedNoFallback(_)),
+            ) => return Err(e),
+            Err(e) => {
+                let remaining = timeout.saturating_sub(start_time.elapsed());
+                if remaining.is_zero() {
+                    return Err(e);
+                }
+                std::thread::sleep(poll_interval.min(remaining));
+            }
+        }
     }
 }
 
@@ -2931,41 +3052,47 @@ mod tests {
             base,
         );
         assert_eq!(
-            cache.resolve_cached_id(
-                &WindowSelector {
-                    hwnd: Some(100),
-                    ..Default::default()
-                },
-                base
-            ),
+            cache
+                .resolve_cached_id(
+                    &WindowSelector {
+                        hwnd: Some(100),
+                        ..Default::default()
+                    },
+                    base
+                )
+                .0,
             Some(100)
         );
         assert_eq!(
-            cache.resolve_cached_id(
-                &WindowSelector {
-                    hwnd: Some(100),
-                    pid: Some(12345),
-                    ..Default::default()
-                },
-                base
-            ),
+            cache
+                .resolve_cached_id(
+                    &WindowSelector {
+                        hwnd: Some(100),
+                        pid: Some(12345),
+                        ..Default::default()
+                    },
+                    base
+                )
+                .0,
             None
         );
 
         // Non-direct selector evicted on WindowMinimized while direct ID stays intact.
         let title_sel = WindowSelector::from_query("SharedTitle");
         cache.insert_entry(100, title_sel.clone(), Arc::new(100), base);
-        assert_eq!(cache.resolve_cached_id(&title_sel, base), Some(100));
+        assert_eq!(cache.resolve_cached_id(&title_sel, base).0, Some(100));
         cache.evict_selector_on_minimized(&title_sel);
-        assert_eq!(cache.resolve_cached_id(&title_sel, base), None);
+        assert_eq!(cache.resolve_cached_id(&title_sel, base).0, None);
         assert_eq!(
-            cache.resolve_cached_id(
-                &WindowSelector {
-                    hwnd: Some(100),
-                    ..Default::default()
-                },
-                base
-            ),
+            cache
+                .resolve_cached_id(
+                    &WindowSelector {
+                        hwnd: Some(100),
+                        ..Default::default()
+                    },
+                    base
+                )
+                .0,
             Some(100)
         );
 

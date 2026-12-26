@@ -154,37 +154,50 @@ impl CoordinateTransform {
         let rel_x = (screen_x as i64) - (self.screen_origin.0 as i64);
         let rel_y = (screen_y as i64) - (self.screen_origin.1 as i64);
         let scale = self.screen_coord_scale();
-        let cx = (rel_x as f64 * scale).round() as i32 - self.crop_offset.0 as i32;
-        let cy = (rel_y as f64 * scale).round() as i32 - self.crop_offset.1 as i32;
+        let cx = ((rel_x as f64 * scale).round() as i64 - (self.crop_offset.0 as i64))
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        let cy = ((rel_y as f64 * scale).round() as i64 - (self.crop_offset.1 as i64))
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         (cx, cy)
     }
 
     /// Map from unscaled canvas pixels back to OS screen desktop coordinates.
     pub fn canvas_to_screen(&self, canvas_x: i32, canvas_y: i32) -> (i32, i32) {
-        let phys_x = canvas_x as f64 + self.crop_offset.0 as f64;
-        let phys_y = canvas_y as f64 + self.crop_offset.1 as f64;
+        let phys_x = (canvas_x as i64) + (self.crop_offset.0 as i64);
+        let phys_y = (canvas_y as i64) + (self.crop_offset.1 as i64);
         let scale = self.screen_coord_scale();
-        let rel_x = (phys_x / scale).round() as i32;
-        let rel_y = (phys_y / scale).round() as i32;
-        (self.screen_origin.0 + rel_x, self.screen_origin.1 + rel_y)
+        let rel_x = (phys_x as f64 / scale).round() as i64;
+        let rel_y = (phys_y as f64 / scale).round() as i64;
+        let sx = (self.screen_origin.0 as i64)
+            .saturating_add(rel_x)
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        let sy = (self.screen_origin.1 as i64)
+            .saturating_add(rel_y)
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        (sx, sy)
     }
 
     /// Map from unscaled canvas pixels to final output image pixels.
     pub fn canvas_to_image(&self, canvas_x: i32, canvas_y: i32) -> (i32, i32) {
-        let scaled_x = (canvas_x as f64 * self.image_scale).round() as i32;
-        let scaled_y = (canvas_y as f64 * self.image_scale).round() as i32;
-        (
-            scaled_x - self.diff_crop_offset.0 as i32,
-            scaled_y - self.diff_crop_offset.1 as i32,
-        )
+        let scaled_x = (canvas_x as f64 * self.image_scale).round() as i64;
+        let scaled_y = (canvas_y as f64 * self.image_scale).round() as i64;
+        let ix = (scaled_x - (self.diff_crop_offset.0 as i64))
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        let iy = (scaled_y - (self.diff_crop_offset.1 as i64))
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        (ix, iy)
     }
 
     /// Map from final output image pixels back to unscaled canvas pixels.
     pub fn image_to_canvas(&self, img_x: u32, img_y: u32) -> (u32, u32) {
-        let scaled_x = (img_x + self.diff_crop_offset.0) as f64;
-        let scaled_y = (img_y + self.diff_crop_offset.1) as f64;
-        let cx = (scaled_x / self.image_scale).round().max(0.0) as u32;
-        let cy = (scaled_y / self.image_scale).round().max(0.0) as u32;
+        let scaled_x = (img_x as u64).saturating_add(self.diff_crop_offset.0 as u64) as f64;
+        let scaled_y = (img_y as u64).saturating_add(self.diff_crop_offset.1 as u64) as f64;
+        let cx = (scaled_x / self.image_scale)
+            .round()
+            .clamp(0.0, u32::MAX as f64) as u32;
+        let cy = (scaled_y / self.image_scale)
+            .round()
+            .clamp(0.0, u32::MAX as f64) as u32;
         (cx.min(self.canvas_size.0), cy.min(self.canvas_size.1))
     }
 

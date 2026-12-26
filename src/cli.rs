@@ -258,6 +258,45 @@ pub fn parse_template_max_matches(s: &str) -> Result<usize, String> {
     Ok(count)
 }
 
+/// Parses and validates `--template-threshold` as a finite float in `0.0..=1.0`.
+pub fn parse_template_threshold(s: &str) -> Result<f32, String> {
+    let val: f32 = s.trim().parse().map_err(|_| {
+        format!("Invalid template-threshold '{s}': expected a number between 0.0 and 1.0")
+    })?;
+    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+        return Err(format!(
+            "template-threshold must be a finite number between 0.0 and 1.0 (got '{s}')"
+        ));
+    }
+    Ok(val)
+}
+
+/// Parses and validates `--watch-min-percent` as a finite float in `0.0..=100.0`.
+pub fn parse_watch_min_percent(s: &str) -> Result<f64, String> {
+    let val: f64 = s.trim().parse().map_err(|_| {
+        format!("Invalid watch-min-percent '{s}': expected a number between 0.0 and 100.0")
+    })?;
+    if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+        return Err(format!(
+            "watch-min-percent must be a finite number between 0.0 and 100.0 (got '{s}')"
+        ));
+    }
+    Ok(val)
+}
+
+/// Parses and validates `--watch-timeout` as a finite float in `0.1..=86400.0`.
+pub fn parse_watch_timeout(s: &str) -> Result<f32, String> {
+    let val: f32 = s.trim().parse().map_err(|_| {
+        format!("Invalid watch-timeout '{s}': expected a finite positive number of seconds")
+    })?;
+    if !val.is_finite() || val < 0.1 || val > 86_400.0 {
+        return Err(format!(
+            "watch-timeout must be a finite number between 0.1 and 86400.0 seconds (got '{s}')"
+        ));
+    }
+    Ok(val)
+}
+
 /// Cross-platform command-line screen capture utility.
 #[derive(Parser, Debug)]
 #[command(
@@ -303,7 +342,7 @@ pub fn parse_template_max_matches(s: &str) -> Result<usize, String> {
     ),
     group(
         ArgGroup::new("window_target")
-            .args(["window", "hwnd", "pid", "process", "class_name", "active_window"])
+            .args(["window", "hwnd", "pid", "process", "class_name", "active_window", "wait_window"])
             .multiple(true)
     ),
     group(
@@ -726,7 +765,8 @@ pub struct Cli {
     #[arg(
         long = "template-threshold",
         value_name = "0.0-1.0",
-        default_value_t = 0.85
+        default_value_t = 0.85,
+        value_parser = parse_template_threshold
     )]
     pub template_threshold: f32,
 
@@ -786,11 +826,12 @@ pub struct Cli {
     #[arg(long = "watch-threshold", value_name = "N", default_value_t = 16)]
     pub watch_threshold: u8,
 
-    /// Minimum percent of changed pixels (0.01 - 100.0) required to trigger a --watch event (default: 0.05%)
+    /// Minimum percent of changed pixels (0.0 - 100.0) required to trigger a --watch event (default: 0.05%)
     #[arg(
         long = "watch-min-percent",
         value_name = "PERCENT",
-        default_value_t = 0.05
+        default_value_t = 0.05,
+        value_parser = parse_watch_min_percent
     )]
     pub watch_min_percent: f64,
 
@@ -798,8 +839,8 @@ pub struct Cli {
     #[arg(long = "watch-count", value_name = "COUNT")]
     pub watch_count: Option<u32>,
 
-    /// Timeout in seconds before automatically terminating --watch mode
-    #[arg(long = "watch-timeout", value_name = "SECS")]
+    /// Timeout in seconds before automatically terminating --watch mode (0.1 - 86400.0)
+    #[arg(long = "watch-timeout", value_name = "SECS", value_parser = parse_watch_timeout)]
     pub watch_timeout: Option<f32>,
 
     /// Run comprehensive performance and latency benchmarks (capture, processing, encoders)

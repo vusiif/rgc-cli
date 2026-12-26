@@ -63,7 +63,8 @@ pub fn run_doctor() -> DoctorReport {
     let supported_formats = vec![
         "PNG (Lossless)".to_string(),
         "JPEG (Standard)".to_string(),
-        "WebP (High-efficiency native)".to_string(),
+        "WebP (High-efficiency native & animated)".to_string(),
+        "GIF (Animated streaming)".to_string(),
     ];
 
     let status = if monitors_detected == 0 {

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use image::DynamicImage;
 use log::debug;
 use serde::{Deserialize, Serialize};
@@ -73,8 +75,18 @@ pub fn apply_image_transforms(
     max_dimension: Option<u32>,
 ) -> DynamicImage {
     if let Some(factor) = scale {
-        let new_w = ((image.width() as f64) * factor).round().max(1.0) as u32;
-        let new_h = ((image.height() as f64) * factor).round().max(1.0) as u32;
+        if !factor.is_finite() || factor <= 0.0 {
+            return image;
+        }
+        if (factor - 1.0).abs() < 1e-6 {
+            return image;
+        }
+        let new_w = ((image.width() as f64) * factor)
+            .round()
+            .clamp(1.0, 16_384.0) as u32;
+        let new_h = ((image.height() as f64) * factor)
+            .round()
+            .clamp(1.0, 16_384.0) as u32;
         debug!(
             "Resizing image from {}x{} to {}x{} (scale: {:.2})",
             image.width(),
@@ -85,7 +97,7 @@ pub fn apply_image_transforms(
         );
         return image.resize_exact(new_w, new_h, image::imageops::FilterType::Lanczos3);
     }
-    if let Some(max_dim) = max_dimension {
+    if let Some(max_dim) = max_dimension.filter(|&d| d > 0) {
         if image.width() > max_dim || image.height() > max_dim {
             debug!(
                 "Constraining image to max dimension {}px from {}x{}",
@@ -146,29 +158,48 @@ pub fn apply_redaction(
             let block_size: u32 = 12;
             let mut by = y0;
             while by < y1 {
+                let rem_y = y1 - by;
+                // Merge tiny trailing remainder (< block_size / 2) into the current block
+                // to prevent unpixelated 1px edges/corners.
+                let b_h = if rem_y > block_size && rem_y - block_size < block_size / 2 {
+                    rem_y
+                } else {
+                    rem_y.min(block_size)
+                };
                 let mut bx = x0;
-                let b_h = (by + block_size).min(y1) - by;
                 while bx < x1 {
-                    let b_w = (bx + block_size).min(x1) - bx;
-                    let count = (b_w * b_h) as u64;
+                    let rem_x = x1 - bx;
+                    let b_w = if rem_x > block_size && rem_x - block_size < block_size / 2 {
+                        rem_x
+                    } else {
+                        rem_x.min(block_size)
+                    };
+                    let count = (b_w as u64) * (b_h as u64);
 
-                    // Compute average RGBA across block
-                    let mut sum = [0u64; 4];
+                    // Compute alpha-weighted (premultiplied) average RGBA across block
+                    let mut sum_rgb = [0u64; 3];
+                    let mut sum_a = 0u64;
                     for py in by..(by + b_h) {
                         for px in bx..(bx + b_w) {
                             let p = img.get_pixel(px, py);
-                            for c in 0..4 {
-                                sum[c] += p[c] as u64;
-                            }
+                            let a = p[3] as u64;
+                            sum_rgb[0] += (p[0] as u64) * a;
+                            sum_rgb[1] += (p[1] as u64) * a;
+                            sum_rgb[2] += (p[2] as u64) * a;
+                            sum_a += a;
                         }
                     }
 
-                    let avg_pixel = image::Rgba([
-                        (sum[0] / count) as u8,
-                        (sum[1] / count) as u8,
-                        (sum[2] / count) as u8,
-                        (sum[3] / count) as u8,
-                    ]);
+                    let avg_pixel = if let Some(r) = sum_rgb[0].checked_div(sum_a) {
+                        image::Rgba([
+                            r as u8,
+                            (sum_rgb[1] / sum_a) as u8,
+                            (sum_rgb[2] / sum_a) as u8,
+                            (sum_a / count) as u8,
+                        ])
+                    } else {
+                        image::Rgba([0, 0, 0, 0])
+                    };
 
                     for py in by..(by + b_h) {
                         for px in bx..(bx + b_w) {
@@ -176,9 +207,9 @@ pub fn apply_redaction(
                         }
                     }
 
-                    bx += block_size;
+                    bx += b_w;
                 }
-                by += block_size;
+                by += b_h;
             }
         }
         MaskEffect::Blur => {
@@ -257,6 +288,11 @@ const FONT_3X5_DOT: [u8; 5] = [0b000, 0b000, 0b000, 0b000, 0b010];
 const FONT_3X5_SLASH: [u8; 5] = [0b001, 0b001, 0b010, 0b100, 0b100];
 const FONT_3X5_UNDERSCORE: [u8; 5] = [0b000, 0b000, 0b000, 0b000, 0b111];
 const FONT_3X5_PIPE: [u8; 5] = [0b010, 0b010, 0b010, 0b010, 0b010];
+const FONT_3X5_PERCENT: [u8; 5] = [0b101, 0b001, 0b010, 0b100, 0b101];
+const FONT_3X5_LPAREN: [u8; 5] = [0b010, 0b100, 0b100, 0b100, 0b010];
+const FONT_3X5_RPAREN: [u8; 5] = [0b010, 0b001, 0b001, 0b001, 0b010];
+const FONT_3X5_PLUS: [u8; 5] = [0b000, 0b010, 0b111, 0b010, 0b000];
+const FONT_3X5_HASH: [u8; 5] = [0b101, 0b111, 0b101, 0b111, 0b101];
 
 fn get_glyph_3x5(ch: char) -> Option<&'static [u8; 5]> {
     match ch {
@@ -270,6 +306,11 @@ fn get_glyph_3x5(ch: char) -> Option<&'static [u8; 5]> {
         '/' => Some(&FONT_3X5_SLASH),
         '_' => Some(&FONT_3X5_UNDERSCORE),
         '|' => Some(&FONT_3X5_PIPE),
+        '%' => Some(&FONT_3X5_PERCENT),
+        '(' => Some(&FONT_3X5_LPAREN),
+        ')' => Some(&FONT_3X5_RPAREN),
+        '+' => Some(&FONT_3X5_PLUS),
+        '#' => Some(&FONT_3X5_HASH),
         ' ' => Some(&FONT_3X5_SPACE),
         _ => None,
     }
@@ -294,14 +335,19 @@ pub(crate) fn blend_pixel(img: &mut image::RgbaImage, x: u32, y: u32, src: image
     let da = dst[3] as u32;
     let inv_sa = 255 - sa;
 
-    let out_a = sa + (da * inv_sa) / 255;
-    if out_a == 0 {
+    // Exact denominator scaled by 255 (max 255 * 255 = 65025) prevents u8 wraparound
+    // on bright semi-transparent destinations.
+    let out_a_255 = sa * 255 + da * inv_sa;
+    if out_a_255 == 0 {
         img.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
         return;
     }
 
-    let c = |i: usize| ((src[i] as u32 * sa + dst[i] as u32 * da * inv_sa / 255) / out_a) as u8;
-    img.put_pixel(x, y, image::Rgba([c(0), c(1), c(2), out_a as u8]));
+    let c = |i: usize| {
+        ((src[i] as u32 * sa * 255 + dst[i] as u32 * da * inv_sa + out_a_255 / 2) / out_a_255) as u8
+    };
+    let out_a = ((out_a_255 + 127) / 255) as u8;
+    img.put_pixel(x, y, image::Rgba([c(0), c(1), c(2), out_a]));
 }
 
 /// Draws coordinate label using 3x5 font with background padding for high contrast.
@@ -316,17 +362,17 @@ pub fn draw_label_3x5(
     let img_w = img.width();
     let img_h = img.height();
 
-    let text_len = text.len() as u32;
+    let text_len = text.chars().count() as u32;
     if text_len == 0 {
         return;
     }
-    let total_w = text_len * 4;
-    let total_h = 7;
+    let total_w = text_len.saturating_mul(4);
+    let total_h = 7u32;
 
     let bx0 = start_x.min(img_w);
     let by0 = start_y.min(img_h);
-    let bx1 = (start_x + total_w + 1).min(img_w);
-    let by1 = (start_y + total_h).min(img_h);
+    let bx1 = start_x.saturating_add(total_w).saturating_add(1).min(img_w);
+    let by1 = start_y.saturating_add(total_h).min(img_h);
 
     for py in by0..by1 {
         for px in bx0..bx1 {
@@ -334,19 +380,19 @@ pub fn draw_label_3x5(
         }
     }
 
-    let mut cur_x = start_x + 1;
-    let cur_y = start_y + 1;
+    let mut cur_x = start_x.saturating_add(1);
+    let cur_y = start_y.saturating_add(1);
 
     for ch in text.chars() {
         if let Some(g) = get_glyph_3x5(ch) {
             for (row, &bits) in g.iter().enumerate() {
-                let py = cur_y + row as u32;
+                let py = cur_y.saturating_add(row as u32);
                 if py >= img_h {
                     continue;
                 }
-                for col in 0..3 {
+                for col in 0..3u32 {
                     if (bits & (1 << (2 - col))) != 0 {
-                        let px = cur_x + col;
+                        let px = cur_x.saturating_add(col);
                         if px < img_w {
                             img.put_pixel(px, py, fg);
                         }
@@ -354,7 +400,7 @@ pub fn draw_label_3x5(
                 }
             }
         }
-        cur_x += 4;
+        cur_x = cur_x.saturating_add(4);
     }
 }
 
@@ -396,10 +442,12 @@ pub fn apply_grid_overlay_in_place(rgba: &mut image::RgbaImage, step: u32) {
         let mut ix = step;
         while ix < w {
             for dx in ix.saturating_sub(2)..=(ix + 2).min(w.saturating_sub(1)) {
-                rgba.put_pixel(dx, iy, cross_color);
+                blend_pixel(rgba, dx, iy, cross_color);
             }
             for dy in iy.saturating_sub(2)..=(iy + 2).min(h.saturating_sub(1)) {
-                rgba.put_pixel(ix, dy, cross_color);
+                if dy != iy {
+                    blend_pixel(rgba, ix, dy, cross_color);
+                }
             }
 
             let label = format!("{ix},{iy}");
@@ -531,23 +579,42 @@ pub fn calculate_image_diff(
         }
     }
 
-    if changed_pixels > 0 && min_x <= max_x && min_y <= max_y {
-        let width = max_x - min_x + 1;
-        let height = max_y - min_y + 1;
-        let percent =
-            ((changed_pixels as f64) / (total_pixels as f64) * 100.0 * 1000.0).round() / 1000.0;
-        DiffResult {
-            changed: true,
-            changed_pixels,
-            total_pixels,
-            changed_percent: percent,
-            threshold,
-            bbox: Some(DiffBBox {
+    let dims_differ = cw != rw || ch != rh;
+    let ref_pixels = (rw as u64) * (rh as u64);
+    let overlap_pixels = (cw.min(rw) as u64) * (ch.min(rh) as u64);
+    let removed_pixels = ref_pixels.saturating_sub(overlap_pixels);
+    let effective_total_pixels = if dims_differ {
+        total_pixels + removed_pixels
+    } else {
+        total_pixels
+    };
+    let effective_changed_pixels = changed_pixels + removed_pixels;
+
+    if effective_changed_pixels > 0 {
+        let bbox = if changed_pixels > 0 && min_x <= max_x && min_y <= max_y {
+            Some(DiffBBox {
                 x: min_x,
                 y: min_y,
-                width,
-                height,
-            }),
+                width: max_x - min_x + 1,
+                height: max_y - min_y + 1,
+            })
+        } else {
+            None
+        };
+        let percent = if effective_total_pixels > 0 {
+            ((effective_changed_pixels as f64) / (effective_total_pixels as f64) * 100.0 * 1000.0)
+                .round()
+                / 1000.0
+        } else {
+            0.0
+        };
+        DiffResult {
+            changed: true,
+            changed_pixels: effective_changed_pixels,
+            total_pixels: effective_total_pixels,
+            changed_percent: percent,
+            threshold,
+            bbox,
         }
     } else {
         DiffResult {
@@ -682,8 +749,17 @@ pub fn calculate_tile_diff(
         }
     }
 
-    let changed = total_changed_pixels > 0 && !tiles.is_empty();
-    let overall_bbox = if changed && min_x <= max_x && min_y <= max_y {
+    let ref_pixels = (rw as u64) * (rh as u64);
+    let overlap_pixels = (cw.min(rw) as u64) * (ch.min(rh) as u64);
+    let removed_pixels = ref_pixels.saturating_sub(overlap_pixels);
+    let effective_total_pixels = if !same_dims {
+        total_pixels + removed_pixels
+    } else {
+        total_pixels
+    };
+    let effective_changed_pixels = total_changed_pixels + removed_pixels;
+    let changed = effective_changed_pixels > 0;
+    let overall_bbox = if total_changed_pixels > 0 && min_x <= max_x && min_y <= max_y {
         Some(DiffBBox {
             x: min_x,
             y: min_y,
@@ -694,8 +770,10 @@ pub fn calculate_tile_diff(
         None
     };
 
-    let changed_percent = if total_pixels > 0 {
-        ((total_changed_pixels as f64) / (total_pixels as f64) * 100.0 * 1000.0).round() / 1000.0
+    let changed_percent = if effective_total_pixels > 0 {
+        ((effective_changed_pixels as f64) / (effective_total_pixels as f64) * 100.0 * 1000.0)
+            .round()
+            / 1000.0
     } else {
         0.0
     };
@@ -704,8 +782,8 @@ pub fn calculate_tile_diff(
 
     TileDiffResult {
         changed,
-        changed_pixels: total_changed_pixels,
-        total_pixels,
+        changed_pixels: effective_changed_pixels,
+        total_pixels: effective_total_pixels,
         changed_percent,
         tile_size: effective_tile_size,
         changed_tiles_count,
@@ -719,10 +797,20 @@ pub fn crop_to_diff_bbox(image: DynamicImage, bbox: &DiffBBox, padding: u32) -> 
     let w = image.width();
     let h = image.height();
 
-    let px = bbox.x.saturating_sub(padding);
-    let py = bbox.y.saturating_sub(padding);
-    let pw = (bbox.width + padding * 2).min(w.saturating_sub(px));
-    let ph = (bbox.height + padding * 2).min(h.saturating_sub(py));
+    let px = bbox.x.saturating_sub(padding).min(w);
+    let py = bbox.y.saturating_sub(padding).min(h);
+    let x1 = bbox
+        .x
+        .saturating_add(bbox.width)
+        .saturating_add(padding)
+        .min(w);
+    let y1 = bbox
+        .y
+        .saturating_add(bbox.height)
+        .saturating_add(padding)
+        .min(h);
+    let pw = x1.saturating_sub(px);
+    let ph = y1.saturating_sub(py);
 
     if pw == 0 || ph == 0 {
         return image;
@@ -836,14 +924,15 @@ pub fn apply_watermark_and_tag_in_place(
     let img_h = rgba.height();
 
     // 4 pixels per character + padding
-    let badge_w = (text.len() as u32) * 4 + 6;
-    let badge_h = 11; // 7px text + 4px padding
+    let badge_w = (text.chars().count() as u32)
+        .saturating_mul(4)
+        .saturating_add(6);
+    let badge_h = 11u32; // 7px text + 4px padding
+    let margin = 8u32;
 
-    if img_w < badge_w || img_h < badge_h {
+    if img_w < badge_w.saturating_add(margin) || img_h < badge_h.saturating_add(margin) {
         return;
     }
-
-    let margin = 8u32;
     let (start_x, start_y) = match position {
         WatermarkPosition::BottomRight => (
             img_w.saturating_sub(badge_w + margin),
@@ -869,16 +958,18 @@ pub fn draw_cursor_overlay_in_place(
     highlight: bool,
 ) {
     // Helper closure to blend a pixel safely using shared integer alpha blending
-    let mut blend_px = |x: i32, y: i32, color: image::Rgba<u8>| {
-        if x >= 0 && y >= 0 {
+    let cx = cursor_x as i64;
+    let cy = cursor_y as i64;
+    let mut blend_px = |x: i64, y: i64, color: image::Rgba<u8>| {
+        if x >= 0 && y >= 0 && x <= u32::MAX as i64 && y <= u32::MAX as i64 {
             blend_pixel(rgba, x as u32, y as u32, color);
         }
     };
 
     // 1. Draw highlight focus ring if requested
     if highlight {
-        let ring_inner = 14;
-        let ring_outer = 18;
+        let ring_inner = 14i64;
+        let ring_outer = 18i64;
         let ring_inner_sq = ring_inner * ring_inner;
         let ring_outer_sq = ring_outer * ring_outer;
         let ring_color = image::Rgba([255, 179, 0, 210]); // Vivid Amber / Golden highlight
@@ -888,17 +979,17 @@ pub fn draw_cursor_overlay_in_place(
             for dx in -ring_outer..=ring_outer {
                 let d_sq = dx * dx + dy * dy;
                 if d_sq >= ring_inner_sq && d_sq <= ring_outer_sq {
-                    blend_px(cursor_x + dx, cursor_y + dy, ring_color);
+                    blend_px(cx + dx, cy + dy, ring_color);
                 }
             }
         }
 
         // Draw subtle 3px tick marks on 4 axes: left, right, top, bottom
-        for i in 19..=22 {
-            blend_px(cursor_x + i, cursor_y, crosshair_color);
-            blend_px(cursor_x - i, cursor_y, crosshair_color);
-            blend_px(cursor_x, cursor_y + i, crosshair_color);
-            blend_px(cursor_x, cursor_y - i, crosshair_color);
+        for i in 19i64..=22 {
+            blend_px(cx + i, cy, crosshair_color);
+            blend_px(cx - i, cy, crosshair_color);
+            blend_px(cx, cy + i, crosshair_color);
+            blend_px(cx, cy - i, crosshair_color);
         }
     }
 
@@ -922,8 +1013,8 @@ pub fn draw_cursor_overlay_in_place(
 
     for (row_idx, row) in ARROW_PATTERN.iter().enumerate() {
         for (col_idx, &val) in row.iter().enumerate() {
-            let px_x = cursor_x + col_idx as i32;
-            let px_y = cursor_y + row_idx as i32;
+            let px_x = cx + col_idx as i64;
+            let px_y = cy + row_idx as i64;
             match val {
                 1 => blend_px(px_x, px_y, black),
                 2 => blend_px(px_x, px_y, white),
@@ -1043,8 +1134,10 @@ mod tests {
         let mut rgba = RgbaImage::from_pixel(200, 200, image::Rgba([0, 0, 0, 255]));
         apply_grid_overlay_in_place(&mut rgba, 50);
 
-        // Pixel at (50, 50) is crosshair center
-        assert_eq!(rgba.get_pixel(50, 50), &image::Rgba([255, 70, 70, 220]));
+        // Pixel at (50, 50) is alpha-blended crosshair center (remains opaque)
+        let center = rgba.get_pixel(50, 50);
+        assert_eq!(center[3], 255);
+        assert!(center[0] > 200);
         // Label starts at (52, 52), background is dark alpha blend, character pixels are white
         assert_ne!(rgba.get_pixel(53, 53), &image::Rgba([0, 0, 0, 255]));
         // Step below 10 is ignored
@@ -1052,6 +1145,30 @@ mod tests {
         let mut unchanged = orig.clone();
         apply_grid_overlay_in_place(&mut unchanged, 5);
         assert_eq!(orig, unchanged);
+    }
+
+    #[test]
+    fn test_blend_pixel_no_wraparound_on_bright_semi_transparent_dst() {
+        let mut rgba = RgbaImage::from_pixel(2, 2, Rgba([255, 255, 255, 1]));
+        blend_pixel(&mut rgba, 0, 0, Rgba([0, 170, 255, 90]));
+        let p = rgba.get_pixel(0, 0);
+        // Blue channel must stay 255 (previously wrapped 256 -> 0).
+        assert_eq!(p[2], 255);
+        assert!(p[3] >= 90);
+    }
+
+    #[test]
+    fn test_calculate_image_diff_detects_shrink() {
+        let big =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(100, 100, Rgba([42, 42, 42, 255])));
+        let small =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(50, 50, Rgba([42, 42, 42, 255])));
+        let diff = calculate_image_diff(&small, &big, 16);
+        assert!(diff.changed);
+        assert_eq!(diff.changed_pixels, 7500);
+        let tdiff = calculate_tile_diff(&small, &big, 16, 32);
+        assert!(tdiff.changed);
+        assert_eq!(tdiff.changed_pixels, 7500);
     }
 
     #[test]

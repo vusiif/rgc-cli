@@ -90,15 +90,14 @@ pub fn run_benchmark(runs: u32, is_json: bool) -> Result<(), String> {
         match capture::capture_screen_with_details(None, None, crate::cli::CoordMode::Physical) {
             Ok(c) => (c.image, false),
             Err(_) => {
-                let mut img = DynamicImage::new_rgba8(1920, 1080);
-                let rgba = img.as_mut_rgba8().unwrap();
+                let mut rgba = image::RgbaImage::new(1920, 1080);
                 for (x, y, pixel) in rgba.enumerate_pixels_mut() {
                     let r = ((x * 255) / 1920) as u8;
                     let g = ((y * 255) / 1080) as u8;
                     let b = ((x + y) % 256) as u8;
                     *pixel = image::Rgba([r, g, b, 255]);
                 }
-                (img, true)
+                (DynamicImage::ImageRgba8(rgba), true)
             }
         };
 
@@ -112,10 +111,12 @@ pub fn run_benchmark(runs: u32, is_json: bool) -> Result<(), String> {
     if !is_synthetic {
         for _ in 0..runs {
             let t0 = Instant::now();
-            let _ =
-                capture::capture_screen_with_details(None, None, crate::cli::CoordMode::Physical);
-            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            capture_samples.push(elapsed_ms);
+            if capture::capture_screen_with_details(None, None, crate::cli::CoordMode::Physical)
+                .is_ok()
+            {
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                capture_samples.push(elapsed_ms);
+            }
         }
     } else {
         capture_samples.push(0.0);

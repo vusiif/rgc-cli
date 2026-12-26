@@ -114,17 +114,23 @@ fn wait_for_visual_condition<E>(
     timeout: Duration,
     interval: Duration,
 ) -> Result<(UnifiedCaptured, bool), E> {
-    let mut baseline = capture_fn()?;
+    let mut anchor = capture_fn()?;
+    let mut latest = anchor.clone();
     let start_time = Instant::now();
     let poll_interval = interval.max(Duration::from_millis(10));
     let mut last_change_time = Instant::now();
 
-    while start_time.elapsed() < timeout {
-        std::thread::sleep(poll_interval);
+    loop {
+        let remaining = timeout.saturating_sub(start_time.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(poll_interval.min(remaining));
+
         let next_captured = capture_fn()?;
         let diff = crate::transform::calculate_image_diff(
             &next_captured.image,
-            &baseline.image,
+            &anchor.image,
             diff_threshold,
         );
         let significant_change =
@@ -135,19 +141,22 @@ fn wait_for_visual_condition<E>(
                 if significant_change {
                     return Ok((next_captured, true));
                 }
+                // Keep `anchor` fixed so gradual fades/animations accumulate delta over time.
+                latest = next_captured;
             }
             Some(required_stable) => {
                 if significant_change {
                     last_change_time = Instant::now();
+                    anchor = next_captured.clone();
                 } else if last_change_time.elapsed() >= required_stable {
                     return Ok((next_captured, true));
                 }
+                latest = next_captured;
             }
         }
-        baseline = next_captured;
     }
 
-    Ok((baseline, false))
+    Ok((latest, false))
 }
 
 /// Wait for a visual change between successive capture frames or until timeout.

@@ -1,8 +1,9 @@
+#![forbid(unsafe_code)]
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
-    #[cfg(target_os = "windows")]
-    {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winres::WindowsResource::new();
         res.set(
             "FileDescription",
@@ -24,7 +25,7 @@ fn main() {
 "#,
         );
         if let Err(e) = res.compile() {
-            eprintln!("Warning: Failed to compile Windows resource: {e}");
+            panic!("Failed to compile Windows PerMonitorV2 resource manifest: {e}");
         }
     }
 }

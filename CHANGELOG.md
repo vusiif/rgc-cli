@@ -31,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Fixed `--tile-diff` in CLI (`src/main.rs`) to compare against Stage 3 pre-transform image instead of post-Stage 8 scaled/annotated output; fixed `panorama.rs` `i64 -> u32` clamping truncation; fixed `GifStreamEncoder::finish()` trailer flushing and Windows temp-file cleanup order in recordings; fixed `SessionManager` eviction byte accounting and partially cropped SoM screen coordinates; prevented non-interactive accessibility containers from hijacking visual SoM elements and eliminated per-iteration `to_lowercase()` allocations.
   - Hardened `TEMPLATE_CACHE` with full-buffer + color-type fingerprinting and a 64 MiB LRU byte budget.
 - **CI & Release Workflows**:
-  - Enforced `--locked` builds/tests, MSRV `1.88` checks, and release pre-flight `fmt`/`clippy`/`test`/tag-version verification in `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
+  - Enforced `--locked` builds/tests, MSRV `1.89` checks, and release pre-flight `fmt`/`clippy`/`test`/tag-version verification in `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
 
 - **Windows Per-Monitor V2 DPI Awareness & WGC 3s Timeout Elimination**:
   - Embedded a Windows `PerMonitorV2` DPI awareness manifest via `winres::WindowsResource::set_manifest` in `build.rs` (preserving `#![forbid(unsafe_code)]`), eliminating `xcap` WGC `ROI out of bounds` double-scaling and the resulting 3000 ms frame-arrival channel timeout on High-DPI displays.

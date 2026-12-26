@@ -133,13 +133,14 @@ impl StdioFrameCache {
     }
 
     pub fn store(&mut self, key: String, image: Arc<DynamicImage>) {
+        // Remove any stale baseline for `key` first so an oversized frame cannot leave
+        // an outdated previous frame cached under the same session key.
+        self.slots.remove(&key);
+
         let img_bytes = image.as_bytes().len();
         if img_bytes > MAX_STDIO_CACHE_BYTES {
             return;
         }
-
-        // Remove existing entry for `key` first so replacement byte accounting is exact.
-        self.slots.remove(&key);
 
         while self.slots.len() >= MAX_STDIO_CACHE_SLOTS
             || (Self::total_bytes(&self.slots) + img_bytes > MAX_STDIO_CACHE_BYTES
@@ -426,6 +427,7 @@ impl HwndInput {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StdioCaptureParams {
     #[serde(default)]
     target: Option<String>,
@@ -563,9 +565,19 @@ struct StdioCaptureParams {
     highlight_template: bool,
     #[serde(default, alias = "mask", alias = "redactions")]
     masks: Vec<MaskRegionInput>,
-    #[serde(default, alias = "maskWindows")]
+    #[serde(
+        default,
+        alias = "maskWindows",
+        alias = "mask_window",
+        alias = "maskWindow"
+    )]
     mask_windows: Vec<MaskWindowInput>,
-    #[serde(default, alias = "excludeWindows")]
+    #[serde(
+        default,
+        alias = "excludeWindows",
+        alias = "exclude_window",
+        alias = "excludeWindow"
+    )]
     exclude_windows: Vec<String>,
     #[serde(default, alias = "allowMissingMask")]
     allow_missing_mask: Option<bool>,
@@ -578,12 +590,14 @@ struct StdioCaptureParams {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StdioResetParams {
     #[serde(default, alias = "sessionId")]
     session_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StdioListWindowsParams {
     #[serde(default, alias = "includeNoise")]
     include_noise: bool,
@@ -907,8 +921,10 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
         .take()
         .map(RegionInput::into_region)
         .transpose()?;
-    let coords = parse_coords(params.coords.as_deref())?;
-    let explicit_format = parse_image_format(params.format.as_deref())?;
+    let coords = parse_coords(params.coords.as_deref().or(cfg.defaults.coords.as_deref()))?;
+    let explicit_format =
+        parse_image_format(params.format.as_deref().or(cfg.defaults.format.as_deref()))?;
+    let effective_quality = params.quality.or(cfg.defaults.quality);
     let grid = params
         .grid
         .take()
@@ -968,9 +984,15 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
     let effective_scale = if params.max_dimension.is_some() {
         None
     } else {
-        params.scale.or(cfg.defaults.scale)
+        params.scale.or(cfg
+            .defaults
+            .scale
+            .filter(|s| s.is_finite() && *s > 0.0 && *s <= 1.0))
     };
-    let effective_max_dimension = match (params.max_dimension, cfg.security.max_dimension) {
+    let effective_max_dimension = match (
+        params.max_dimension.filter(|&d| d > 0),
+        cfg.security.max_dimension.filter(|&d| d > 0),
+    ) {
         (Some(req), Some(limit)) => Some(req.min(limit)),
         (Some(req), None) => Some(req),
         (None, Some(limit)) => Some(limit),
@@ -994,11 +1016,19 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
     }
 
     let explicit_diff_ref = match params.diff_with.as_deref() {
-        Some(diff_str) => {
-            Some(load_untrusted_image_input(diff_str, "diff_with").map_err(bad_args)?)
-        }
+        Some(diff_str) => Some(Arc::new(
+            load_untrusted_image_input(diff_str, "diff_with").map_err(bad_args)?,
+        )),
         None => None,
     };
+
+    if let Some(t) = params.template_threshold {
+        if !t.is_finite() || !(0.0..=1.0).contains(&t) {
+            return Err(bad_args(format!(
+                "'template_threshold' must be a finite number in 0.0..=1.0 (got {t})"
+            )));
+        }
+    }
 
     let template_match = match params.find_template.as_deref() {
         Some(tpl_str) => {
@@ -1015,8 +1045,14 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
 
     let diff_threshold = params.diff_threshold.unwrap_or(16);
     let tile_size = params.tile_size.unwrap_or(32);
-    let wait_timeout = Duration::from_millis(params.wait_timeout.unwrap_or(5000));
-    let wait_interval = Duration::from_millis(params.wait_interval.unwrap_or(100).max(10));
+    let wait_timeout_ms = params.wait_timeout.unwrap_or(5000);
+    let wait_timeout = Duration::from_millis(wait_timeout_ms);
+    let wait_interval_ms = params
+        .wait_interval
+        .unwrap_or(100)
+        .clamp(10, MAX_STDIO_WAIT_TIMEOUT_MS)
+        .min(wait_timeout_ms.max(10));
+    let wait_interval = Duration::from_millis(wait_interval_ms);
 
     let raw_captured = if params.wait_window.is_some() {
         let selector = match &target {
@@ -1039,6 +1075,8 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
         )?
     } else if let Some(ref tpl_str) = params.wait_template {
         let tpl_img = load_untrusted_image_input(tpl_str, "wait_template").map_err(bad_args)?;
+        // backend.capture_target already crops the frame to `region`; pass `None` for template ROI
+        // so non-zero region origins are not double-cropped out of bounds.
         let (captured, matches) = template::wait_for_template_matches(
             || {
                 let raw = backend.capture_target(target.clone(), region.as_ref(), coords)?;
@@ -1047,7 +1085,7 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
             &tpl_img,
             params.template_threshold.unwrap_or(0.85),
             params.template_max_matches.unwrap_or(1),
-            region.as_ref(),
+            None,
             wait_timeout,
             wait_interval,
         )?;
@@ -1096,10 +1134,9 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
         None
     };
 
+    let effective_diff_arc = cached_prev_ref.or_else(|| explicit_diff_ref.clone());
     let tile_ref_holder = if params.tile_diff {
-        cached_prev_ref
-            .clone()
-            .or_else(|| explicit_diff_ref.as_ref().map(|img| Arc::new(img.clone())))
+        effective_diff_arc.clone()
     } else {
         None
     };
@@ -1114,8 +1151,8 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
         coords_mode: coords,
         scale: effective_scale,
         max_dimension: effective_max_dimension,
-        diff_ref: explicit_diff_ref,
-        diff_ref_arc: cached_prev_ref,
+        diff_ref: None,
+        diff_ref_arc: effective_diff_arc,
         retain_pre_diff_image: true,
         diff_threshold,
         crop_changed: params.crop_changed,
@@ -1168,7 +1205,7 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
             &final_image_arc,
             &OutputDestination::File(path.clone()),
             format,
-            params.quality,
+            effective_quality,
             png_compression,
             params.allow_overwrite,
         )?;
@@ -1182,7 +1219,7 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
         let (b64, mime, encoded_len) = output::encode_image_base64_with_options(
             &final_image_arc,
             format,
-            params.quality,
+            effective_quality,
             png_compression,
         )?;
         if size_bytes.is_none() {
@@ -1267,18 +1304,25 @@ pub fn handle_stdio_line<B: StdioBackend>(
             )),
             true,
         ),
-        "reset" => {
-            let reset_params: StdioResetParams =
-                serde_json::from_value(req.payload).unwrap_or_default();
-            let cleared = cache.reset(reset_params.session_id.as_deref());
-            (
-                serde_json::to_string(&StdioResponse::success(
+        "reset" => match serde_json::from_value::<StdioResetParams>(req.payload) {
+            Ok(reset_params) => {
+                let cleared = cache.reset(reset_params.session_id.as_deref());
+                (
+                    serde_json::to_string(&StdioResponse::success(
+                        id,
+                        serde_json::json!({ "reset": true, "cleared": cleared }),
+                    )),
+                    false,
+                )
+            }
+            Err(e) => (
+                serde_json::to_string(&StdioResponse::<()>::failure(
                     id,
-                    serde_json::json!({ "reset": true, "cleared": cleared }),
+                    bad_args(format!("Invalid reset parameters: {e}")),
                 )),
                 false,
-            )
-        }
+            ),
+        },
         "list_monitors" | "listmonitors" => match backend.list_monitors() {
             Ok(monitors) => (serde_json::to_string(&StdioResponse::success(id, monitors)), false),
             Err(e) => (
@@ -1287,12 +1331,19 @@ pub fn handle_stdio_line<B: StdioBackend>(
             ),
         },
         "list_windows" | "listwindows" => {
-            let lw_params: StdioListWindowsParams =
-                serde_json::from_value(req.payload).unwrap_or_default();
-            match backend.list_windows(lw_params.include_noise) {
-                Ok(windows) => (serde_json::to_string(&StdioResponse::success(id, windows)), false),
+            match serde_json::from_value::<StdioListWindowsParams>(req.payload) {
+                Ok(lw_params) => match backend.list_windows(lw_params.include_noise) {
+                    Ok(windows) => (serde_json::to_string(&StdioResponse::success(id, windows)), false),
+                    Err(e) => (
+                        serde_json::to_string(&StdioResponse::<()>::failure(id, e)),
+                        false,
+                    ),
+                },
                 Err(e) => (
-                    serde_json::to_string(&StdioResponse::<()>::failure(id, e)),
+                    serde_json::to_string(&StdioResponse::<()>::failure(
+                        id,
+                        bad_args(format!("Invalid list_windows parameters: {e}")),
+                    )),
                     false,
                 ),
             }
@@ -1383,6 +1434,9 @@ pub fn run_stdio_loop_with_backend<B: StdioBackend>(
                     continue;
                 }
                 let (resp_line, should_quit) = handle_stdio_line(trimmed, &mut cache, backend);
+                if line_buf.capacity() > 64 * 1024 {
+                    line_buf = String::with_capacity(4096);
+                }
                 if !write_jsonl_line(&mut writer, &resp_line)? {
                     break;
                 }

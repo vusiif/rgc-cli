@@ -170,9 +170,87 @@ pub struct PreparedTemplate {
     /// Active foreground mask indices relative to top-left (dx, dy, zero_mean_lum).
     pub active_offsets: Vec<(usize, usize, f32)>,
     /// Number of active foreground pixels.
-    pub active_count: f32,
+    pub active_count: f64,
     /// Standard deviation / energy denominator of the template.
-    pub template_norm: f32,
+    pub template_norm: f64,
+    /// Optional 2x box-downsampled coarse template for true multi-scale pyramid search.
+    coarse_2x: Option<Box<CoarseTemplate>>,
+}
+
+#[derive(Debug, Clone)]
+struct CoarseTemplate {
+    width: usize,
+    height: usize,
+    normalized_pixels: Vec<f32>,
+    active_offsets: Vec<(usize, usize, f32)>,
+    active_count: f64,
+    template_norm: f64,
+    has_full_alpha: bool,
+}
+
+impl CoarseTemplate {
+    fn from_rgba(raw: &[u8], width: usize, height: usize) -> Option<Self> {
+        let cw = width / 2;
+        let ch = height / 2;
+        if cw < 4 || ch < 4 {
+            return None;
+        }
+        let mut active_offsets = Vec::new();
+        let mut sum = 0.0f64;
+        for cy in 0..ch {
+            for cx in 0..cw {
+                let mut lum_sum = 0.0f64;
+                let mut a_count = 0usize;
+                for dy in 0..2 {
+                    let row = (cy * 2 + dy) * width * 4;
+                    for dx in 0..2 {
+                        let px = row + (cx * 2 + dx) * 4;
+                        if raw[px + 3] >= 128 {
+                            let r = raw[px] as f64;
+                            let g = raw[px + 1] as f64;
+                            let b = raw[px + 2] as f64;
+                            lum_sum += (r * 299.0 + g * 587.0 + b * 114.0) / 1000.0;
+                            a_count += 1;
+                        }
+                    }
+                }
+                if a_count >= 2 {
+                    let lum = lum_sum / (a_count as f64);
+                    active_offsets.push((cx, cy, lum));
+                    sum += lum;
+                }
+            }
+        }
+        let active_count = active_offsets.len() as f64;
+        if active_count < 4.0 {
+            return None;
+        }
+        let mean = sum / active_count;
+        let mut variance_sum = 0.0f64;
+        let mut norm_offsets = Vec::with_capacity(active_offsets.len());
+        let mut normalized_pixels = vec![0.0f32; cw * ch];
+        for (x, y, lum) in active_offsets {
+            let zm = lum - mean;
+            variance_sum += zm * zm;
+            let zm_f32 = zm as f32;
+            norm_offsets.push((x, y, zm_f32));
+            normalized_pixels[y * cw + x] = zm_f32;
+        }
+        let template_norm = variance_sum.sqrt();
+        if template_norm <= 1e-6 {
+            return None;
+        }
+        let has_full_alpha = norm_offsets.len() == cw * ch;
+        Some(Self {
+            width: cw,
+            height: ch,
+            normalized_pixels,
+            active_offsets: norm_offsets,
+            active_count,
+            template_norm,
+            has_full_alpha,
+        })
+    }
 }
 
 impl PreparedTemplate {
@@ -188,8 +266,8 @@ impl PreparedTemplate {
         let rgba = img.to_rgba8();
         let raw = rgba.as_raw();
 
-        let mut active_offsets = Vec::new();
-        let mut sum = 0.0f32;
+        let mut active_f64 = Vec::new();
+        let mut sum = 0.0f64;
 
         for y in 0..height {
             let row_offset = y * width * 4;
@@ -198,27 +276,32 @@ impl PreparedTemplate {
                 let a = raw[px + 3];
                 // Only consider non-transparent foreground pixels
                 if a >= 128 {
-                    let r = raw[px] as f32;
-                    let g = raw[px + 1] as f32;
-                    let b = raw[px + 2] as f32;
+                    let r = raw[px] as f64;
+                    let g = raw[px + 1] as f64;
+                    let b = raw[px + 2] as f64;
                     let lum = (r * 299.0 + g * 587.0 + b * 114.0) / 1000.0;
-                    active_offsets.push((x, y, lum));
+                    active_f64.push((x, y, lum));
                     sum += lum;
                 }
             }
         }
 
-        let active_count = active_offsets.len() as f32;
+        let active_count = active_f64.len() as f64;
         if active_count < 4.0 {
             return None;
         }
 
         let mean = sum / active_count;
-        let mut variance_sum = 0.0f32;
+        let mut variance_sum = 0.0f64;
+        let mut active_offsets = Vec::with_capacity(active_f64.len());
+        let mut normalized_pixels = vec![0.0f32; width * height];
 
-        for (_, _, lum) in &mut active_offsets {
-            *lum -= mean;
-            variance_sum += *lum * *lum;
+        for (x, y, lum) in active_f64 {
+            let zm = lum - mean;
+            variance_sum += zm * zm;
+            let zm_f32 = zm as f32;
+            active_offsets.push((x, y, zm_f32));
+            normalized_pixels[y * width + x] = zm_f32;
         }
 
         let template_norm = variance_sum.sqrt();
@@ -227,10 +310,11 @@ impl PreparedTemplate {
             return None;
         }
 
-        let mut normalized_pixels = vec![0.0f32; width * height];
-        for &(x, y, zero_mean_lum) in &active_offsets {
-            normalized_pixels[y * width + x] = zero_mean_lum;
-        }
+        let coarse_2x = if width >= 16 && height >= 16 {
+            CoarseTemplate::from_rgba(raw, width, height).map(Box::new)
+        } else {
+            None
+        };
 
         Some(Self {
             width,
@@ -239,6 +323,7 @@ impl PreparedTemplate {
             active_offsets,
             active_count,
             template_norm,
+            coarse_2x,
         })
     }
 
@@ -392,7 +477,7 @@ pub fn find_template_matches_in_roi(
     threshold: f32,
     max_matches: usize,
 ) -> Vec<TemplateMatchResult> {
-    if max_matches == 0 {
+    if max_matches == 0 || !threshold.is_finite() {
         return Vec::new();
     }
     let capped_max = max_matches.clamp(1, MAX_TEMPLATE_MATCHES);
@@ -406,12 +491,14 @@ pub fn find_template_matches_in_roi(
     let t_h = prep_template.height;
     let has_full_alpha = prep_template.active_offsets.len() == (t_w * t_h);
 
-    // Resolve search canvas with optional ROI sub-sampling
+    // Resolve search canvas with optional ROI sub-sampling (properly clipping negative origins)
     let (search_w, search_h, roi_x, roi_y, canvas) = if let Some(r) = roi {
-        let x0 = (r.x.max(0) as usize).min(target.width() as usize);
-        let y0 = (r.y.max(0) as usize).min(target.height() as usize);
-        let x1 = (x0 + r.width as usize).min(target.width() as usize);
-        let y1 = (y0 + r.height as usize).min(target.height() as usize);
+        let tw = target.width() as i64;
+        let th = target.height() as i64;
+        let x0 = (r.x as i64).clamp(0, tw) as usize;
+        let y0 = (r.y as i64).clamp(0, th) as usize;
+        let x1 = ((r.x as i64) + (r.width as i64)).clamp(0, tw) as usize;
+        let y1 = ((r.y as i64) + (r.height as i64)).clamp(0, th) as usize;
         let rw = x1.saturating_sub(x0);
         let rh = y1.saturating_sub(y0);
         if rw < t_w || rh < t_h {
@@ -433,111 +520,189 @@ pub fn find_template_matches_in_roi(
     let max_x = search_w - t_w;
     let max_y = search_h - t_h;
     let threshold_f32 = threshold.clamp(0.0, 1.0);
-
-    // Multi-scale acceleration check: if search area and template are large,
-    // perform coarse step-2 grid scan then refine candidates
-    let use_pyramid = (max_x > 200 && max_y > 200) && (t_w >= 16 && t_h >= 16);
-    let coarse_step = if use_pyramid { 2 } else { 1 };
-    let coarse_threshold = threshold_f32 * 0.75;
-
-    let mut raw_candidates: Vec<(usize, usize, f32)> = Vec::new();
+    // Variance floor scaled by pixel count prevents f64/f32 cancellation false positives on flat patches
+    let min_variance = (prep_template.active_count * 1e-2).max(1e-2);
 
     let compute_ncc_at = |cx: usize, cy: usize| -> Option<f32> {
         let (patch_variance, cross_sum) = if has_full_alpha {
             let sum = canvas.query_sum(cx, cy, t_w, t_h);
             let sum_sq = canvas.query_sum_sq(cx, cy, t_w, t_h);
-            let var = (sum_sq - (sum * sum) / (prep_template.active_count as f64)) as f32;
+            let var = sum_sq - (sum * sum) / prep_template.active_count;
 
-            if var <= 1e-4 {
-                (var, 0.0f32)
+            if var <= min_variance {
+                (var, 0.0f64)
             } else {
-                let mut cross = 0.0f32;
+                let mut cross = 0.0f64;
                 for ty in 0..t_h {
                     let src_start = (cy + ty) * search_w + cx;
                     let tpl_start = ty * t_w;
                     let src_slice = &canvas.pixels[src_start..src_start + t_w];
                     let tpl_slice = &prep_template.normalized_pixels[tpl_start..tpl_start + t_w];
-                    for (s, t) in src_slice.iter().zip(tpl_slice.iter()) {
-                        cross += s * t;
+                    for (&s, &t) in src_slice.iter().zip(tpl_slice.iter()) {
+                        cross += (s as f64) * (t as f64);
                     }
                 }
                 (var, cross)
             }
         } else {
-            let mut p_sum = 0.0f32;
-            let mut p_sum_sq = 0.0f32;
-            let mut cross = 0.0f32;
+            let mut p_sum = 0.0f64;
+            let mut p_sum_sq = 0.0f64;
+            let mut cross = 0.0f64;
             for &(tx, ty, t_val) in &prep_template.active_offsets {
-                let val = canvas.pixels[(cy + ty) * search_w + (cx + tx)];
+                let val = canvas.pixels[(cy + ty) * search_w + (cx + tx)] as f64;
                 p_sum += val;
                 p_sum_sq += val * val;
-                cross += val * t_val;
+                cross += val * (t_val as f64);
             }
             let var = p_sum_sq - (p_sum * p_sum) / prep_template.active_count;
             (var, cross)
         };
 
-        if patch_variance > 1e-4 {
+        if patch_variance > min_variance {
             let patch_norm = patch_variance.sqrt();
             let denom = prep_template.template_norm * patch_norm;
             if denom > 1e-6 {
-                return Some(cross_sum / denom);
+                return Some((cross_sum / denom).clamp(-1.0, 1.0) as f32);
             }
         }
         None
     };
 
-    let mut y = 0;
-    while y <= max_y {
-        let mut x = 0;
-        while x <= max_x {
-            if let Some(ncc) = compute_ncc_at(x, y) {
-                let target_thresh = if coarse_step > 1 {
-                    coarse_threshold
-                } else {
-                    threshold_f32
-                };
-                if ncc >= target_thresh {
-                    raw_candidates.push((x, y, ncc));
+    // True 2x box-downsampled pyramid acceleration for large search areas and templates >= 16x16.
+    // Downsampling preserves odd-aligned sharp 1px features while cutting coarse work by ~16x.
+    let mut refined_matches: Vec<(usize, usize, f32)> = if max_x > 200 && max_y > 200 {
+        if let Some(ref coarse_tpl) = prep_template.coarse_2x {
+            let cw = search_w / 2;
+            let ch = search_h / 2;
+            if cw >= coarse_tpl.width && ch >= coarse_tpl.height {
+                let mut coarse_pixels = vec![0.0f32; cw * ch];
+                for cy in 0..ch {
+                    let row0 = (cy * 2) * search_w;
+                    let row1 = row0 + search_w;
+                    for cx in 0..cw {
+                        let x2 = cx * 2;
+                        let avg = (canvas.pixels[row0 + x2]
+                            + canvas.pixels[row0 + x2 + 1]
+                            + canvas.pixels[row1 + x2]
+                            + canvas.pixels[row1 + x2 + 1])
+                            * 0.25;
+                        coarse_pixels[cy * cw + cx] = avg;
+                    }
                 }
-            }
-            x += coarse_step;
-        }
-        y += coarse_step;
-    }
+                let c_max_x = cw - coarse_tpl.width;
+                let c_max_y = ch - coarse_tpl.height;
+                let c_min_var = (coarse_tpl.active_count * 1e-2).max(1e-2);
+                let coarse_threshold = (threshold_f32 * 0.65).max(0.2);
 
-    // Refinement stage if coarse scan was used
-    let mut refined_matches: Vec<(usize, usize, f32)> =
-        if coarse_step > 1 && !raw_candidates.is_empty() {
-            let mut refined = Vec::with_capacity(raw_candidates.len());
-            for (cx, cy, _) in raw_candidates {
-                let rx0 = cx.saturating_sub(1);
-                let ry0 = cy.saturating_sub(1);
-                let rx1 = (cx + 1).min(max_x);
-                let ry1 = (cy + 1).min(max_y);
-
-                let mut best_ncc = 0.0f32;
-                let mut best_coord = (cx, cy);
-
-                for fy in ry0..=ry1 {
-                    for fx in rx0..=rx1 {
-                        if let Some(ncc) = compute_ncc_at(fx, fy) {
-                            if ncc > best_ncc {
-                                best_ncc = ncc;
-                                best_coord = (fx, fy);
+                let mut coarse_candidates = Vec::new();
+                for cy in 0..=c_max_y {
+                    for cx in 0..=c_max_x {
+                        let mut p_sum = 0.0f64;
+                        let mut p_sum_sq = 0.0f64;
+                        let mut cross = 0.0f64;
+                        if coarse_tpl.has_full_alpha {
+                            for ty in 0..coarse_tpl.height {
+                                let src_start = (cy + ty) * cw + cx;
+                                let tpl_start = ty * coarse_tpl.width;
+                                let s_slice =
+                                    &coarse_pixels[src_start..src_start + coarse_tpl.width];
+                                let t_slice = &coarse_tpl.normalized_pixels
+                                    [tpl_start..tpl_start + coarse_tpl.width];
+                                for (&s, &t) in s_slice.iter().zip(t_slice.iter()) {
+                                    let sf = s as f64;
+                                    p_sum += sf;
+                                    p_sum_sq += sf * sf;
+                                    cross += sf * (t as f64);
+                                }
+                            }
+                        } else {
+                            for &(tx, ty, t_val) in &coarse_tpl.active_offsets {
+                                let val = coarse_pixels[(cy + ty) * cw + (cx + tx)] as f64;
+                                p_sum += val;
+                                p_sum_sq += val * val;
+                                cross += val * (t_val as f64);
+                            }
+                        }
+                        let var = p_sum_sq - (p_sum * p_sum) / coarse_tpl.active_count;
+                        if var > c_min_var {
+                            let denom = coarse_tpl.template_norm * var.sqrt();
+                            if denom > 1e-6 {
+                                let ncc = (cross / denom).clamp(-1.0, 1.0) as f32;
+                                if ncc >= coarse_threshold {
+                                    coarse_candidates.push((cx, cy));
+                                }
                             }
                         }
                     }
                 }
 
-                if best_ncc >= threshold_f32 {
-                    refined.push((best_coord.0, best_coord.1, best_ncc));
+                let mut refined = Vec::with_capacity(coarse_candidates.len());
+                for (cx, cy) in coarse_candidates {
+                    let fx_center = cx * 2;
+                    let fy_center = cy * 2;
+                    let rx0 = fx_center.saturating_sub(1);
+                    let ry0 = fy_center.saturating_sub(1);
+                    let rx1 = (fx_center + 2).min(max_x);
+                    let ry1 = (fy_center + 2).min(max_y);
+
+                    let mut best_ncc = -1.0f32;
+                    let mut best_coord = (rx0, ry0);
+
+                    for fy in ry0..=ry1 {
+                        for fx in rx0..=rx1 {
+                            if let Some(ncc) = compute_ncc_at(fx, fy) {
+                                if ncc > best_ncc {
+                                    best_ncc = ncc;
+                                    best_coord = (fx, fy);
+                                }
+                            }
+                        }
+                    }
+
+                    if best_ncc >= threshold_f32 {
+                        refined.push((best_coord.0, best_coord.1, best_ncc));
+                    }
+                }
+                refined
+            } else {
+                let mut raw = Vec::new();
+                for y in 0..=max_y {
+                    for x in 0..=max_x {
+                        if let Some(ncc) = compute_ncc_at(x, y) {
+                            if ncc >= threshold_f32 {
+                                raw.push((x, y, ncc));
+                            }
+                        }
+                    }
+                }
+                raw
+            }
+        } else {
+            let mut raw = Vec::new();
+            for y in 0..=max_y {
+                for x in 0..=max_x {
+                    if let Some(ncc) = compute_ncc_at(x, y) {
+                        if ncc >= threshold_f32 {
+                            raw.push((x, y, ncc));
+                        }
+                    }
                 }
             }
-            refined
-        } else {
-            raw_candidates
-        };
+            raw
+        }
+    } else {
+        let mut raw = Vec::new();
+        for y in 0..=max_y {
+            for x in 0..=max_x {
+                if let Some(ncc) = compute_ncc_at(x, y) {
+                    if ncc >= threshold_f32 {
+                        raw.push((x, y, ncc));
+                    }
+                }
+            }
+        }
+        raw
+    };
 
     if refined_matches.is_empty() {
         return Vec::new();
@@ -546,19 +711,25 @@ pub fn find_template_matches_in_roi(
     // Sort by confidence descending
     refined_matches.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
 
-    // Non-Maximum Suppression (NMS)
-    let mut selected_matches = Vec::with_capacity(capped_max.min(refined_matches.len()));
-    let suppression_dist_sq =
-        ((t_w / 2).max(4) * (t_w / 2).max(4) + (t_h / 2).max(4) * (t_h / 2).max(4)) as i64;
+    // Non-Maximum Suppression (NMS): axis-aligned bounding-box IoU (> 0.15) cleanly suppresses
+    // shifted partial overlaps (e.g. half-overlapping gradients) without suppressing adjacent
+    // non-overlapping stacked wide controls (e.g. 200x24 menu items).
+    let mut selected_matches: Vec<(usize, usize, f32)> =
+        Vec::with_capacity(capped_max.min(refined_matches.len()));
+    let box_area = (t_w as u64) * (t_h as u64);
 
     for (x, y, conf) in refined_matches {
         let mut suppressed = false;
-        for (sx, sy, _) in &selected_matches {
-            let dx = (*sx as i64) - (x as i64);
-            let dy = (*sy as i64) - (y as i64);
-            if (dx * dx + dy * dy) < suppression_dist_sq {
-                suppressed = true;
-                break;
+        for &(sx, sy, _) in &selected_matches {
+            let dx = sx.abs_diff(x);
+            let dy = sy.abs_diff(y);
+            if dx < t_w && dy < t_h {
+                let inter_area = ((t_w - dx) as u64) * ((t_h - dy) as u64);
+                let union_area = 2 * box_area - inter_area;
+                if union_area > 0 && (inter_area as f64 / union_area as f64) > 0.15 {
+                    suppressed = true;
+                    break;
+                }
             }
         }
 
@@ -640,11 +811,12 @@ where
             return Ok((captured, matches));
         }
 
-        if start_time.elapsed() >= timeout {
+        let remaining = timeout.saturating_sub(start_time.elapsed());
+        if remaining.is_zero() {
             return Ok((captured, Vec::new()));
         }
 
-        std::thread::sleep(poll_interval);
+        std::thread::sleep(poll_interval.min(remaining));
     }
 }
 
@@ -655,26 +827,27 @@ pub fn draw_template_matches_in_place(rgba: &mut RgbaImage, matches: &[TemplateM
     }
 
     let img_w = rgba.width();
-    let img_h = rgba.height();
 
     // High-contrast electric purple/violet color for template match bounding box
     let box_color = Rgba([224, 64, 251, 255]);
 
     for m in matches {
-        let x0 = m.x.min(img_w);
-        let y0 = m.y.min(img_h);
-        crate::transform::draw_rect_border_in_place(
+        let Some((x0, y0)) = crate::transform::draw_rect_border_in_place(
             rgba, m.x, m.y, m.width, m.height, 2, box_color,
-        );
+        ) else {
+            continue;
+        };
 
         // Draw confidence badge at top-left of the match box
         let pct = (m.confidence * 100.0).round() as u32;
         let badge_text = format!("{}%", pct);
+        let badge_w = (badge_text.chars().count() as u32) * 4 + 1;
+        let label_x = x0.min(img_w.saturating_sub(badge_w));
         let label_y = if y0 >= 8 { y0.saturating_sub(8) } else { y0 };
         let label_fg = Rgba([0, 0, 0, 255]);
         let label_bg = box_color;
 
-        crate::transform::draw_label_3x5(rgba, x0, label_y, &badge_text, label_fg, label_bg);
+        crate::transform::draw_label_3x5(rgba, label_x, label_y, &badge_text, label_fg, label_bg);
     }
 }
 

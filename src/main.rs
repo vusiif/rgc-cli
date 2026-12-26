@@ -28,7 +28,7 @@ use output::{
     RecordResultJson,
 };
 use std::fs;
-use std::io::{Seek, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread::sleep;
@@ -78,48 +78,7 @@ fn capture_target_for_wait(args: &Cli) -> Result<capture::UnifiedCaptured, ApiEr
     sanitize_captured_for_wait(args, captured)
 }
 
-struct BoundedFileWriter {
-    inner: std::io::BufWriter<fs::File>,
-    pos: u64,
-    max_bytes: u64,
-}
-
-impl BoundedFileWriter {
-    fn new(file: fs::File, max_bytes: u64) -> Self {
-        Self {
-            inner: std::io::BufWriter::with_capacity(128 * 1024, file),
-            pos: 0,
-            max_bytes,
-        }
-    }
-}
-
-impl Write for BoundedFileWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let next_pos = self.pos.saturating_add(buf.len() as u64);
-        if next_pos > self.max_bytes {
-            return Err(std::io::Error::other(format!(
-                "Recording size exceeded maximum allowed limit ({} MB)",
-                self.max_bytes / (1024 * 1024)
-            )));
-        }
-        let written = self.inner.write(buf)?;
-        self.pos = self.pos.saturating_add(written as u64);
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-impl Seek for BoundedFileWriter {
-    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        let new_pos = self.inner.seek(pos)?;
-        self.pos = new_pos;
-        Ok(new_pos)
-    }
-}
+use output::BoundedFileWriter;
 
 struct TempFileCleanup(Option<PathBuf>);
 
@@ -440,8 +399,9 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
         ));
     }
 
-    // R-01: Prohibit combining --json with -o - (stdout) to prevent stream corruption
-    if is_stdout && args.json {
+    // R-01: Prohibit combining --json with -o - (stdout) for binary image captures
+    // (watch mode with --json streams NDJSON event lines, handled below).
+    if is_stdout && args.json && args.watch.is_none() {
         return Err(ApiError::new(
             ErrorCode::BadArgs,
             "Cannot combine '--json' with standard output streaming ('-o -'). \
@@ -598,12 +558,14 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
             }
         }
 
+        // capture_target_for_wait already crops the frame to `args.region`; pass `None` for
+        // template ROI so non-zero region origins are not double-cropped out of bounds.
         let (captured, matches) = template::wait_for_template_matches(
             || capture_target_for_wait(&args),
             &tpl_img,
             args.template_threshold,
             args.template_max_matches,
-            args.region.as_ref(),
+            None,
             timeout,
             interval,
         )?;
@@ -1078,6 +1040,9 @@ fn run_recording(
             RecordTarget::Directory(dir.clone())
         }
         OutputDestination::File(dest_path) => {
+            mcp::validation::enforce_allowed_output_path(&dest_path).map_err(|msg| {
+                ApiError::new(ErrorCode::BadArgs, msg).with_stage("recording_path")
+            })?;
             let is_webp = dest_path
                 .extension()
                 .and_then(|ext| ext.to_str())
@@ -1086,6 +1051,7 @@ fn run_recording(
             let (temp_path, file) = create_recording_temp_file(&dest_path)?;
             temp_guard.arm(temp_path.clone());
             let writer = BoundedFileWriter::new(file, MAX_RECORDING_BYTES);
+            let err_handle = writer.error_handle();
             let stream = if is_webp {
                 output::RecordingStreamEncoder::Webp(
                     output::WebpStreamEncoder::new(writer, fps).map_err(|e| {
@@ -1097,12 +1063,13 @@ fn run_recording(
                 )
             } else {
                 output::RecordingStreamEncoder::Gif(
-                    output::GifStreamEncoder::new(writer, fps).map_err(|e| {
-                        ApiError::new(
-                            ErrorCode::SaveFailed,
-                            format!("Failed to initialize streaming GIF encoder: {e}"),
-                        )
-                    })?,
+                    output::GifStreamEncoder::new_with_error_handle(writer, fps, Some(err_handle))
+                        .map_err(|e| {
+                            ApiError::new(
+                                ErrorCode::SaveFailed,
+                                format!("Failed to initialize streaming GIF encoder: {e}"),
+                            )
+                        })?,
                 )
             };
             RecordTarget::Animation {
@@ -1119,10 +1086,14 @@ fn run_recording(
                 ImageFormat::Gif
             };
             let dest_path = PathBuf::from(output::generate_default_filename(format));
+            mcp::validation::enforce_allowed_output_path(&dest_path).map_err(|msg| {
+                ApiError::new(ErrorCode::BadArgs, msg).with_stage("recording_path")
+            })?;
             let is_webp = format == ImageFormat::Webp;
             let (temp_path, file) = create_recording_temp_file(&dest_path)?;
             temp_guard.arm(temp_path.clone());
             let writer = BoundedFileWriter::new(file, MAX_RECORDING_BYTES);
+            let err_handle = writer.error_handle();
             let stream = if is_webp {
                 output::RecordingStreamEncoder::Webp(
                     output::WebpStreamEncoder::new(writer, fps).map_err(|e| {
@@ -1134,12 +1105,13 @@ fn run_recording(
                 )
             } else {
                 output::RecordingStreamEncoder::Gif(
-                    output::GifStreamEncoder::new(writer, fps).map_err(|e| {
-                        ApiError::new(
-                            ErrorCode::SaveFailed,
-                            format!("Failed to initialize streaming GIF encoder: {e}"),
-                        )
-                    })?,
+                    output::GifStreamEncoder::new_with_error_handle(writer, fps, Some(err_handle))
+                        .map_err(|e| {
+                            ApiError::new(
+                                ErrorCode::SaveFailed,
+                                format!("Failed to initialize streaming GIF encoder: {e}"),
+                            )
+                        })?,
                 )
             };
             RecordTarget::Animation {
@@ -1192,7 +1164,7 @@ fn run_recording(
 
         match record_target {
             RecordTarget::Animation { ref mut stream, .. } => {
-                stream.encode_frame(&rgba).map_err(|e| {
+                stream.encode_frame_owned(rgba).map_err(|e| {
                     ApiError::new(
                         ErrorCode::SaveFailed,
                         format!("Failed to encode streaming recording frame #{frame_count}: {e}"),
@@ -1285,18 +1257,17 @@ fn run_recording(
                 ));
             }
 
-            if let Err(_rename_err) = fs::rename(&temp_path, &dest_path) {
-                fs::copy(&temp_path, &dest_path).map_err(|copy_err| {
+            output::commit_temp_file_with_policy(&temp_path, &dest_path, true).map_err(
+                |commit_err| {
                     ApiError::new(
                         ErrorCode::SaveFailed,
                         format!(
-                            "Failed to commit recorded animation to '{}': {copy_err}",
+                            "Failed to commit recorded animation to '{}': {commit_err}",
                             dest_path.display()
                         ),
                     )
-                })?;
-                let _ = fs::remove_file(&temp_path);
-            }
+                },
+            )?;
             temp_guard.disarm();
 
             if !args.quiet && !args.json {
@@ -1317,7 +1288,7 @@ fn run_recording(
                     dir.display()
                 );
             }
-            (dir, None)
+            (dir, Some(total_dir_bytes))
         }
     };
 
@@ -1379,11 +1350,30 @@ fn apply_config_to_cli(args: &mut Cli, cfg: &config::RgcConfig) {
         }
     }
 
-    if args.scale.is_none() {
-        args.scale = cfg.defaults.scale;
+    if args.scale.is_none() && args.max_dimension.is_none() {
+        args.scale = cfg
+            .defaults
+            .scale
+            .filter(|s| s.is_finite() && *s > 0.0 && *s <= 1.0);
     }
 
-    if let Some(limit) = cfg.security.max_dimension {
+    if args.format.is_none() {
+        if let Some(ref fmt) = cfg.defaults.format {
+            args.format = match fmt.trim().to_ascii_lowercase().as_str() {
+                "png" => Some(ImageFormat::Png),
+                "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
+                "webp" => Some(ImageFormat::Webp),
+                "gif" => Some(ImageFormat::Gif),
+                _ => None,
+            };
+        }
+    }
+
+    if args.quality.is_none() {
+        args.quality = cfg.defaults.quality.filter(|q| (1..=100).contains(q));
+    }
+
+    if let Some(limit) = cfg.security.max_dimension.filter(|&d| d > 0) {
         args.max_dimension = Some(args.max_dimension.map_or(limit, |req| req.min(limit)));
     }
 
@@ -1391,15 +1381,6 @@ fn apply_config_to_cli(args: &mut Cli, cfg: &config::RgcConfig) {
         if let Some(c) = cfg.defaults.cursor {
             args.cursor = c;
         }
-    }
-
-    if !cfg.security.allowed_output_dirs.is_empty()
-        && std::env::var("RGC_ALLOWED_OUTPUT_DIRS").is_err()
-    {
-        std::env::set_var(
-            "RGC_ALLOWED_OUTPUT_DIRS",
-            cfg.security.allowed_output_dirs.join(","),
-        );
     }
 }
 
@@ -1468,16 +1449,20 @@ fn run_watch_mode(
     let format = output::validate_and_infer_format(&destination, args.format)?;
 
     loop {
-        if let Some(t) = timeout {
-            if start_time.elapsed() >= t {
+        let sleep_dur = if let Some(t) = timeout {
+            let remaining = t.saturating_sub(start_time.elapsed());
+            if remaining.is_zero() {
                 if !args.quiet && !args.json {
                     println!("Watch mode timed out after {:?}", t);
                 }
                 break;
             }
-        }
+            interval.min(remaining)
+        } else {
+            interval
+        };
 
-        sleep(interval);
+        sleep(sleep_dur);
 
         let current = capture_and_sanitize_target(args)?;
         let diff = output::calculate_image_diff(&current, &baseline, args.watch_threshold);
@@ -1531,7 +1516,16 @@ fn run_watch_mode(
                     timestamp: now_str,
                 };
                 if let Ok(json_line) = serde_json::to_string(&event_json) {
-                    println!("{}", json_line);
+                    let mut out = std::io::stdout().lock();
+                    if let Err(e) = writeln!(out, "{json_line}").and_then(|()| out.flush()) {
+                        if e.kind() == std::io::ErrorKind::BrokenPipe {
+                            break;
+                        }
+                        return Err(ApiError::new(
+                            ErrorCode::IoError,
+                            format!("Failed writing watch JSON event: {e}"),
+                        ));
+                    }
                 }
             } else if !args.quiet {
                 println!(
@@ -1562,6 +1556,7 @@ fn run_watch_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Seek;
 
     #[test]
     fn test_apply_config_to_cli_enforces_security_max_dimension_cap() {

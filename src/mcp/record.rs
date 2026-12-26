@@ -55,10 +55,19 @@ enum RecordWriter {
         max_bytes: usize,
     },
     File {
-        writer: std::io::BufWriter<std::fs::File>,
+        writer: output::BoundedFileWriter,
         temp_path: std::path::PathBuf,
         dest_path: std::path::PathBuf,
     },
+}
+
+impl RecordWriter {
+    fn error_handle(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<String>>>> {
+        match self {
+            RecordWriter::Memory { .. } => None,
+            RecordWriter::File { writer, .. } => Some(writer.error_handle()),
+        }
+    }
 }
 
 impl std::io::Write for RecordWriter {
@@ -137,6 +146,52 @@ fn execute_record_tool_inner(
     let allow_overwrite = parse_bool_arg(arguments, "allowOverwrite", false);
     let output_path =
         parse_mcp_output_path(arguments, &["gif", "webp"], allow_overwrite).map_err(tool_error)?;
+    let return_base64 = parse_bool_arg(arguments, "returnBase64", output_path.is_none());
+    if output_path.is_none() && !return_base64 {
+        return Err(tool_error(
+            "Invalid recording output configuration: either 'outputPath' must be set or 'returnBase64' must be true.",
+        ));
+    }
+
+    let explicit_format = match arguments.get("format") {
+        Some(v) if !v.is_null() => {
+            let s = v.as_str().ok_or_else(|| {
+                tool_error("Invalid 'format' parameter: expected 'gif' or 'webp'.")
+            })?;
+            match s.trim().to_ascii_lowercase().as_str() {
+                "gif" => Some(false),
+                "webp" => Some(true),
+                other => {
+                    return Err(tool_error(format!(
+                        "Invalid 'format' parameter '{other}': expected 'gif' or 'webp'."
+                    )));
+                }
+            }
+        }
+        _ => None,
+    };
+
+    let is_webp = if let Some(ref p) = output_path {
+        let ext_is_webp = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("webp"))
+            .unwrap_or(false);
+        if let Some(exp_webp) = explicit_format {
+            if exp_webp != ext_is_webp {
+                return Err(tool_error(format!(
+                    "Format mismatch: 'format' contradicts outputPath extension '{}'.",
+                    p.display()
+                )));
+            }
+        }
+        ext_is_webp
+    } else {
+        explicit_format.unwrap_or(false)
+    };
+
+    // Validate privacy policy BEFORE creating any directories or temp files on disk.
+    let privacy_policy = parse_mcp_privacy_policy(arguments).map_err(tool_error)?;
 
     // Pre-flight fail-fast check: ensure output directory can be created before capturing
     if let Some(ref p) = output_path {
@@ -151,24 +206,8 @@ fn execute_record_tool_inner(
         }
     }
 
-    let is_webp = if let Some(ref p) = output_path {
-        p.extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("webp"))
-            .unwrap_or(false)
-    } else {
-        arguments
-            .get("format")
-            .and_then(|v| v.as_str())
-            .map(|s| s.eq_ignore_ascii_case("webp"))
-            .unwrap_or(false)
-    };
-    let return_base64 = parse_bool_arg(arguments, "returnBase64", output_path.is_none());
-    let privacy_policy = parse_mcp_privacy_policy(arguments).map_err(tool_error)?;
-
     let interval = std::time::Duration::from_secs_f32(1.0 / fps as f32);
     let target_duration = std::time::Duration::from_secs_f32(duration_secs);
-    let start_time = std::time::Instant::now();
 
     let (mut record_writer, temp_file_path) = match (&output_path, return_base64) {
         (Some(p), false) => {
@@ -178,7 +217,7 @@ fn execute_record_tool_inner(
             })?;
             (
                 RecordWriter::File {
-                    writer: std::io::BufWriter::with_capacity(128 * 1024, file),
+                    writer: output::BoundedFileWriter::new(file, MAX_RECORDING_BYTES as u64),
                     temp_path: temp_path.clone(),
                     dest_path: p.clone(),
                 },
@@ -214,7 +253,8 @@ fn execute_record_tool_inner(
 
     // Scope the streaming encoder borrow inside a closure so `stream` is ALWAYS dropped before
     // `record_writer` is dropped and `cleanup_temp_file` runs on any error path (Windows safe).
-    let record_loop_res: Result<(usize, (u32, u32)), ToolCallResult> = (|| {
+    let record_loop_res: Result<(usize, (u32, u32), f32), ToolCallResult> = (|| {
+        let err_handle = record_writer.error_handle();
         let mut stream = if is_webp {
             output::RecordingStreamEncoder::Webp(
                 output::WebpStreamEncoder::new(&mut record_writer, fps).map_err(|e| {
@@ -223,13 +263,21 @@ fn execute_record_tool_inner(
             )
         } else {
             output::RecordingStreamEncoder::Gif(
-                output::GifStreamEncoder::new(&mut record_writer, fps).map_err(|e| {
+                output::GifStreamEncoder::new_with_error_handle(
+                    &mut record_writer,
+                    fps,
+                    err_handle,
+                )
+                .map_err(|e| {
                     tool_error(format!("Failed to initialize streaming GIF encoder: {e}"))
                 })?,
             )
         };
 
-        while start_time.elapsed() < target_duration {
+        // Start duration timer after temp file & encoder initialization so short recordings
+        // (e.g. 0.1s) always capture at least one frame.
+        let start_time = std::time::Instant::now();
+        while stream.frame_count() == 0 || start_time.elapsed() < target_duration {
             let frame_start = std::time::Instant::now();
             let c = capture::capture_unified(target.clone(), None, CoordMode::Logical)
                 .map_err(|e| capture_error_to_tool_result("Recording frame capture failed", e))?;
@@ -266,14 +314,15 @@ fn execute_record_tool_inner(
 
         let frame_count = stream.frame_count() as usize;
         let (width, height) = stream.dimensions().unwrap_or((0, 0));
+        let elapsed_secs = start_time.elapsed().as_secs_f32();
         stream
             .finish()
             .map_err(|e| tool_error(format!("Failed to finalize animation container: {e}")))?;
 
-        Ok((frame_count, (width, height)))
+        Ok((frame_count, (width, height), elapsed_secs))
     })();
 
-    let (frame_count, (width, height)) = match record_loop_res {
+    let (frame_count, (width, height), elapsed_secs) = match record_loop_res {
         Ok(stats) => stats,
         Err(err_result) => {
             drop(record_writer);
@@ -403,13 +452,7 @@ fn execute_record_tool_inner(
     content.push(ToolContent::Text {
         text: format!(
             "Recorded {} frames ({}x{}) at {} FPS over {:.2}s ({} bytes, format: {}){save_msg}",
-            frame_count,
-            width,
-            height,
-            fps,
-            start_time.elapsed().as_secs_f32(),
-            total_size,
-            format_label,
+            frame_count, width, height, fps, elapsed_secs, total_size, format_label,
         ),
     });
 
@@ -443,7 +486,7 @@ mod tests {
         {
             let file = std::fs::File::create(&temp_path).unwrap();
             let mut writer = RecordWriter::File {
-                writer: std::io::BufWriter::new(file),
+                writer: output::BoundedFileWriter::new(file, MAX_RECORDING_BYTES as u64),
                 temp_path: temp_path.clone(),
                 dest_path: temp_path.clone(),
             };

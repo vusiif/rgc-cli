@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 /// Root configuration schema for `rgc.toml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct RgcConfig {
     #[serde(default)]
     pub privacy: PrivacyConfig,
@@ -26,6 +27,7 @@ pub struct RgcConfig {
 
 /// Privacy profile configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct PrivacyConfig {
     /// Window title substrings to automatically mask (e.g. `["1Password", "Bitwarden"]`).
     #[serde(default)]
@@ -46,6 +48,7 @@ pub struct PrivacyConfig {
 
 /// Security and directory constraints.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct SecurityConfig {
     /// Allowed directories for saving output captures.
     #[serde(default)]
@@ -57,6 +60,7 @@ pub struct SecurityConfig {
 
 /// Default capture options when not overridden on CLI or MCP call.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct DefaultsConfig {
     #[serde(default)]
     pub format: Option<String>,
@@ -300,7 +304,10 @@ fn merge_user_and_cwd_config(user: RgcConfig, cwd: RgcConfig) -> RgcConfig {
         strict,
     };
 
-    let max_dimension = match (user.security.max_dimension, cwd.security.max_dimension) {
+    let max_dimension = match (
+        user.security.max_dimension.filter(|&d| d > 0),
+        cwd.security.max_dimension.filter(|&d| d > 0),
+    ) {
         (Some(u), Some(c)) => Some(u.min(c)),
         (Some(u), None) => Some(u),
         (None, Some(c)) => Some(c),
@@ -390,6 +397,45 @@ impl RgcConfig {
         toml::from_str(content)
     }
 
+    /// Validate security limits, defaults, and privacy rules in this configuration.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.security.max_dimension == Some(0) {
+            return Err("security.max_dimension must be greater than 0".to_string());
+        }
+        if let Some(scale) = self.defaults.scale {
+            if !scale.is_finite() || scale <= 0.0 || scale > 1.0 {
+                return Err(format!(
+                    "defaults.scale must be a finite number in (0.0, 1.0] (got {scale})"
+                ));
+            }
+        }
+        if let Some(quality) = self.defaults.quality {
+            if !(1..=100).contains(&quality) {
+                return Err(format!(
+                    "defaults.quality must be between 1 and 100 (got {quality})"
+                ));
+            }
+        }
+        if let Some(ref fmt) = self.defaults.format {
+            let norm = fmt.trim().to_ascii_lowercase();
+            if !matches!(norm.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
+                return Err(format!(
+                    "defaults.format '{fmt}' is invalid: expected 'png', 'jpeg', 'webp', or 'gif'"
+                ));
+            }
+        }
+        if let Some(ref coords) = self.defaults.coords {
+            let norm = coords.trim().to_ascii_lowercase();
+            if !matches!(norm.as_str(), "logical" | "physical") {
+                return Err(format!(
+                    "defaults.coords '{coords}' is invalid: expected 'logical' or 'physical'"
+                ));
+            }
+        }
+        PrivacyPolicy::try_from_config(&self.privacy)?;
+        Ok(())
+    }
+
     /// Explicitly load and validate configuration from a given file path.
     /// Returns an error if the file does not exist, cannot be read, or contains invalid syntax/rules.
     pub fn load_explicit(path: &Path) -> Result<Self, String> {
@@ -407,8 +453,8 @@ impl RgcConfig {
                 path.display()
             )
         })?;
-        PrivacyPolicy::try_from_config(&cfg.privacy)
-            .map_err(|e| format!("Invalid privacy configuration in '{}': {e}", path.display()))?;
+        cfg.validate()
+            .map_err(|e| format!("Invalid configuration in '{}': {e}", path.display()))?;
         Ok(cfg)
     }
 
@@ -866,5 +912,24 @@ max_dimension = 1280
             store.get_or_load(RgcConfig::default).security.max_dimension,
             Some(2048)
         );
+    }
+
+    #[test]
+    fn test_config_validation_rejects_zero_max_dimension_and_invalid_scale() {
+        let mut cfg_zero = RgcConfig::default();
+        cfg_zero.security.max_dimension = Some(0);
+        assert!(cfg_zero.validate().is_err());
+
+        let mut cfg_scale = RgcConfig::default();
+        cfg_scale.defaults.scale = Some(50.0);
+        assert!(cfg_scale.validate().is_err());
+
+        // Merging untrusted CWD max_dimension=0 must never neutralize user max_dimension=1920.
+        let mut user = RgcConfig::default();
+        user.security.max_dimension = Some(1920);
+        let mut cwd = RgcConfig::default();
+        cwd.security.max_dimension = Some(0);
+        let merged = merge_user_and_cwd_config(user, cwd);
+        assert_eq!(merged.security.max_dimension, Some(1920));
     }
 }

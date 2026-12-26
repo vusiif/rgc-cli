@@ -21,8 +21,8 @@ use std::io::{BufRead, Write};
 
 /// Handle a single incoming JSON-RPC line and return serialized response line if applicable.
 pub fn handle_mcp_message(line: &str) -> Option<String> {
-    let req: JsonRpcRequest = match serde_json::from_str(line) {
-        Ok(req) => req,
+    let raw_val: serde_json::Value = match serde_json::from_str(line) {
+        Ok(v) => v,
         Err(e) => {
             debug!("Failed to parse JSON-RPC request: {e}");
             let err = JsonRpcErrorResponse {
@@ -38,7 +38,52 @@ pub fn handle_mcp_message(line: &str) -> Option<String> {
         }
     };
 
-    let id = req.id?;
+    let Some(obj) = raw_val.as_object() else {
+        let err = JsonRpcErrorResponse {
+            jsonrpc: "2.0",
+            id: serde_json::Value::Null,
+            error: JsonRpcError {
+                code: -32600,
+                message: "Invalid Request: JSON-RPC message must be a JSON object".to_string(),
+                data: None,
+            },
+        };
+        return serde_json::to_string(&err).ok();
+    };
+
+    // Distinguish omitted `id` (JSON-RPC notification -> no response) from explicit `"id": null`.
+    let id = match obj.get("id") {
+        None => return None,
+        Some(v) if v.is_null() || v.is_string() || v.is_number() => v.clone(),
+        Some(_) => {
+            let err = JsonRpcErrorResponse {
+                jsonrpc: "2.0",
+                id: serde_json::Value::Null,
+                error: JsonRpcError {
+                    code: -32600,
+                    message: "Invalid Request: 'id' must be a string, number, or null".to_string(),
+                    data: None,
+                },
+            };
+            return serde_json::to_string(&err).ok();
+        }
+    };
+
+    let req: JsonRpcRequest = match serde_json::from_value(raw_val) {
+        Ok(req) => req,
+        Err(e) => {
+            let err = JsonRpcErrorResponse {
+                jsonrpc: "2.0",
+                id,
+                error: JsonRpcError {
+                    code: -32600,
+                    message: format!("Invalid Request: {e}"),
+                    data: None,
+                },
+            };
+            return serde_json::to_string(&err).ok();
+        }
+    };
 
     if req.jsonrpc != "2.0" {
         let err = JsonRpcErrorResponse {
@@ -67,7 +112,7 @@ pub fn handle_mcp_message(line: &str) -> Option<String> {
                         tools: serde_json::json!({}),
                         resources: Some(serde_json::json!({
                             "subscribe": true,
-                            "listChanged": true,
+                            "listChanged": false,
                         })),
                         prompts: Some(serde_json::json!({
                             "listChanged": false,
@@ -147,18 +192,20 @@ pub fn handle_mcp_message(line: &str) -> Option<String> {
             }
 
             if let Ok(windows) = crate::capture::get_window_infos() {
-                for w in windows.iter().take(10) {
-                    if !w.is_minimized && !w.title.is_empty() {
-                        resources.push(ResourceDefinition {
-                            uri: format!("screen://window/{}", w.id),
-                            name: format!("Window #{} ({})", w.id, w.title),
-                            description: Some(format!(
-                                "Live snapshot of application window '{}' ({}x{} @ {},{})",
-                                w.app_name, w.width, w.height, w.x, w.y
-                            )),
-                            mime_type: Some("image/png".to_string()),
-                        });
-                    }
+                for w in windows
+                    .iter()
+                    .filter(|w| !w.is_minimized && !w.title.is_empty())
+                    .take(10)
+                {
+                    resources.push(ResourceDefinition {
+                        uri: format!("screen://window/{}", w.id),
+                        name: format!("Window #{} ({})", w.id, w.title),
+                        description: Some(format!(
+                            "Live snapshot of application window '{}' ({}x{} @ {},{})",
+                            w.app_name, w.width, w.height, w.x, w.y
+                        )),
+                        mime_type: Some("image/png".to_string()),
+                    });
                 }
             }
 
@@ -313,8 +360,13 @@ pub fn read_bounded_line<R: std::io::BufRead>(
 ) -> std::io::Result<usize> {
     buf.clear();
     let mut raw_bytes: Vec<u8> = Vec::new();
+    let mut exceeded = false;
     loop {
-        let available = reader.fill_buf()?;
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if available.is_empty() {
             break;
         }
@@ -324,19 +376,26 @@ pub fn read_bounded_line<R: std::io::BufRead>(
             None => (false, available.len()),
         };
 
-        if raw_bytes.len().saturating_add(consumed) > max_bytes {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("MCP request line exceeded maximum allowed length of {max_bytes} bytes"),
-            ));
+        if !exceeded {
+            if raw_bytes.len().saturating_add(consumed) > max_bytes {
+                exceeded = true;
+                raw_bytes.clear();
+            } else {
+                raw_bytes.extend_from_slice(&available[..consumed]);
+            }
         }
-
-        raw_bytes.extend_from_slice(&available[..consumed]);
         reader.consume(consumed);
 
         if newline_found {
             break;
         }
+    }
+
+    if exceeded {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Request line exceeded maximum allowed length of {max_bytes} bytes"),
+        ));
     }
 
     let total_read = raw_bytes.len();
@@ -360,9 +419,11 @@ pub fn run_mcp_loop(reader: impl BufRead, writer: impl Write + Send) -> std::io:
     let running = AtomicBool::new(true);
 
     std::thread::scope(|s| {
-        // Background thread to poll subscribed resources and emit change notifications
+        // Background thread to poll subscribed resources, emit change notifications,
+        // and periodically purge expired capture sessions.
         s.spawn(|| {
             let mut last_check = std::time::Instant::now();
+            let mut last_session_cleanup = std::time::Instant::now();
             let mut fingerprints: std::collections::HashMap<String, u64> =
                 std::collections::HashMap::new();
 
@@ -371,12 +432,19 @@ pub fn run_mcp_loop(reader: impl BufRead, writer: impl Write + Send) -> std::io:
                 if !running.load(Ordering::Relaxed) {
                     break;
                 }
+                if last_session_cleanup.elapsed() >= std::time::Duration::from_secs(60) {
+                    last_session_cleanup = std::time::Instant::now();
+                    session::get_session_manager().cleanup();
+                }
                 if last_check.elapsed() >= std::time::Duration::from_secs(2) {
                     last_check = std::time::Instant::now();
                     let subs = get_subscriptions();
                     fingerprints.retain(|k, _| subs.iter().any(|u| u == k));
                     if !subs.is_empty() {
                         for uri in subs {
+                            if !running.load(Ordering::Relaxed) {
+                                break;
+                            }
                             let current_fp = compute_resource_fingerprint(&uri);
                             let has_changed = match current_fp {
                                 Some(fp) => match fingerprints.insert(uri.clone(), fp) {
@@ -388,9 +456,12 @@ pub fn run_mcp_loop(reader: impl BufRead, writer: impl Write + Send) -> std::io:
 
                             if has_changed {
                                 let notif = create_resource_updated_notification(&uri);
-                                if let Ok(mut w) = writer_mutex.lock() {
-                                    let _ = writeln!(w, "{notif}");
-                                    let _ = w.flush();
+                                let mut w = writer_mutex
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                if writeln!(w, "{notif}").is_err() || w.flush().is_err() {
+                                    running.store(false, Ordering::Relaxed);
+                                    break;
                                 }
                             }
                         }
@@ -421,10 +492,11 @@ pub fn run_mcp_loop(reader: impl BufRead, writer: impl Write + Send) -> std::io:
                     }
 
                     if let Some(response_json) = response_json {
-                        if let Ok(mut w) = writer_mutex.lock() {
-                            if writeln!(w, "{response_json}").is_err() || w.flush().is_err() {
-                                break;
-                            }
+                        let mut w = writer_mutex
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if writeln!(w, "{response_json}").is_err() || w.flush().is_err() {
+                            break;
                         }
                     }
                 }
@@ -433,6 +505,27 @@ pub fn run_mcp_loop(reader: impl BufRead, writer: impl Write + Send) -> std::io:
                         || e.kind() == std::io::ErrorKind::BrokenPipe
                     {
                         break;
+                    }
+                    if e.kind() == std::io::ErrorKind::InvalidData {
+                        // Line exceeded limit or contained invalid UTF-8; emit -32600 and keep loop alive.
+                        let err = JsonRpcErrorResponse {
+                            jsonrpc: "2.0",
+                            id: serde_json::Value::Null,
+                            error: JsonRpcError {
+                                code: -32600,
+                                message: format!("Invalid Request: {e}"),
+                                data: None,
+                            },
+                        };
+                        if let Ok(err_json) = serde_json::to_string(&err) {
+                            let mut w = writer_mutex
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if writeln!(w, "{err_json}").is_err() || w.flush().is_err() {
+                                break;
+                            }
+                        }
+                        continue;
                     }
                     error!("Error reading line from MCP stdin: {e}");
                     break;
@@ -443,6 +536,7 @@ pub fn run_mcp_loop(reader: impl BufRead, writer: impl Write + Send) -> std::io:
         running.store(false, Ordering::Relaxed);
     });
 
+    clear_subscriptions();
     info!("Exiting MCP stdio server loop");
     Ok(())
 }

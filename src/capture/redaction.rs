@@ -55,39 +55,62 @@ impl RedactableWindow for Window {
 
 /// Check whether a window matches a mask query (by exact parsed numeric/hex ID if `parse_window_id`
 /// succeeds, otherwise by case-insensitive substring match against window title or app name).
+///
+/// Returns `Err(reason)` if a required property query failed and no other property matched.
 fn window_matches_mask_query<W: RedactableWindow>(
     win: &W,
     parsed_id: Option<u32>,
     query_lower: &str,
-) -> bool {
+) -> Result<bool, String> {
     if let Some(target_id) = parsed_id {
-        return win.win_id().ok() == Some(target_id);
+        return match win.win_id() {
+            Ok(id) => Ok(id == target_id),
+            Err(e) => Err(format!("Failed to query window ID: {e}")),
+        };
     }
 
     if query_lower.is_empty() {
-        return false;
+        return Ok(false);
     }
 
-    if let Ok(title) = win.win_title() {
-        if title.to_lowercase().contains(query_lower) {
-            return true;
+    let mut first_err: Option<String> = None;
+
+    match win.win_title() {
+        Ok(title) => {
+            if title.to_lowercase().contains(query_lower) {
+                return Ok(true);
+            }
+        }
+        Err(e) => {
+            first_err = Some(format!("Failed to query window title: {e}"));
         }
     }
 
-    if let Ok(app_name) = win.win_app_name() {
-        if app_name.to_lowercase().contains(query_lower) {
-            return true;
+    match win.win_app_name() {
+        Ok(app_name) => {
+            if app_name.to_lowercase().contains(query_lower) {
+                return Ok(true);
+            }
+        }
+        Err(e) => {
+            if first_err.is_none() {
+                first_err = Some(format!("Failed to query window app_name: {e}"));
+            }
         }
     }
 
-    false
+    if let Some(err) = first_err {
+        Err(err)
+    } else {
+        Ok(false)
+    }
 }
 
 /// Compute the intersection of a window's bounds with the target monitor's physical canvas.
-/// Window coordinates from OS window servers (Win32 / macOS / Wayland) are in logical coordinates.
-/// Scales window relative position and dimensions by `scale_factor` to match the physical canvas.
+/// Scales window relative position and dimensions by `scale_factor` (`1.0` on physical spaces,
+/// display scale on logical spaces) using overflow-safe `i64` arithmetic.
 /// Returns (x, y, width, height) relative to the captured image canvas (after optional crop offset).
-#[allow(dead_code, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_window_mask_bounds(
     win_x: i32,
     win_y: i32,
@@ -106,15 +129,19 @@ pub fn resolve_window_mask_bounds(
     } else {
         1.0
     };
-    let rel_x = ((win_x - mon_x) as f64 * scale).round() as i32 - crop_offset_x as i32;
-    let rel_y = ((win_y - mon_y) as f64 * scale).round() as i32 - crop_offset_y as i32;
-    let scaled_w = (win_w as f64 * scale).round() as u32;
-    let scaled_h = (win_h as f64 * scale).round() as u32;
+    let delta_x = (win_x as i64) - (mon_x as i64);
+    let delta_y = (win_y as i64) - (mon_y as i64);
+    let rel_x = (delta_x as f64 * scale).round() as i64 - (crop_offset_x as i64);
+    let rel_y = (delta_y as f64 * scale).round() as i64 - (crop_offset_y as i64);
+    let scaled_w = (win_w as f64 * scale).round().max(0.0) as i64;
+    let scaled_h = (win_h as f64 * scale).round().max(0.0) as i64;
 
-    let x0 = rel_x.clamp(0, canvas_w as i32) as u32;
-    let y0 = rel_y.clamp(0, canvas_h as i32) as u32;
-    let x1 = (rel_x + scaled_w as i32).clamp(0, canvas_w as i32) as u32;
-    let y1 = (rel_y + scaled_h as i32).clamp(0, canvas_h as i32) as u32;
+    let cw = canvas_w as i64;
+    let ch = canvas_h as i64;
+    let x0 = rel_x.clamp(0, cw) as u32;
+    let y0 = rel_y.clamp(0, ch) as u32;
+    let x1 = rel_x.saturating_add(scaled_w).clamp(0, cw) as u32;
+    let y1 = rel_y.saturating_add(scaled_h).clamp(0, ch) as u32;
 
     if x0 < x1 && y0 < y1 {
         Some((x0, y0, x1 - x0, y1 - y0))
@@ -178,11 +205,10 @@ fn build_redactions_generic<W: RedactableWindow>(
                 mm.region.height as f64,
             ),
             CoordMode::Logical => {
-                let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-                    scale_factor as f64
-                } else {
-                    1.0
-                };
+                if !scale_factor.is_finite() || scale_factor <= 0.0 {
+                    return Err(CaptureError::InvalidScaleFactor(scale_factor));
+                }
+                let scale = scale_factor as f64;
                 (
                     (mm.region.x as f64 * scale).round(),
                     (mm.region.y as f64 * scale).round(),
@@ -231,11 +257,12 @@ fn build_redactions_generic<W: RedactableWindow>(
             Some(list) => list,
             None => {
                 if !allow_missing_window {
-                    return Err(CaptureError::MaskWindowNotFound(
-                        window_masks[0].query.clone(),
-                    ));
+                    return Err(CaptureError::MaskWindowResolutionFailed {
+                        query: window_masks[0].query.clone(),
+                        reason: "Window list is unavailable for privacy redaction".to_string(),
+                    });
                 } else {
-                    debug!("Window list is not available, skipping window masks");
+                    warn!("Window list is not available; skipping window privacy masks because allow_missing_mask is enabled");
                     return Ok(redactions);
                 }
             }
@@ -287,8 +314,23 @@ fn build_redactions_generic<W: RedactableWindow>(
             let mut matched_count = 0usize;
 
             for target_win in win_list {
-                if !window_matches_mask_query(target_win, parsed_id, &query_lower) {
-                    continue;
+                match window_matches_mask_query(target_win, parsed_id, &query_lower) {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(reason) => {
+                        if !allow_missing_window {
+                            return Err(CaptureError::MaskWindowResolutionFailed {
+                                query: wm.query.clone(),
+                                reason,
+                            });
+                        } else {
+                            warn!(
+                                "Skipping inaccessible window while matching mask '{}': {reason}",
+                                wm.query
+                            );
+                            continue;
+                        }
+                    }
                 }
                 matched_count += 1;
 

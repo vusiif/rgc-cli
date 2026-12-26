@@ -218,19 +218,33 @@ fn inspect_cached_element(
     screen_bounds: Option<(i32, i32, u32, u32)>,
 ) -> Option<Option<AccessibilityNode>> {
     let is_offscreen = element.is_cached_offscreen().unwrap_or(false);
+    if is_offscreen {
+        return None;
+    }
+
     let bounds = element.get_cached_bounding_rectangle().ok().and_then(|r| {
         rect_edges_to_bounds(r.get_left(), r.get_top(), r.get_right(), r.get_bottom())
     });
 
-    if should_prune_element(is_offscreen, bounds, screen_bounds) {
-        return None;
-    }
-
-    let (x, y, width, height) = bounds?;
     let role = element
         .get_cached_control_type()
         .map(map_control_type_to_role)
         .unwrap_or("Custom");
+
+    // Do not prune descendants of structural wrappers (e.g. Electron/WPF Pane/Group/Custom/Document)
+    // solely because the wrapper itself reports an empty (0,0,0,0) bounding rectangle.
+    let Some((x, y, width, height)) = bounds else {
+        return if matches!(role, "Pane" | "Group" | "Custom" | "Document" | "Window") {
+            Some(None)
+        } else {
+            None
+        };
+    };
+
+    if should_prune_element(false, Some((x, y, width, height)), screen_bounds) {
+        return None;
+    }
+
     let label = element.get_cached_name().ok().and_then(normalize_label);
     let enabled = element.is_cached_enabled().unwrap_or(true);
 
@@ -309,13 +323,37 @@ fn walk_window_tree(
     }
 }
 
-/// Collect visible, non-minimized top-level window HWNDs intersecting `screen_bounds`.
+/// Top-level window candidate with its bounds and higher-Z occluding window rects.
+struct WalkableWindow {
+    hwnd: u32,
+    occluders: Vec<(i32, i32, u32, u32)>,
+}
+
+/// Returns `true` if `rect` is completely contained within `occluder`.
+fn rect_fully_covered_by(rect: (i32, i32, u32, u32), occluder: (i32, i32, u32, u32)) -> bool {
+    let (rx, ry, rw, rh) = rect;
+    let (ox, oy, ow, oh) = occluder;
+    let rx0 = rx as i64;
+    let ry0 = ry as i64;
+    let rx1 = rx0 + rw as i64;
+    let ry1 = ry0 + rh as i64;
+    let ox0 = ox as i64;
+    let oy0 = oy as i64;
+    let ox1 = ox0 + ow as i64;
+    let oy1 = oy0 + oh as i64;
+    rx0 >= ox0 && ry0 >= oy0 && rx1 <= ox1 && ry1 <= oy1
+}
+
+/// Collect visible, non-minimized top-level window HWNDs intersecting `screen_bounds`,
+/// skipping excluded/redacted windows and windows fully occluded by higher-Z windows.
 fn collect_matching_window_hwnds(
     screen_bounds: Option<(i32, i32, u32, u32)>,
-) -> Result<Vec<u32>, String> {
+    excluded_queries: &[String],
+) -> Result<Vec<WalkableWindow>, String> {
     let windows =
         crate::capture::window::get_windows().map_err(|e| format!("get_windows failed: {e}"))?;
-    let mut hwnds = Vec::new();
+    let mut results = Vec::new();
+    let mut higher_z_rects: Vec<(i32, i32, u32, u32)> = Vec::new();
 
     for w in windows {
         let Ok(id) = w.id() else {
@@ -331,8 +369,9 @@ fn collect_matching_window_hwnds(
         }
         let x = w.x().unwrap_or(0);
         let y = w.y().unwrap_or(0);
+        let win_rect = (x, y, width, height);
         if let Some(clip) = screen_bounds {
-            if !rects_intersect((x, y, width, height), clip) {
+            if !rects_intersect(win_rect, clip) {
                 continue;
             }
         }
@@ -340,16 +379,43 @@ fn collect_matching_window_hwnds(
         if crate::capture::window::is_noise_window_title(&title) {
             continue;
         }
-        hwnds.push(id);
+        let app_name = if !excluded_queries.is_empty() {
+            w.app_name().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let is_excluded =
+            super::window_matches_any_exclusion(id, &title, &app_name, excluded_queries);
+
+        if !is_excluded {
+            let fully_occluded = higher_z_rects
+                .iter()
+                .any(|&occ| rect_fully_covered_by(win_rect, occ));
+            if !fully_occluded {
+                let occluders: Vec<(i32, i32, u32, u32)> = higher_z_rects
+                    .iter()
+                    .copied()
+                    .filter(|&occ| rects_intersect(win_rect, occ))
+                    .collect();
+                results.push(WalkableWindow {
+                    hwnd: id,
+                    occluders,
+                });
+            }
+        }
+
+        // Record this window's footprint as a higher-Z occluder for subsequent background windows.
+        higher_z_rects.push(win_rect);
     }
 
-    Ok(hwnds)
+    Ok(results)
 }
 
 /// Execute the UIA query on a dedicated worker thread with its own COM apartment.
 fn query_windows_uia_worker(
     screen_bounds: Option<(i32, i32, u32, u32)>,
     target_window_id: Option<u32>,
+    excluded_queries: &[String],
 ) -> Result<Vec<AccessibilityNode>, String> {
     let start = Instant::now();
     let automation = UIAutomation::new()
@@ -365,6 +431,18 @@ fn query_windows_uia_worker(
     let mut visited = 0usize;
 
     if let Some(hwnd_u32) = target_window_id {
+        if !excluded_queries.is_empty() {
+            if let Ok(windows) = crate::capture::window::get_windows() {
+                if let Some(win) = windows.iter().find(|w| w.id().ok() == Some(hwnd_u32)) {
+                    let title = win.title().unwrap_or_default();
+                    let app = win.app_name().unwrap_or_default();
+                    if super::window_matches_any_exclusion(hwnd_u32, &title, &app, excluded_queries)
+                    {
+                        return Ok(nodes);
+                    }
+                }
+            }
+        }
         let root = resolve_cached_root(&automation, hwnd_u32, &cache_request)
             .map_err(|e| format!("element_from_handle(0x{hwnd_u32:08X}) failed: {e}"))?;
         walk_window_tree(
@@ -379,29 +457,49 @@ fn query_windows_uia_worker(
         return Ok(nodes);
     }
 
-    let hwnds = collect_matching_window_hwnds(screen_bounds)?;
-    if hwnds.is_empty() {
+    let walkable = collect_matching_window_hwnds(screen_bounds, excluded_queries)?;
+    if walkable.is_empty() {
         return Ok(nodes);
     }
 
     let mut had_error = false;
-    for hwnd_u32 in hwnds {
+    for win in walkable {
         if nodes.len() >= MAX_NODES || visited >= MAX_VISITED || start.elapsed() >= WALK_BUDGET {
             break;
         }
-        match resolve_cached_root(&automation, hwnd_u32, &cache_request) {
-            Ok(root) => walk_window_tree(
-                root,
-                &walker,
-                &cache_request,
-                screen_bounds,
-                start,
-                &mut visited,
-                &mut nodes,
-            ),
+        let start_idx = nodes.len();
+        match resolve_cached_root(&automation, win.hwnd, &cache_request) {
+            Ok(root) => {
+                walk_window_tree(
+                    root,
+                    &walker,
+                    &cache_request,
+                    screen_bounds,
+                    start,
+                    &mut visited,
+                    &mut nodes,
+                );
+                // Filter out controls whose center point is occluded by a higher-Z foreground window.
+                if !win.occluders.is_empty() {
+                    let mut idx = start_idx;
+                    while idx < nodes.len() {
+                        let cx = nodes[idx].center_x();
+                        let cy = nodes[idx].center_y();
+                        if win
+                            .occluders
+                            .iter()
+                            .any(|&occ| super::point_in_rect(cx, cy, occ))
+                        {
+                            nodes.swap_remove(idx);
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                }
+            }
             Err(e) => {
                 had_error = true;
-                debug!("Skipping UIA root for HWND 0x{hwnd_u32:08X}: {e}");
+                debug!("Skipping UIA root for HWND 0x{:08X}: {e}", win.hwnd);
             }
         }
     }
@@ -422,6 +520,7 @@ fn query_windows_uia_worker(
 pub(super) fn query_windows_uia_nodes(
     screen_bounds: Option<(i32, i32, u32, u32)>,
     target_window_id: Option<u32>,
+    excluded_queries: &[String],
 ) -> Vec<AccessibilityNode> {
     let Some(guard) =
         InflightUiaGuard::try_acquire(&INFLIGHT_UIA_WORKERS, MAX_INFLIGHT_UIA_WORKERS)
@@ -433,12 +532,13 @@ pub(super) fn query_windows_uia_nodes(
     };
 
     let (tx, rx) = mpsc::sync_channel::<Result<Vec<AccessibilityNode>, String>>(1);
+    let owned_excluded: Vec<String> = excluded_queries.to_vec();
 
     let spawn_result = thread::Builder::new()
         .name("rgc-uia-query".to_string())
         .spawn(move || {
             let _guard = guard;
-            let result = query_windows_uia_worker(screen_bounds, target_window_id);
+            let result = query_windows_uia_worker(screen_bounds, target_window_id, &owned_excluded);
             let _ = tx.try_send(result);
         });
 

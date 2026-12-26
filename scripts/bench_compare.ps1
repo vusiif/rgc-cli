@@ -624,8 +624,9 @@ try {
                         }
                     }
                 }
-                if ($wgcLastDims -eq "n/a" -and $parsed.matchedWindow) {
-                    $wgcLastDims = ("{0}x{1}" -f $parsed.matchedWindow.width, $parsed.matchedWindow.height)
+                $mwProp = $parsed.PSObject.Properties["matchedWindow"]
+                if ($wgcLastDims -eq "n/a" -and $null -ne $mwProp -and $null -ne $mwProp.Value) {
+                    $wgcLastDims = ("{0}x{1}" -f $mwProp.Value.width, $mwProp.Value.height)
                 }
             }
 

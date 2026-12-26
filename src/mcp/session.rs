@@ -463,20 +463,22 @@ fn execute_capture_session_tool_inner(
         scale,
         max_dimension,
         som: som_flag,
+        som_threshold: 25,
+        som_max_elements: 50,
         manual_masks: if sanitize_in_wait {
             Vec::new()
         } else {
-            privacy_policy.mask_regions
+            privacy_policy.mask_regions.clone()
         },
         mask_windows: if sanitize_in_wait {
             Vec::new()
         } else {
-            privacy_policy.mask_windows
+            privacy_policy.mask_windows.clone()
         },
         exclude_windows: if sanitize_in_wait {
             Vec::new()
         } else {
-            privacy_policy.exclude_windows
+            privacy_policy.exclude_windows.clone()
         },
         allow_missing_mask: privacy_policy.allow_missing_mask,
         target_window_id: c.window_id,
@@ -495,25 +497,38 @@ fn execute_capture_session_tool_inner(
     let current_img = pipeline_res.image;
     let manager = get_session_manager();
 
-    if reset_flag {
-        manager.reset(&session_id);
-    }
+    let target_fingerprint = format!(
+        "{:?}:scale={:?}:max_dim={:?}:around_cursor={:?}:cursor={}:hl_cursor={}:som={}:masks={}:{}:{}",
+        target,
+        scale,
+        max_dimension,
+        around_cursor,
+        cursor_flag,
+        highlight_cursor_flag,
+        som_flag,
+        privacy_policy.mask_regions.len(),
+        privacy_policy.mask_windows.len(),
+        privacy_policy.exclude_windows.len()
+    );
 
-    let target_fingerprint = format!("{:?}:scale={:?}:max_dim={:?}", target, scale, max_dimension);
-
-    let prior_session = manager.get(&session_id).and_then(|rec| {
-        if !rec.target_fingerprint.is_empty() && rec.target_fingerprint != target_fingerprint {
-            log::debug!(
-                "Session '{}' target context changed from '{}' to '{}'. Resetting baseline.",
-                session_id,
-                rec.target_fingerprint,
-                target_fingerprint
-            );
-            None
-        } else {
-            Some(rec)
-        }
-    });
+    // Defer baseline reset until final commit so failed encoding/saving never destroys prior state.
+    let prior_session = if reset_flag {
+        None
+    } else {
+        manager.get(&session_id).and_then(|rec| {
+            if !rec.target_fingerprint.is_empty() && rec.target_fingerprint != target_fingerprint {
+                log::debug!(
+                    "Session '{}' target context changed from '{}' to '{}'. Resetting baseline.",
+                    session_id,
+                    rec.target_fingerprint,
+                    target_fingerprint
+                );
+                None
+            } else {
+                Some(rec)
+            }
+        })
+    };
 
     let (
         is_first_frame,

@@ -6,6 +6,70 @@ use crate::capture::crop::resolve_crop_region;
 use crate::capture::types::{CaptureError, CaptureMethod, CapturedScreen, MonitorInfo};
 use crate::cli::{CoordMode, Region};
 
+/// Normalize `xcap::Monitor` bounds into physical pixels.
+///
+/// On Windows, `xcap::Monitor` already reports physical pixels.
+/// On macOS (`CGDisplayBounds`) and Linux (`xcap` X11 RandR division by `scale_factor`),
+/// `Monitor::x/y/width/height` are reported in logical units while `Monitor::capture_image()`
+/// produces physical pixels (`logical * scale_factor`).
+#[cfg_attr(target_os = "windows", allow(unused_variables))]
+pub(crate) fn monitor_bounds_to_physical(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+) -> (i64, i64, u32, u32) {
+    #[cfg(target_os = "windows")]
+    {
+        (x as i64, y as i64, width, height)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor as f64
+        } else {
+            1.0
+        };
+        let phys_x = (x as f64 * scale).round() as i64;
+        let phys_y = (y as f64 * scale).round() as i64;
+        let phys_w = ((width as f64) * scale).round().clamp(1.0, u32::MAX as f64) as u32;
+        let phys_h = ((height as f64) * scale)
+            .round()
+            .clamp(1.0, u32::MAX as f64) as u32;
+        (phys_x, phys_y, phys_w, phys_h)
+    }
+}
+
+/// Normalize `xcap::Monitor` origin into the platform's [`crate::coords::ScreenCoordSpace`].
+///
+/// - Windows: already physical.
+/// - macOS: already logical (`ScreenCoordSpace::Logical`).
+/// - Linux: `xcap::Monitor::x/y` are logical while `Window::x/y` and X11 cursor are physical
+///   (`ScreenCoordSpace::Physical`), so scale monitor origin to physical pixels.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+pub(crate) fn monitor_origin_in_screen_space(x: i32, y: i32, scale_factor: f32) -> (i32, i32) {
+    #[cfg(target_os = "linux")]
+    {
+        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor as f64
+        } else {
+            1.0
+        };
+        let ox = (x as f64 * scale)
+            .round()
+            .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+        let oy = (y as f64 * scale)
+            .round()
+            .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+        (ox, oy)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (x, y)
+    }
+}
+
 /// Retrieve all connected monitors from the system.
 pub fn get_monitors() -> Result<Vec<Monitor>, CaptureError> {
     Monitor::all().map_err(CaptureError::ListMonitorsFailed)
@@ -79,8 +143,9 @@ pub fn capture_screen_with_details(
 
     let target_monitor = &monitors[target_idx];
     let scale_factor = target_monitor.scale_factor().unwrap_or(1.0);
-    let mon_x = target_monitor.x().unwrap_or(0);
-    let mon_y = target_monitor.y().unwrap_or(0);
+    let raw_mon_x = target_monitor.x().unwrap_or(0);
+    let raw_mon_y = target_monitor.y().unwrap_or(0);
+    let (mon_x, mon_y) = monitor_origin_in_screen_space(raw_mon_x, raw_mon_y, scale_factor);
 
     debug!(
         "Selected monitor #{}: name={:?}, primary={:?}, scale_factor={}, origin=({}, {})",
@@ -92,21 +157,23 @@ pub fn capture_screen_with_details(
         mon_y
     );
 
-    // Fast pre-validation: validate crop region against reported monitor bounds before taking full screenshot
-    // to avoid unnecessary GPU/desktop capture and 30-50MB frame buffer allocation if out of bounds.
+    // Fast pre-validation: validate crop region against physical monitor bounds before taking
+    // full screenshot to avoid unnecessary GPU/desktop capture and 30-50MB frame allocation.
     let resolved_crop = if let Some(reg) = region {
-        let width = target_monitor
+        let raw_w = target_monitor
             .width()
             .map_err(CaptureError::MonitorPropertyFailed)?;
-        let height = target_monitor
+        let raw_h = target_monitor
             .height()
             .map_err(CaptureError::MonitorPropertyFailed)?;
+        let (_, _, phys_w, phys_h) =
+            monitor_bounds_to_physical(raw_mon_x, raw_mon_y, raw_w, raw_h, scale_factor);
         Some(resolve_crop_region(
             reg,
             coords,
             scale_factor,
-            width,
-            height,
+            phys_w,
+            phys_h,
         )?)
     } else {
         None

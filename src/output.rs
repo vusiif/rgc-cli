@@ -226,10 +226,7 @@ pub fn copy_to_clipboard(image: &DynamicImage) -> Result<(), OutputError> {
     let cow = borrow_or_convert_rgba8(image);
     let width = cow.width() as usize;
     let height = cow.height() as usize;
-    let bytes: std::borrow::Cow<[u8]> = match &cow {
-        std::borrow::Cow::Borrowed(rgba) => std::borrow::Cow::Borrowed(rgba.as_raw().as_slice()),
-        std::borrow::Cow::Owned(rgba) => std::borrow::Cow::Owned(rgba.clone().into_raw()),
-    };
+    let bytes = std::borrow::Cow::Borrowed(cow.as_raw().as_slice());
 
     let mut clipboard =
         arboard::Clipboard::new().map_err(|e| OutputError::ClipboardFailed(e.to_string()))?;
@@ -533,7 +530,31 @@ pub fn commit_temp_file_with_policy(
         }
     }
 
+    // Guard against symlink following if rename falls back to copy across filesystems.
+    if let Ok(meta) = fs::symlink_metadata(dest_path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "Refusing to overwrite symbolic link '{}'",
+                    dest_path.display()
+                ),
+            ));
+        }
+    }
+
     fs::rename(temp_path, dest_path).or_else(|_| {
+        if let Ok(meta) = fs::symlink_metadata(dest_path) {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Refusing to copy over symbolic link '{}'",
+                        dest_path.display()
+                    ),
+                ));
+            }
+        }
         fs::copy(temp_path, dest_path).map(|_| {
             let _ = fs::remove_file(temp_path);
         })
@@ -570,6 +591,21 @@ pub fn save_image_with_policy(
     allow_overwrite: bool,
 ) -> Result<PathBuf, OutputError> {
     let is_explicit_file = matches!(destination, OutputDestination::File(_));
+    // Enforce configured security.allowed_output_dirs / RGC_ALLOWED_OUTPUT_DIRS before creating
+    // directories or reserving files on disk.
+    match destination {
+        OutputDestination::File(p) | OutputDestination::Directory(p) => {
+            crate::mcp::validation::enforce_allowed_output_path(p)
+                .map_err(OutputError::InvalidPath)?;
+        }
+        OutputDestination::Auto => {
+            if let Ok(cwd) = std::env::current_dir() {
+                crate::mcp::validation::enforce_allowed_output_path(&cwd)
+                    .map_err(OutputError::InvalidPath)?;
+            }
+        }
+        OutputDestination::Stdout => {}
+    }
     let file_path = resolve_output_path(destination, format)?;
 
     if !allow_overwrite && is_explicit_file && fs::symlink_metadata(&file_path).is_ok() {
@@ -668,6 +704,23 @@ pub fn save_image_with_options(
 pub fn open_file_in_viewer(path: &Path) -> Result<(), OutputError> {
     use std::process::Command;
 
+    let ext_ok = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif"
+            )
+        })
+        .unwrap_or(false);
+    if !ext_ok {
+        return Err(OutputError::OpenViewerFailed(format!(
+            "Refusing to open non-image file '{}' with system viewer",
+            path.display()
+        )));
+    }
+
     let target_path = if path.is_relative() {
         std::env::current_dir()
             .map(|cwd| cwd.join(path))
@@ -676,13 +729,16 @@ pub fn open_file_in_viewer(path: &Path) -> Result<(), OutputError> {
         path.to_path_buf()
     };
 
-    let target_str = target_path.to_string_lossy();
-    debug!("Opening image viewer for file: {}", target_str);
+    debug!("Opening image viewer for file: {}", target_path.display());
 
     #[cfg(target_os = "windows")]
     {
-        Command::new("explorer")
-            .arg(&*target_str)
+        let explorer_exe = std::env::var_os("SystemRoot")
+            .map(|sr| PathBuf::from(sr).join("explorer.exe"))
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| PathBuf::from("explorer.exe"));
+        Command::new(explorer_exe)
+            .arg(&target_path)
             .spawn()
             .map_err(|e| OutputError::OpenViewerFailed(e.to_string()))?;
     }
@@ -690,7 +746,8 @@ pub fn open_file_in_viewer(path: &Path) -> Result<(), OutputError> {
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
-            .arg(&*target_str)
+            .arg("--")
+            .arg(&target_path)
             .spawn()
             .map_err(|e| OutputError::OpenViewerFailed(e.to_string()))?;
     }
@@ -698,12 +755,87 @@ pub fn open_file_in_viewer(path: &Path) -> Result<(), OutputError> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         Command::new("xdg-open")
-            .arg(&*target_str)
+            .arg(&target_path)
             .spawn()
             .map_err(|e| OutputError::OpenViewerFailed(e.to_string()))?;
     }
 
     Ok(())
+}
+
+/// Shared bounded buffered file writer for streaming recordings (CLI and MCP).
+///
+/// Tracks the first write/flush error in an optional shared latch so encoders that flush inside
+/// `Drop` (such as `image::codecs::gif::GifEncoder`) cannot silently swallow `ENOSPC` or
+/// `max_bytes` limit errors.
+pub struct BoundedFileWriter {
+    inner: std::io::BufWriter<fs::File>,
+    pos: u64,
+    max_bytes: u64,
+    last_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl BoundedFileWriter {
+    pub fn new(file: fs::File, max_bytes: u64) -> Self {
+        Self {
+            inner: std::io::BufWriter::with_capacity(128 * 1024, file),
+            pos: 0,
+            max_bytes,
+            last_error: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    /// Return a clone of the error latch so callers can verify post-`Drop` flush errors.
+    pub fn error_handle(&self) -> std::sync::Arc<std::sync::Mutex<Option<String>>> {
+        std::sync::Arc::clone(&self.last_error)
+    }
+
+    fn record_error(&self, msg: String) {
+        let mut guard = self.last_error.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.is_none() {
+            *guard = Some(msg);
+        }
+    }
+}
+
+impl std::io::Write for BoundedFileWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next_pos = self.pos.saturating_add(buf.len() as u64);
+        if next_pos > self.max_bytes {
+            let msg = format!(
+                "Recording size exceeded maximum allowed limit ({} MB)",
+                self.max_bytes / (1024 * 1024)
+            );
+            self.record_error(msg.clone());
+            return Err(std::io::Error::other(msg));
+        }
+        match self.inner.write(buf) {
+            Ok(written) => {
+                self.pos = self.pos.saturating_add(written as u64);
+                Ok(written)
+            }
+            Err(e) => {
+                self.record_error(e.to_string());
+                Err(e)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Err(e) = self.inner.flush() {
+            self.record_error(e.to_string());
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+impl std::io::Seek for BoundedFileWriter {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        let new_pos = self.inner.seek(pos)?;
+        self.pos = new_pos;
+        Ok(new_pos)
+    }
 }
 
 /// A streaming GIF encoder that encodes and flushes frames incrementally to an underlying writer.
@@ -713,16 +845,33 @@ pub struct GifStreamEncoder<W: std::io::Write> {
     delay: image::Delay,
     frame_count: u32,
     dimensions: Option<(u32, u32)>,
+    writer_error: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
 }
 
 impl<W: std::io::Write> GifStreamEncoder<W> {
     /// Create a new streaming GIF encoder wrapping an arbitrary `std::io::Write` destination.
     pub fn new(writer: W, fps: u32) -> Result<Self, OutputError> {
+        Self::new_with_error_handle(writer, fps, None)
+    }
+
+    /// Create a new streaming GIF encoder with an optional shared writer error latch so `finish()`
+    /// can detect and propagate flush/limit errors that occur inside `GifEncoder::drop`.
+    pub fn new_with_error_handle(
+        writer: W,
+        fps: u32,
+        writer_error: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
+    ) -> Result<Self, OutputError> {
         use image::codecs::gif::{GifEncoder, Repeat};
         use image::Delay;
 
-        let mut encoder = GifEncoder::new(writer);
-        let _ = encoder.set_repeat(Repeat::Infinite);
+        // NeuQuant speed 10 delivers ~5-10x faster real-time screen recording with negligible quality loss.
+        let mut encoder = GifEncoder::new_with_speed(writer, 10);
+        encoder
+            .set_repeat(Repeat::Infinite)
+            .map_err(|e| OutputError::SaveFailed {
+                path: PathBuf::from("stream.gif"),
+                source: e,
+            })?;
 
         let delay_ms = (1000 / fps.clamp(1, 30)).max(10);
         let delay = Delay::from_numer_denom_ms(delay_ms, 1);
@@ -732,6 +881,7 @@ impl<W: std::io::Write> GifStreamEncoder<W> {
             delay,
             frame_count: 0,
             dimensions: None,
+            writer_error,
         })
     }
 
@@ -782,9 +932,19 @@ impl<W: std::io::Write> GifStreamEncoder<W> {
     }
 
     /// Finalize the GIF stream immediately by dropping the inner encoder (writing the GIF trailer
-    /// and flushing owned writers before callers inspect output metadata).
+    /// and flushing owned writers before callers inspect output metadata), then propagating any
+    /// write/flush error latched by the underlying writer.
     pub fn finish(&mut self) -> Result<(), OutputError> {
-        let _ = self.encoder.take();
+        drop(self.encoder.take());
+        if let Some(ref err_handle) = self.writer_error {
+            let guard = err_handle.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(ref msg) = *guard {
+                return Err(OutputError::SaveFailed {
+                    path: PathBuf::from("stream.gif"),
+                    source: image::ImageError::IoError(std::io::Error::other(msg.clone())),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -948,36 +1108,40 @@ impl<W: std::io::Write + std::io::Seek> WebpStreamEncoder<W> {
 
     fn flush_pending_frame(&mut self) -> Result<(), OutputError> {
         if let Some(pending) = self.pending_frame.take() {
-            let payload_size = 16 + pending.subchunks.len();
-            let mut anmf = Vec::with_capacity(8 + payload_size + 1);
-            anmf.extend_from_slice(b"ANMF");
-            anmf.extend_from_slice(&(payload_size as u32).to_le_bytes());
+            let payload_size = 16usize
+                .checked_add(pending.subchunks.len())
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    OutputError::StdoutIoFailed(std::io::Error::other(
+                        "WebP ANMF chunk exceeds 4 GiB RIFF limit",
+                    ))
+                })?;
 
-            // Frame X (3 bytes, 24-bit little endian, X / 2) -> 0
-            anmf.extend_from_slice(&[0, 0, 0]);
-            // Frame Y (3 bytes, 24-bit little endian, Y / 2) -> 0
-            anmf.extend_from_slice(&[0, 0, 0]);
-
-            // Frame Width - 1, Height - 1, and Duration in ms (each uint24 LE)
-            push_u24_le(&mut anmf, pending.w.saturating_sub(1));
-            push_u24_le(&mut anmf, pending.h.saturating_sub(1));
-            push_u24_le(&mut anmf, pending.duration_ms.min(0x00FF_FFFF));
-
-            // Flags (1 byte): bit 1 = Blending (1 = Overwrite / Do not blend), bit 0 = Disposal (0 = Do not dispose)
-            anmf.push(0x02);
-
-            // Append subchunks payload
-            anmf.extend_from_slice(&pending.subchunks);
-
-            // RIFF 2-byte alignment padding
-            if payload_size % 2 != 0 {
-                anmf.push(0);
-            }
+            // Write the 24-byte ANMF header directly without copying `pending.subchunks`.
+            let mut header = Vec::with_capacity(24);
+            header.extend_from_slice(b"ANMF");
+            header.extend_from_slice(&payload_size.to_le_bytes());
+            header.extend_from_slice(&[0, 0, 0]); // Frame X
+            header.extend_from_slice(&[0, 0, 0]); // Frame Y
+            push_u24_le(&mut header, pending.w.saturating_sub(1));
+            push_u24_le(&mut header, pending.h.saturating_sub(1));
+            push_u24_le(&mut header, pending.duration_ms.min(0x00FF_FFFF));
+            header.push(0x02); // Blending = Overwrite, Disposal = None
 
             self.writer
-                .write_all(&anmf)
+                .write_all(&header)
                 .map_err(OutputError::StdoutIoFailed)?;
-            self.total_bytes += anmf.len() as u64;
+            self.writer
+                .write_all(&pending.subchunks)
+                .map_err(OutputError::StdoutIoFailed)?;
+            let mut written = (header.len() + pending.subchunks.len()) as u64;
+            if payload_size % 2 != 0 {
+                self.writer
+                    .write_all(&[0])
+                    .map_err(OutputError::StdoutIoFailed)?;
+                written += 1;
+            }
+            self.total_bytes = self.total_bytes.saturating_add(written);
         }
         Ok(())
     }
@@ -986,6 +1150,15 @@ impl<W: std::io::Write + std::io::Seek> WebpStreamEncoder<W> {
     /// Incorporates inter-frame temporal compaction: consecutive identical frames accumulate
     /// duration into the pending ANMF chunk without re-running expensive lossless compression.
     pub fn encode_frame(&mut self, rgba: &image::RgbaImage) -> Result<(), OutputError> {
+        if self.finished {
+            return Err(OutputError::SaveFailed {
+                path: PathBuf::from("stream.webp"),
+                source: image::ImageError::IoError(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "WebP stream encoder already finished",
+                )),
+            });
+        }
         let (w, h) = (rgba.width(), rgba.height());
         if w == 0 || h == 0 {
             return Err(OutputError::InvalidPath(
@@ -1066,7 +1239,11 @@ impl<W: std::io::Write + std::io::Seek> WebpStreamEncoder<W> {
         }
         self.flush_pending_frame()?;
 
-        let riff_size = (self.total_bytes.saturating_sub(8)) as u32;
+        let riff_size = u32::try_from(self.total_bytes.saturating_sub(8)).map_err(|_| {
+            OutputError::StdoutIoFailed(std::io::Error::other(
+                "WebP animation exceeds 4 GiB RIFF container limit",
+            ))
+        })?;
         self.writer
             .seek(std::io::SeekFrom::Start(4))
             .map_err(OutputError::StdoutIoFailed)?;
@@ -1119,6 +1296,7 @@ impl<W: std::io::Write + std::io::Seek> RecordingStreamEncoder<W> {
         }
     }
 
+    /// Encode an owned RGBA frame without cloning the frame buffer for GIF streaming.
     pub fn encode_frame_owned(&mut self, rgba: image::RgbaImage) -> Result<(), OutputError> {
         match self {
             RecordingStreamEncoder::Gif(s) => s.encode_frame_owned(rgba),

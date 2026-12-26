@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::VecDeque;
 
 use image::{DynamicImage, Rgba};
@@ -45,31 +47,50 @@ pub fn detect_ui_elements_from_rgba(
     let raw_bytes = rgba.as_raw();
     let stride = w * 4;
 
-    let fill_lum_row = |row: u32, buf: &mut [u8]| {
+    let fill_lum_row = |row: u32, buf: &mut [u8], alpha_buf: &mut [u8]| {
         let offset = (row as usize) * stride;
         let slice = &raw_bytes[offset..offset + stride];
-        for (chunk, out_val) in slice.chunks_exact(4).zip(buf.iter_mut()).take(w) {
+        for ((chunk, out_val), out_a) in slice
+            .chunks_exact(4)
+            .zip(buf.iter_mut())
+            .zip(alpha_buf.iter_mut())
+            .take(w)
+        {
             let r = chunk[0] as u32;
             let g = chunk[1] as u32;
             let b = chunk[2] as u32;
             *out_val = ((r * 299 + g * 587 + b * 114) / 1000) as u8;
+            *out_a = chunk[3];
         }
     };
 
     let mut prev_lum = vec![0u8; w];
     let mut curr_lum = vec![0u8; w];
     let mut next_lum = vec![0u8; w];
+    let mut prev_alpha = vec![0u8; w];
+    let mut curr_alpha = vec![0u8; w];
+    let mut next_alpha = vec![0u8; w];
 
-    fill_lum_row(0, &mut prev_lum);
-    fill_lum_row(1, &mut curr_lum);
+    fill_lum_row(0, &mut prev_lum, &mut prev_alpha);
+    fill_lum_row(1, &mut curr_lum, &mut curr_alpha);
 
     for y in 1..height.saturating_sub(1) {
-        fill_lum_row(y + 1, &mut next_lum);
+        fill_lum_row(y + 1, &mut next_lum, &mut next_alpha);
         let by = y / block_size;
         let by_stride = (by * grid_w) as usize;
 
         for x in 1..width.saturating_sub(1) {
             let xi = x as usize;
+            // Skip transparent/redacted pixels and their 4-neighbor borders so transparent
+            // privacy masks do not generate synthetic UI element boundaries.
+            if curr_alpha[xi] == 0
+                || curr_alpha[xi - 1] == 0
+                || curr_alpha[xi + 1] == 0
+                || prev_alpha[xi] == 0
+                || next_alpha[xi] == 0
+            {
+                continue;
+            }
             let dx = (curr_lum[xi + 1] as i32 - curr_lum[xi - 1] as i32).unsigned_abs();
             let dy = (next_lum[xi] as i32 - prev_lum[xi] as i32).unsigned_abs();
 
@@ -82,6 +103,8 @@ pub fn detect_ui_elements_from_rgba(
 
         std::mem::swap(&mut prev_lum, &mut curr_lum);
         std::mem::swap(&mut curr_lum, &mut next_lum);
+        std::mem::swap(&mut prev_alpha, &mut curr_alpha);
+        std::mem::swap(&mut curr_alpha, &mut next_alpha);
     }
 
     // Step 2: Binary block mask with morphological dilation (connects borders with internal button text/icons)
@@ -105,7 +128,8 @@ pub fn detect_ui_elements_from_rgba(
 
     // Step 3: Connected Component Labeling on block grid (BFS)
     let mut visited = vec![false; (grid_w * grid_h) as usize];
-    let mut raw_boxes = Vec::new();
+    let mut raw_boxes: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut queue = VecDeque::new();
 
     for start_by in 0..grid_h {
         for start_bx in 0..grid_w {
@@ -118,14 +142,12 @@ pub fn detect_ui_elements_from_rgba(
             let mut max_bx = start_bx;
             let mut min_by = start_by;
             let mut max_by = start_by;
-            let mut block_count = 0usize;
 
-            let mut queue = VecDeque::new();
+            queue.clear();
             queue.push_back((start_bx, start_by));
             visited[start_idx] = true;
 
             while let Some((cx, cy)) = queue.pop_front() {
-                block_count += 1;
                 min_bx = min_bx.min(cx);
                 max_bx = max_bx.max(cx);
                 min_by = min_by.min(cy);
@@ -170,57 +192,66 @@ pub fn detect_ui_elements_from_rgba(
                 continue;
             }
 
-            raw_boxes.push((px_x, px_y, px_w, px_h, block_count));
+            raw_boxes.push((px_x, px_y, px_w, px_h));
         }
     }
 
     // Step 4: Non-Maximum Suppression (NMS) & duplicate suppression
-    let mut filtered_boxes = Vec::new();
-    // Sort by area descending
-    raw_boxes.sort_by_key(|b| std::cmp::Reverse(b.2 * b.3));
+    let mut filtered_boxes: Vec<(u32, u32, u32, u32)> = Vec::new();
+    // Sort by area descending (u64 avoids overflow on 4K/panorama canvases)
+    raw_boxes.sort_by_key(|b| std::cmp::Reverse((b.2 as u64) * (b.3 as u64)));
 
-    for &(x1, y1, w1, h1, _) in &raw_boxes {
+    for &(x1, y1, w1, h1) in &raw_boxes {
         let mut keep = true;
-        for &(x2, y2, w2, h2, _) in &filtered_boxes {
+        let area1 = (w1 as u64) * (h1 as u64);
+        for &(x2, y2, w2, h2) in &filtered_boxes {
             let ix0 = x1.max(x2);
             let iy0 = y1.max(y2);
-            let ix1 = (x1 + w1).min(x2 + w2);
-            let iy1 = (y1 + h1).min(y2 + h2);
+            let ix1 = x1.saturating_add(w1).min(x2.saturating_add(w2));
+            let iy1 = y1.saturating_add(h1).min(y2.saturating_add(h2));
 
             if ix1 > ix0 && iy1 > iy0 {
-                let inter_area = (ix1 - ix0) * (iy1 - iy0);
-                let union_area = (w1 * h1) + (w2 * h2) - inter_area;
-                let iou = inter_area as f32 / union_area as f32;
-
-                if iou > 0.65 {
+                let inter_area = ((ix1 - ix0) as u64) * ((iy1 - iy0) as u64);
+                let union_area = area1 + ((w2 as u64) * (h2 as u64)) - inter_area;
+                if union_area > 0 && (inter_area as f64 / union_area as f64) > 0.65 {
                     keep = false;
                     break;
                 }
             }
         }
         if keep {
-            filtered_boxes.push((x1, y1, w1, h1, 0));
+            filtered_boxes.push((x1, y1, w1, h1));
         }
     }
 
-    // Step 5: Natural reading order sorting (top-to-bottom in row bands, then left-to-right)
-    filtered_boxes.sort_by(|a, b| {
-        let band_threshold = 24u32;
-        let y_diff = (a.1 as i32 - b.1 as i32).unsigned_abs();
-        if y_diff <= band_threshold {
-            a.0.cmp(&b.0)
-        } else {
-            a.1.cmp(&b.1)
-        }
-    });
+    // Step 5: Natural reading order sorting (strict total order: sort by y ascending,
+    // then partition into consecutive 24px row bands and sort each band by x ascending).
+    sort_boxes_reading_order(&mut filtered_boxes);
 
     // Step 6: Construct UiElement list with 1-based IDs capped at max_elements
     let mut elements = Vec::with_capacity(filtered_boxes.len().min(max_elements));
-    for (idx, &(x, y, w, h, _)) in filtered_boxes.iter().take(max_elements).enumerate() {
+    for (idx, &(x, y, w, h)) in filtered_boxes.iter().take(max_elements).enumerate() {
         elements.push(UiElement::new((idx + 1) as u32, x, y, w, h));
     }
 
     elements
+}
+
+/// Sort bounding boxes `(x, y, w, h)` in natural reading order without violating strict weak ordering.
+fn sort_boxes_reading_order(boxes: &mut [(u32, u32, u32, u32)]) {
+    const BAND_THRESHOLD: u32 = 24;
+    boxes.sort_by_key(|&(x, y, _, _)| (y, x));
+    let mut band_start = 0usize;
+    while band_start < boxes.len() {
+        let anchor_y = boxes[band_start].1;
+        let mut band_end = band_start + 1;
+        while band_end < boxes.len() && boxes[band_end].1.saturating_sub(anchor_y) <= BAND_THRESHOLD
+        {
+            band_end += 1;
+        }
+        boxes[band_start..band_end].sort_by_key(|&(x, y, _, _)| (x, y));
+        band_start = band_end;
+    }
 }
 
 /// Detect interactive UI elements (buttons, inputs, cards) using edge gradient analysis
@@ -241,13 +272,10 @@ pub fn draw_som_overlay_in_place(rgba: &mut image::RgbaImage, elements: &[UiElem
     }
 
     let img_w = rgba.width();
-    let img_h = rgba.height();
 
     for elem in elements {
         let color = PALETTE[((elem.id.saturating_sub(1)) as usize) % PALETTE.len()];
-        let x0 = elem.x.min(img_w);
-        let y0 = elem.y.min(img_h);
-        crate::transform::draw_rect_border_in_place(
+        let Some((x0, y0)) = crate::transform::draw_rect_border_in_place(
             rgba,
             elem.x,
             elem.y,
@@ -255,15 +283,19 @@ pub fn draw_som_overlay_in_place(rgba: &mut image::RgbaImage, elements: &[UiElem
             elem.height,
             2,
             color,
-        );
+        ) else {
+            continue;
+        };
 
         // Draw numbered badge at top-left of the box
         let badge_text = format!("{}", elem.id);
+        let badge_w = (badge_text.chars().count() as u32) * 4 + 1;
+        let label_x = x0.min(img_w.saturating_sub(badge_w));
         let label_y = if y0 >= 8 { y0.saturating_sub(8) } else { y0 };
         let label_fg = Rgba([0, 0, 0, 255]); // Black text
         let label_bg = color; // Matching vivid badge background
 
-        crate::transform::draw_label_3x5(rgba, x0, label_y, &badge_text, label_fg, label_bg);
+        crate::transform::draw_label_3x5(rgba, label_x, label_y, &badge_text, label_fg, label_bg);
     }
 }
 
@@ -322,6 +354,33 @@ mod tests {
     fn test_detect_ui_elements_tiny_canvas() {
         let tiny = DynamicImage::ImageRgba8(RgbaImage::new(10, 10));
         let elements = detect_ui_elements(&tiny, 25, 10);
+        assert!(elements.is_empty());
+    }
+
+    #[test]
+    fn test_reading_order_sort_handles_staggered_masonry_without_panic() {
+        // Previously triggered Rust 1.81+ driftsort panic due to non-transitive comparator
+        // (A=(100,0), B=(50,20), C=(0,40) formed a cycle).
+        let mut boxes: Vec<(u32, u32, u32, u32)> =
+            (0..40).map(|i| (400 - i * 9, i * 15, 40, 20)).collect();
+        boxes.push((100, 0, 40, 20));
+        boxes.push((50, 20, 40, 20));
+        boxes.push((0, 40, 40, 20));
+
+        sort_boxes_reading_order(&mut boxes);
+        assert_eq!(boxes.len(), 43);
+    }
+
+    #[test]
+    fn test_detect_ui_elements_ignores_transparent_redactions() {
+        let mut img = RgbaImage::from_pixel(200, 150, Rgba([240, 240, 240, 255]));
+        // Punch a transparent hole (simulating MaskEffect::Transparent)
+        for y in 40..90 {
+            for x in 40..140 {
+                img.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+            }
+        }
+        let elements = detect_ui_elements_from_rgba(&img, 25, 10);
         assert!(elements.is_empty());
     }
 }

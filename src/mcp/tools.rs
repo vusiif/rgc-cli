@@ -910,10 +910,22 @@ fn execute_find_template_tool_inner(
             match capture_and_search() {
                 Ok(m) if !m.is_empty() || start_time.elapsed() >= timeout => break m,
                 Ok(_) => {}
-                Err(e) if start_time.elapsed() >= timeout => return Err(render_err(e)),
-                Err(_) => {}
+                // Only retry transient WindowNotFound / CaptureTimeout errors; propagate fatal
+                // configuration/selector/privacy errors immediately.
+                Err(FindTemplateErr::Capture(
+                    prefix,
+                    e @ (capture::CaptureError::WindowNotFound(_)
+                    | capture::CaptureError::CaptureTimeout { .. }),
+                )) if start_time.elapsed() < timeout => {
+                    let _ = (prefix, e);
+                }
+                Err(e) => return Err(render_err(e)),
             }
-            std::thread::sleep(poll_interval);
+            let remaining = timeout.saturating_sub(start_time.elapsed());
+            if remaining.is_zero() {
+                break Vec::new();
+            }
+            std::thread::sleep(poll_interval.min(remaining));
         }
     } else {
         capture_and_search().map_err(render_err)?

@@ -61,12 +61,14 @@ impl AccessibilityNode {
 
     /// Center X coordinate in screen desktop space.
     pub fn center_x(&self) -> i32 {
-        self.screen_x + (self.width as i32) / 2
+        ((self.screen_x as i64) + (self.width as i64) / 2).clamp(i32::MIN as i64, i32::MAX as i64)
+            as i32
     }
 
     /// Center Y coordinate in screen desktop space.
     pub fn center_y(&self) -> i32 {
-        self.screen_y + (self.height as i32) / 2
+        ((self.screen_y as i64) + (self.height as i64) / 2).clamp(i32::MIN as i64, i32::MAX as i64)
+            as i32
     }
 
     /// Bounding rectangle tuple (x, y, width, height).
@@ -110,10 +112,10 @@ pub fn calculate_rect_iou(r1: (i32, i32, u32, u32), r2: (i32, i32, u32, u32)) ->
         return 0.0;
     }
 
-    let left = x1.max(x2);
-    let top = y1.max(y2);
-    let right = (x1 + w1 as i32).min(x2 + w2 as i32);
-    let bottom = (y1 + h1 as i32).min(y2 + h2 as i32);
+    let left = (x1 as i64).max(x2 as i64);
+    let top = (y1 as i64).max(y2 as i64);
+    let right = ((x1 as i64) + (w1 as i64)).min((x2 as i64) + (w2 as i64));
+    let bottom = ((y1 as i64) + (h1 as i64)).min((y2 as i64) + (h2 as i64));
 
     if right <= left || bottom <= top {
         return 0.0;
@@ -134,7 +136,11 @@ pub fn calculate_rect_iou(r1: (i32, i32, u32, u32), r2: (i32, i32, u32, u32)) ->
 /// Check if a 2D point is contained within a rectangle.
 pub fn point_in_rect(px: i32, py: i32, rect: (i32, i32, u32, u32)) -> bool {
     let (rx, ry, rw, rh) = rect;
-    px >= rx && px < (rx + rw as i32) && py >= ry && py < (ry + rh as i32)
+    let px64 = px as i64;
+    let py64 = py as i64;
+    let rx64 = rx as i64;
+    let ry64 = ry as i64;
+    px64 >= rx64 && px64 < (rx64 + rw as i64) && py64 >= ry64 && py64 < (ry64 + rh as i64)
 }
 
 /// Calculate what percentage of `inner` is covered by `outer`.
@@ -146,10 +152,10 @@ pub fn containment_ratio(inner: (i32, i32, u32, u32), outer: (i32, i32, u32, u32
         return 0.0;
     }
 
-    let left = ix.max(ox);
-    let top = iy.max(oy);
-    let right = (ix + iw as i32).min(ox + ow as i32);
-    let bottom = (iy + ih as i32).min(oy + oh as i32);
+    let left = (ix as i64).max(ox as i64);
+    let top = (iy as i64).max(oy as i64);
+    let right = ((ix as i64) + (iw as i64)).min((ox as i64) + (ow as i64));
+    let bottom = ((iy as i64) + (ih as i64)).min((oy as i64) + (oh as i64));
 
     if right <= left || bottom <= top {
         return 0.0;
@@ -197,15 +203,29 @@ pub fn filter_redacted_a11y_nodes(
         return nodes;
     }
 
+    // Use outward rounding (floor for top-left, ceil for bottom-right) when mapping canvas
+    // redactions back to screen coordinates so fractional scales never shrink a privacy mask.
+    let scale = transform.screen_coord_scale();
     let screen_redactions: Vec<(i32, i32, u32, u32)> = redactions
         .iter()
         .filter_map(|&(rx, ry, rw, rh, _)| {
             if rw == 0 || rh == 0 {
                 return None;
             }
-            let (sx0, sy0) = transform.canvas_to_screen(rx as i32, ry as i32);
-            let (sx1, sy1) = transform
-                .canvas_to_screen(rx.saturating_add(rw) as i32, ry.saturating_add(rh) as i32);
+            let phys_x0 = (rx as f64) + (transform.crop_offset.0 as f64);
+            let phys_y0 = (ry as f64) + (transform.crop_offset.1 as f64);
+            let phys_x1 = (rx.saturating_add(rw) as f64) + (transform.crop_offset.0 as f64);
+            let phys_y1 = (ry.saturating_add(rh) as f64) + (transform.crop_offset.1 as f64);
+
+            let sx0 = ((transform.screen_origin.0 as f64) + (phys_x0 / scale).floor())
+                .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+            let sy0 = ((transform.screen_origin.1 as f64) + (phys_y0 / scale).floor())
+                .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+            let sx1 = ((transform.screen_origin.0 as f64) + (phys_x1 / scale).ceil())
+                .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+            let sy1 = ((transform.screen_origin.1 as f64) + (phys_y1 / scale).ceil())
+                .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+
             let left = sx0.min(sx1);
             let top = sy0.min(sy1);
             let w = (sx1 as i64 - sx0 as i64)
@@ -276,11 +296,17 @@ pub fn fuse_accessibility_and_vision(
         };
 
         let (screen_tl_x, screen_tl_y) = transform.image_to_screen(elem.x, elem.y);
-        let (screen_br_x, screen_br_y) =
-            transform.image_to_screen(elem.x + elem.width, elem.y + elem.height);
+        let (screen_br_x, screen_br_y) = transform.image_to_screen(
+            elem.x.saturating_add(elem.width),
+            elem.y.saturating_add(elem.height),
+        );
 
-        let elem_screen_w = (screen_br_x - screen_tl_x).unsigned_abs();
-        let elem_screen_h = (screen_br_y - screen_tl_y).unsigned_abs();
+        let elem_screen_w = ((screen_br_x as i64) - (screen_tl_x as i64))
+            .unsigned_abs()
+            .min(u32::MAX as u64) as u32;
+        let elem_screen_h = ((screen_br_y as i64) - (screen_tl_y as i64))
+            .unsigned_abs()
+            .min(u32::MAX as u64) as u32;
         let elem_rect = (screen_tl_x, screen_tl_y, elem_screen_w, elem_screen_h);
 
         let mut best_score = 0.0f32;
@@ -348,10 +374,11 @@ pub fn fuse_accessibility_and_vision(
 
             // Map screen coordinates back to image space
             let (img_tl_x, img_tl_y) = transform.screen_to_image(node.screen_x, node.screen_y);
-            let (img_br_x, img_br_y) = transform.screen_to_image(
-                node.screen_x + node.width as i32,
-                node.screen_y + node.height as i32,
-            );
+            let br_screen_x = ((node.screen_x as i64) + (node.width as i64))
+                .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+            let br_screen_y = ((node.screen_y as i64) + (node.height as i64))
+                .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+            let (img_br_x, img_br_y) = transform.screen_to_image(br_screen_x, br_screen_y);
 
             // Clamp to output image boundary
             let img_x0 = img_tl_x.clamp(0, output_w as i32) as u32;
@@ -447,24 +474,63 @@ pub(crate) fn query_xcap_fallback_nodes(
     nodes
 }
 
+/// Check whether a top-level window matches any excluded/masked window query rule
+/// (by exact numeric/hex ID or case-insensitive substring on title / app_name).
+pub(crate) fn window_matches_any_exclusion(
+    win_id: u32,
+    title: &str,
+    app_name: &str,
+    excluded_queries: &[String],
+) -> bool {
+    if excluded_queries.is_empty() {
+        return false;
+    }
+    let title_low = title.to_lowercase();
+    let app_low = app_name.to_lowercase();
+    for raw in excluded_queries {
+        let q = raw.trim();
+        if q.is_empty() {
+            continue;
+        }
+        if let Some(parsed_id) = crate::capture::window::parse_window_id(q) {
+            if win_id == parsed_id {
+                return true;
+            }
+        }
+        let q_low = q.to_lowercase();
+        if title_low.contains(&q_low) || app_low.contains(&q_low) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Retrieve system accessibility nodes intersecting with the target screen capture area,
+/// optionally scoped to a specific target window handle/ID and excluding redacted/excluded windows
+/// before UIA traversal.
+pub fn query_system_accessibility_nodes_filtered(
+    screen_bounds: Option<(i32, i32, u32, u32)>,
+    target_window_id: Option<u32>,
+    excluded_queries: &[String],
+) -> Vec<AccessibilityNode> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_uia::query_windows_uia_nodes(screen_bounds, target_window_id, excluded_queries)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = excluded_queries;
+        query_xcap_fallback_nodes(screen_bounds, target_window_id)
+    }
+}
+
 /// Retrieve system accessibility nodes intersecting with the target screen capture area,
 /// optionally scoped to a specific target window handle/ID.
-///
-/// On Windows, traverses the real Windows UI Automation (UIA) control tree with bounded
-/// depth, node count, and time budget, falling back to `xcap` top-level window enumeration
-/// only on UIA error/timeout. On other platforms, uses `xcap` top-level window enumeration.
 pub fn query_system_accessibility_nodes_for_window(
     screen_bounds: Option<(i32, i32, u32, u32)>,
     target_window_id: Option<u32>,
 ) -> Vec<AccessibilityNode> {
-    #[cfg(target_os = "windows")]
-    {
-        windows_uia::query_windows_uia_nodes(screen_bounds, target_window_id)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        query_xcap_fallback_nodes(screen_bounds, target_window_id)
-    }
+    query_system_accessibility_nodes_filtered(screen_bounds, target_window_id, &[])
 }
 
 #[cfg(test)]

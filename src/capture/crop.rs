@@ -87,8 +87,8 @@ pub fn resolve_crop_region(
 
     if !is_valid {
         return Err(CaptureError::RegionOutOfBounds {
-            x: phys_x as i32,
-            y: phys_y as i32,
+            x: phys_x.min(i32::MAX as u32) as i32,
+            y: phys_y.min(i32::MAX as u32) as i32,
             width: phys_w,
             height: phys_h,
             monitor_w: monitor_width,
@@ -110,35 +110,29 @@ pub fn calculate_around_cursor_crop(
     canvas_width: u32,
     canvas_height: u32,
 ) -> Result<(u32, u32, u32, u32), CaptureError> {
-    if canvas_width == 0 || canvas_height == 0 {
-        return Err(CaptureError::CanvasTooLarge {
-            width: canvas_width,
-            height: canvas_height,
+    if canvas_width == 0 || canvas_height == 0 || radius == 0 {
+        return Err(CaptureError::RegionOutOfBounds {
+            x: center_x,
+            y: center_y,
+            width: radius.saturating_mul(2),
+            height: radius.saturating_mul(2),
+            monitor_w: canvas_width,
+            monitor_h: canvas_height,
         });
     }
 
-    let r = radius as i32;
-    let target_w = (radius.saturating_mul(2)).min(canvas_width);
-    let target_h = (radius.saturating_mul(2)).min(canvas_height);
+    let r = radius as i64;
+    let cw = canvas_width as i64;
+    let ch = canvas_height as i64;
+    let target_w = (r.saturating_mul(2)).min(cw);
+    let target_h = (r.saturating_mul(2)).min(ch);
 
-    let mut x0 = center_x.saturating_sub(r);
-    let mut y0 = center_y.saturating_sub(r);
+    let max_x0 = (cw - target_w).max(0);
+    let max_y0 = (ch - target_h).max(0);
+    let x0 = ((center_x as i64) - r).clamp(0, max_x0) as u32;
+    let y0 = ((center_y as i64) - r).clamp(0, max_y0) as u32;
 
-    if x0 < 0 {
-        x0 = 0;
-    }
-    if y0 < 0 {
-        y0 = 0;
-    }
-
-    if (x0 as u32).saturating_add(target_w) > canvas_width {
-        x0 = (canvas_width.saturating_sub(target_w)) as i32;
-    }
-    if (y0 as u32).saturating_add(target_h) > canvas_height {
-        y0 = (canvas_height.saturating_sub(target_h)) as i32;
-    }
-
-    Ok((x0.max(0) as u32, y0.max(0) as u32, target_w, target_h))
+    Ok((x0, y0, target_w as u32, target_h as u32))
 }
 
 #[cfg(test)]

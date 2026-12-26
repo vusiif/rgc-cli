@@ -3,7 +3,10 @@ use log::debug;
 use xcap::Monitor;
 
 use crate::capture::crop::resolve_crop_region;
-use crate::capture::screen::{capture_screen_with_details, get_monitors};
+use crate::capture::screen::{
+    capture_screen_with_details, get_monitors, monitor_bounds_to_physical,
+    monitor_origin_in_screen_space,
+};
 use crate::capture::types::{CaptureError, CaptureMethod, CapturedScreen};
 use crate::cli::{CoordMode, Region};
 
@@ -18,8 +21,41 @@ fn clamp_panorama_dimension(span: i64) -> u32 {
 
 struct MonItem {
     monitor: Monitor,
-    x: i32,
-    y: i32,
+    phys_x: i64,
+    phys_y: i64,
+}
+
+/// Safely blit a monitor RGBA buffer into a panorama canvas without out-of-bounds slice panics.
+fn blit_monitor_into_canvas(canvas: &mut RgbaImage, raw: &RgbaImage, rel_x: i64, rel_y: i64) {
+    let cw = canvas.width() as usize;
+    let ch = canvas.height() as usize;
+    let rw = raw.width() as usize;
+    let rh = raw.height() as usize;
+    if rel_x < 0 || rel_y < 0 || rw == 0 || rh == 0 {
+        return;
+    }
+    let rx = rel_x as usize;
+    let ry = rel_y as usize;
+    if rx >= cw || ry >= ch {
+        return;
+    }
+
+    let copy_w = rw.min(cw - rx);
+    let copy_h = rh.min(ch - ry);
+    if copy_w == 0 || copy_h == 0 {
+        return;
+    }
+
+    let raw_slice = raw.as_raw();
+    let canvas_slice = canvas.as_mut();
+
+    for row in 0..copy_h {
+        let src_start = row * rw * 4;
+        let src_end = src_start + copy_w * 4;
+        let dst_start = ((ry + row) * cw + rx) * 4;
+        let dst_end = dst_start + copy_w * 4;
+        canvas_slice[dst_start..dst_end].copy_from_slice(&raw_slice[src_start..src_end]);
+    }
 }
 
 /// Capture all connected monitors stitched together into a unified virtual desktop panorama.
@@ -37,11 +73,14 @@ pub fn capture_all_monitors_with_details(
     }
 
     let mut items = Vec::with_capacity(monitors.len());
-    let mut min_x = i32::MAX;
-    let mut min_y = i32::MAX;
-    let mut max_x = i32::MIN;
-    let mut max_y = i32::MIN;
-    let mut primary_scale = 1.0f32;
+    let mut min_phys_x = i64::MAX;
+    let mut min_phys_y = i64::MAX;
+    let mut max_phys_x = i64::MIN;
+    let mut max_phys_y = i64::MIN;
+    let mut min_screen_x = i32::MAX;
+    let mut min_screen_y = i32::MAX;
+    let mut primary_scale: Option<f32> = None;
+    let mut fallback_scale: Option<f32> = None;
 
     for m in monitors {
         let w = m.width().map_err(CaptureError::MonitorPropertyFailed)?;
@@ -49,27 +88,43 @@ pub fn capture_all_monitors_with_details(
         if w == 0 || h == 0 {
             continue;
         }
-        let x = m.x().unwrap_or(0);
-        let y = m.y().unwrap_or(0);
-
-        if m.is_primary().unwrap_or(false) {
-            primary_scale = m.scale_factor().unwrap_or(1.0);
+        let raw_x = m.x().unwrap_or(0);
+        let raw_y = m.y().unwrap_or(0);
+        let scale = m.scale_factor().unwrap_or(1.0);
+        if scale.is_finite() && scale > 0.0 {
+            if fallback_scale.is_none() {
+                fallback_scale = Some(scale);
+            }
+            if m.is_primary().unwrap_or(false) {
+                primary_scale = Some(scale);
+            }
         }
 
-        min_x = min_x.min(x);
-        min_y = min_y.min(y);
-        max_x = max_x.max(x.saturating_add(w as i32));
-        max_y = max_y.max(y.saturating_add(h as i32));
+        let (phys_x, phys_y, phys_w, phys_h) =
+            monitor_bounds_to_physical(raw_x, raw_y, w, h, scale);
+        let (screen_x, screen_y) = monitor_origin_in_screen_space(raw_x, raw_y, scale);
 
-        items.push(MonItem { monitor: m, x, y });
+        min_phys_x = min_phys_x.min(phys_x);
+        min_phys_y = min_phys_y.min(phys_y);
+        max_phys_x = max_phys_x.max(phys_x.saturating_add(phys_w as i64));
+        max_phys_y = max_phys_y.max(phys_y.saturating_add(phys_h as i64));
+        min_screen_x = min_screen_x.min(screen_x);
+        min_screen_y = min_screen_y.min(screen_y);
+
+        items.push(MonItem {
+            monitor: m,
+            phys_x,
+            phys_y,
+        });
     }
 
     if items.is_empty() {
         return Err(CaptureError::NoMonitorsFound);
     }
 
-    let diff_w = (max_x as i64) - (min_x as i64);
-    let diff_h = (max_y as i64) - (min_y as i64);
+    let primary_scale = primary_scale.or(fallback_scale).unwrap_or(1.0);
+    let diff_w = max_phys_x.saturating_sub(min_phys_x);
+    let diff_h = max_phys_y.saturating_sub(min_phys_y);
     let total_w = clamp_panorama_dimension(diff_w);
     let total_h = clamp_panorama_dimension(diff_h);
 
@@ -81,12 +136,25 @@ pub fn capture_all_monitors_with_details(
         });
     }
 
+    // Pre-validate crop region before capturing all monitors and allocating up to 256MB.
+    let prevalidated_crop = if let Some(reg) = region {
+        Some(resolve_crop_region(
+            reg,
+            coords,
+            primary_scale,
+            total_w,
+            total_h,
+        )?)
+    } else {
+        None
+    };
+
     debug!(
         "Stitching multi-monitor panorama: virtual desktop ({}, {})..({}, {}) = {}x{}, displays: {}",
-        min_x,
-        min_y,
-        max_x,
-        max_y,
+        min_phys_x,
+        min_phys_y,
+        max_phys_x,
+        max_phys_y,
         total_w,
         total_h,
         items.len()
@@ -99,31 +167,12 @@ pub fn capture_all_monitors_with_details(
             .monitor
             .capture_image()
             .map_err(CaptureError::CaptureFailed)?;
-        let rel_x = (item.x - min_x) as usize;
-        let rel_y = (item.y - min_y) as usize;
-        let rw = raw.width() as usize;
-        let rh = raw.height() as usize;
-        let cw = canvas.width() as usize;
-        let ch = canvas.height() as usize;
-
-        let copy_w = rw.min(cw.saturating_sub(rel_x));
-        let copy_h = rh.min(ch.saturating_sub(rel_y));
-
-        let raw_slice = raw.as_raw();
-        let canvas_slice = canvas.as_mut();
-
-        for row in 0..copy_h {
-            let src_start = row * rw * 4;
-            let src_end = src_start + copy_w * 4;
-            let dst_start = ((rel_y + row) * cw + rel_x) * 4;
-            let dst_end = dst_start + copy_w * 4;
-            canvas_slice[dst_start..dst_end].copy_from_slice(&raw_slice[src_start..src_end]);
-        }
+        let rel_x = item.phys_x.saturating_sub(min_phys_x);
+        let rel_y = item.phys_y.saturating_sub(min_phys_y);
+        blit_monitor_into_canvas(&mut canvas, &raw, rel_x, rel_y);
     }
 
-    let (image, crop_offset) = if let Some(reg) = region {
-        let (crop_x, crop_y, crop_w, crop_h) =
-            resolve_crop_region(reg, coords, primary_scale, total_w, total_h)?;
+    let (image, crop_offset) = if let Some((crop_x, crop_y, crop_w, crop_h)) = prevalidated_crop {
         if crop_x == 0 && crop_y == 0 && crop_w == total_w && crop_h == total_h {
             (DynamicImage::ImageRgba8(canvas), (0, 0))
         } else {
@@ -139,7 +188,7 @@ pub fn capture_all_monitors_with_details(
         image,
         scale_factor: primary_scale,
         crop_offset,
-        monitor_origin: (min_x, min_y),
+        monitor_origin: (min_screen_x, min_screen_y),
         capture_method: CaptureMethod::AllMonitorsPanorama,
         warnings: Vec::new(),
     })
@@ -194,5 +243,16 @@ mod tests {
         assert_eq!(clamp_panorama_dimension((u32::MAX as i64) + 1), 16384);
         assert_eq!(clamp_panorama_dimension((u32::MAX as i64) + 500), 16384);
         assert_eq!(clamp_panorama_dimension(i64::MAX), 16384);
+    }
+
+    #[test]
+    fn test_blit_monitor_into_canvas_skips_out_of_bounds_without_panic() {
+        let mut canvas = RgbaImage::new(100, 50);
+        let raw = RgbaImage::from_pixel(20, 50, image::Rgba([255, 0, 0, 255]));
+        // rel_x > cw previously panicked on the last row due to dst_start > canvas_slice.len().
+        blit_monitor_into_canvas(&mut canvas, &raw, 120, 0);
+        blit_monitor_into_canvas(&mut canvas, &raw, 0, 60);
+        blit_monitor_into_canvas(&mut canvas, &raw, -10, 0);
+        assert_eq!(canvas.get_pixel(0, 0), &image::Rgba([0, 0, 0, 0]));
     }
 }

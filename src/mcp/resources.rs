@@ -32,7 +32,8 @@ pub fn is_valid_resource_uri(uri: &str) -> bool {
     }
 
     if let Some(win_id_str) = uri.strip_prefix("screen://window/") {
-        return !win_id_str.trim().is_empty();
+        let trimmed = win_id_str.trim();
+        return !trimmed.is_empty() && capture::parse_window_id(trimmed).is_some();
     }
 
     false
@@ -195,9 +196,17 @@ fn parse_screen_resource(uri: &str) -> Result<ParsedScreenResource, JsonRpcError
             context: format!("monitor #{monitor_idx} for '{uri}'"),
         })
     } else if let Some(win_id_str) = uri.strip_prefix("screen://window/") {
+        let trimmed = win_id_str.trim();
+        if trimmed.is_empty() {
+            return Err(JsonRpcError {
+                code: -32602,
+                message: format!("Missing window ID in URI '{uri}'"),
+                data: None,
+            });
+        }
         Ok(ParsedScreenResource::Capture {
             target: capture::CaptureTarget::Window {
-                selector: capture::WindowSelector::from_query(win_id_str),
+                selector: capture::WindowSelector::from_query(trimmed),
                 options: capture::WindowCaptureOptions {
                     use_window_cache: true,
                     ..Default::default()

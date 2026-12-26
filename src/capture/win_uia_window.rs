@@ -61,7 +61,7 @@ impl fmt::Display for RestoreWindowError {
 mod imp {
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc;
+    use std::sync::{mpsc, Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -72,10 +72,14 @@ mod imp {
 
     use super::RestoreWindowError;
 
-    /// Maximum concurrent in-flight window COM helper worker threads (including detached timed-out threads).
+    /// Maximum concurrent in-flight class-name COM helper worker threads.
     const MAX_INFLIGHT_WINDOW_COM_WORKERS: usize = 2;
+    /// Dedicated cap for explicit `--restore` COM worker threads so hung metadata lookups
+    /// cannot starve restore requests.
+    const MAX_INFLIGHT_RESTORE_COM_WORKERS: usize = 2;
 
     static INFLIGHT_WINDOW_COM_WORKERS: AtomicUsize = AtomicUsize::new(0);
+    static INFLIGHT_RESTORE_COM_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
     pub(super) struct InflightWorkerGuard {
         counter: &'static AtomicUsize,
@@ -128,15 +132,18 @@ mod imp {
         Ok(req)
     }
 
-    fn query_batch_on_com_thread(hwnds: &[u32], budget: Duration) -> HashMap<u32, String> {
-        let mut results = HashMap::with_capacity(hwnds.len());
+    fn query_batch_on_com_thread(
+        hwnds: &[u32],
+        budget: Duration,
+        shared_results: &Arc<Mutex<HashMap<u32, String>>>,
+    ) {
         let start = Instant::now();
 
-        let automation = match UIAutomation::new() {
+        let automation = match UIAutomation::new().or_else(|_| UIAutomation::new_direct()) {
             Ok(a) => a,
             Err(e) => {
-                debug!("UIAutomation::new() failed during class-name batch query: {e}");
-                return results;
+                debug!("UIAutomation init failed during class-name batch query: {e}");
+                return;
             }
         };
 
@@ -144,10 +151,14 @@ mod imp {
 
         for &hwnd in hwnds {
             if start.elapsed() >= budget {
+                let collected = shared_results
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .len();
                 debug!(
                     "Window class-name batch query reached inner budget ({:?}) after {}/{} windows",
                     budget,
-                    results.len(),
+                    collected,
                     hwnds.len()
                 );
                 break;
@@ -172,12 +183,11 @@ mod imp {
             if let Ok(name) = raw_class {
                 let trimmed = name.trim();
                 if !trimmed.is_empty() {
-                    results.insert(hwnd, trimmed.to_string());
+                    let mut guard = shared_results.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.insert(hwnd, trimmed.to_string());
                 }
             }
         }
-
-        results
     }
 
     pub(super) fn batch_query_window_class_names(
@@ -203,14 +213,16 @@ mod imp {
         let inner_budget = timeout
             .saturating_sub(Duration::from_millis(20))
             .max(timeout / 2);
+        let shared_results = Arc::new(Mutex::new(HashMap::with_capacity(unique.len())));
+        let worker_results = Arc::clone(&shared_results);
         let (tx, rx) = mpsc::sync_channel(1);
 
         let spawn_res = thread::Builder::new()
             .name("rgc-win-classname".to_string())
             .spawn(move || {
                 let _guard = guard;
-                let map = query_batch_on_com_thread(&unique, inner_budget);
-                let _ = tx.send(map);
+                query_batch_on_com_thread(&unique, inner_budget, &worker_results);
+                let _ = tx.send(());
             });
 
         if let Err(e) = spawn_res {
@@ -219,13 +231,15 @@ mod imp {
         }
 
         match rx.recv_timeout(timeout) {
-            Ok(map) => map,
+            Ok(()) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                debug!("Windows class-name batch query timed out after {timeout:?}");
-                HashMap::new()
+                debug!("Windows class-name batch query timed out after {timeout:?}; returning partial results");
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => HashMap::new(),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {}
         }
+
+        let guard = shared_results.lock().unwrap_or_else(|p| p.into_inner());
+        guard.clone()
     }
 
     pub(super) fn restore_minimized_window(
@@ -240,8 +254,8 @@ mod imp {
         }
 
         let Some(guard) = InflightWorkerGuard::try_acquire(
-            &INFLIGHT_WINDOW_COM_WORKERS,
-            MAX_INFLIGHT_WINDOW_COM_WORKERS,
+            &INFLIGHT_RESTORE_COM_WORKERS,
+            MAX_INFLIGHT_RESTORE_COM_WORKERS,
         ) else {
             return Err(RestoreWindowError::WorkerSaturated);
         };
@@ -252,9 +266,11 @@ mod imp {
             .spawn(move || {
                 let _guard = guard;
                 let res = (|| -> Result<(), RestoreWindowError> {
-                    let automation = UIAutomation::new().map_err(|e| {
-                        RestoreWindowError::Failed(format!("UIAutomation init failed: {e}"))
-                    })?;
+                    let automation = UIAutomation::new()
+                        .or_else(|_| UIAutomation::new_direct())
+                        .map_err(|e| {
+                            RestoreWindowError::Failed(format!("UIAutomation init failed: {e}"))
+                        })?;
                     let element = automation
                         .element_from_handle(Handle::from(hwnd as isize))
                         .map_err(|e| {
