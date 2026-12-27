@@ -12,6 +12,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B%20%7C%20forbid(unsafe)-orange.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](https://github.com/vusiif/rgc-cli/releases)
 [![MCP Compatible](https://img.shields.io/badge/MCP-2024--11--05-brightgreen.svg)](https://modelcontextprotocol.io)
+[![Glama MCP Server](https://glama.ai/mcp/servers/vusiif/rgc-cli/badges/score.svg)](https://glama.ai/mcp/servers/vusiif/rgc-cli)
 
 **[English](README.md)** | **[简体中文](README_zh.md)**
 
@@ -132,6 +133,10 @@ cargo build --release --locked
 ---
 
 ## 🤖 Model Context Protocol (MCP) Integration
+
+Listed on the [Official MCP Registry](https://registry.modelcontextprotocol.io/v0/servers?search=vusiif) (`io.github.vusiif/rgc-cli`) and [Glama MCP Server Directory](https://glama.ai/mcp/servers/vusiif/rgc-cli) (browse tools, check quality score, or test with [MCP Inspector](https://glama.ai/mcp/inspector)):
+
+[![rgc-cli MCP server](https://glama.ai/mcp/servers/vusiif/rgc-cli/badges/card.svg)](https://glama.ai/mcp/servers/vusiif/rgc-cli)
 
 Add `rgc-cli` to your MCP client configuration (`claude_desktop_config.json`, Cursor, Cline, Roo Code, etc.):
 

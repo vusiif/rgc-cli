@@ -12,6 +12,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B%20%7C%20forbid(unsafe)-orange.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](https://github.com/vusiif/rgc-cli/releases)
 [![MCP Compatible](https://img.shields.io/badge/MCP-2024--11--05-brightgreen.svg)](https://modelcontextprotocol.io)
+[![Glama MCP Server](https://glama.ai/mcp/servers/vusiif/rgc-cli/badges/score.svg)](https://glama.ai/mcp/servers/vusiif/rgc-cli)
 
 **[English](README.md)** | **[简体中文](README_zh.md)**
 
@@ -132,6 +133,10 @@ cargo build --release --locked
 ---
 
 ## 🤖 Model Context Protocol (MCP) 集成
+
+已收录至 [官方 MCP Registry](https://registry.modelcontextprotocol.io/v0/servers?search=vusiif)（`io.github.vusiif/rgc-cli`）与 [Glama MCP 目录](https://glama.ai/mcp/servers/vusiif/rgc-cli)（可在线查看工具列表、评分或通过 [MCP Inspector](https://glama.ai/mcp/inspector) 调试）：
+
+[![rgc-cli MCP server](https://glama.ai/mcp/servers/vusiif/rgc-cli/badges/card.svg)](https://glama.ai/mcp/servers/vusiif/rgc-cli)
 
 在 MCP 客户端配置文件（如 `claude_desktop_config.json`、Cursor、Cline、Roo Code）中加入：
 
