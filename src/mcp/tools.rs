@@ -3,15 +3,15 @@ use std::str::FromStr;
 use crate::capture;
 use crate::cli::{CoordMode, ImageFormat, PngCompression, Region};
 use crate::doctor;
-use crate::mcp::types::{ToolCallResult, ToolContent, ToolDefinition};
+use crate::mcp::types::{ToolAnnotations, ToolCallResult, ToolContent, ToolDefinition};
 use crate::mcp::validation::{
     build_object_schema, insert_cursor_props, insert_output_props, insert_png_compression_prop,
     insert_privacy_props, insert_resize_props, insert_target_flag_props,
     insert_window_selector_props, parse_bool_arg, parse_mcp_capture_target,
     parse_mcp_capture_timeout_ms, parse_mcp_image_format, parse_mcp_monitor, parse_mcp_output_path,
     parse_mcp_png_compression, parse_mcp_privacy_policy, parse_mcp_scale,
-    parse_mcp_window_selector, parse_optional_u32_range, parse_optional_u8_range, schema_any,
-    schema_enum, schema_prop, SchemaProps,
+    parse_mcp_window_selector, parse_optional_u32_range, parse_optional_u8_range, schema_enum,
+    schema_int_range, schema_num_range, schema_prop, schema_string_or_string_array, SchemaProps,
 };
 pub use crate::mcp::validation::{load_untrusted_image_input, validate_mcp_output_path};
 use crate::output::{self, OutputDestination};
@@ -96,114 +96,131 @@ fn build_capture_screen_schema() -> serde_json::Value {
     insert_png_compression_prop(&mut p);
     p.insert(
         "aroundCursor".into(),
-        schema_prop(
-            "integer",
-            "Optional radius in pixels to dynamically crop a square bounding box centered around the mouse cursor.",
+        schema_int_range(
+            "Radius in pixels for a square crop centered on the live mouse cursor.",
+            Some(10),
+            Some(4096),
+            None,
         ),
     );
     p.insert(
         "region".into(),
         schema_prop(
             "string",
-            "Cropping region in 'x,y,w,h' format (e.g. '100,100,800,600').",
+            "Cropping rectangle in 'x,y,w,h' format (e.g. '100,100,800,600').",
         ),
     );
     p.insert(
         "coords".into(),
         schema_enum(
             &["logical", "physical"],
-            "Coordinate system for cropping region: 'logical' (default) or 'physical'.",
+            "Coordinate space for 'region' and manual redactions: 'logical' (default) or 'physical'.",
         ),
     );
     p.insert(
         "format".into(),
         schema_enum(
             &["png", "jpeg", "webp"],
-            "Image format ('png', 'jpeg', or 'webp'). Defaults to 'png'.",
+            "Output image format ('png' default, 'jpeg', or 'webp').",
         ),
     );
     insert_resize_props(&mut p);
     p.insert(
         "quality".into(),
-        schema_prop(
-            "integer",
-            "Optional JPEG compression quality (1-100, defaults to 85).",
+        schema_int_range(
+            "JPEG encoding quality (1-100).",
+            Some(1),
+            Some(100),
+            Some(85),
         ),
     );
     insert_output_props(&mut p, true);
     insert_privacy_props(&mut p, true);
     p.insert(
         "grid".into(),
-        schema_prop(
-            "integer",
-            "Optional grid step in pixels (e.g. 100 or 50) to overlay grounding grid lines.",
+        schema_int_range(
+            "Grid spacing in pixels (e.g. 50 or 100) to draw coordinate anchor lines.",
+            Some(10),
+            Some(2048),
+            None,
         ),
     );
     p.insert(
         "diffWith".into(),
         schema_prop(
             "string",
-            "Optional previous image file path or Base64 data for visual diff analysis.",
+            "Reference image file path or Base64 string to compute visual diff against.",
         ),
     );
     p.insert(
         "diffThreshold".into(),
-        schema_prop(
-            "integer",
-            "Optional pixel difference threshold (0-255, default: 16).",
+        schema_int_range(
+            "Per-channel pixel delta threshold (0-255) for visual diff detection.",
+            Some(0),
+            Some(255),
+            Some(16),
         ),
     );
     p.insert(
         "cropChanged".into(),
         schema_prop(
             "boolean",
-            "Optional flag to crop output to the changed bounding box compared to 'diffWith'.",
+            "Crop output to the changed bounding box relative to 'diffWith' (default: false).",
         ),
     );
     p.insert(
         "highlightDiff".into(),
         schema_prop(
             "boolean",
-            "Optional flag to highlight detected difference bounding box on the image.",
+            "Draw a red bounding box around detected visual changes relative to 'diffWith' (default: false).",
         ),
     );
     p.insert(
         "timestamp".into(),
         schema_prop(
             "boolean",
-            "Optional flag to burn a timestamp watermark badge onto the output image.",
+            "Overlay a UTC timestamp watermark onto the captured image (default: false).",
         ),
     );
     p.insert(
         "tag".into(),
         schema_prop(
             "string",
-            "Optional custom text tag to burn onto the output image.",
+            "Custom short text watermark to overlay onto the captured image.",
         ),
     );
     p.insert(
         "waitChange".into(),
         schema_prop(
             "boolean",
-            "Optional flag to wait for screen/window visual change before capturing.",
+            "Poll until the target visually changes before returning (default: false).",
         ),
     );
     p.insert(
         "waitStableMs".into(),
-        schema_prop("integer", "Optional duration in milliseconds the screen must remain visually stable before capturing."),
+        schema_int_range(
+            "Duration in milliseconds the target must remain visually unchanged before returning.",
+            Some(50),
+            Some(60000),
+            None,
+        ),
     );
     p.insert(
         "waitTimeoutMs".into(),
-        schema_prop(
-            "integer",
-            "Optional timeout in milliseconds to wait for visual change (default: 5000).",
+        schema_int_range(
+            "Maximum wait duration in milliseconds for waitChange/waitStableMs.",
+            Some(100),
+            Some(60000),
+            Some(5000),
         ),
     );
     p.insert(
         "waitIntervalMs".into(),
-        schema_prop(
-            "integer",
-            "Optional polling interval in milliseconds between checks (default: 100).",
+        schema_int_range(
+            "Polling interval in milliseconds between wait-loop frames.",
+            Some(20),
+            Some(5000),
+            Some(100),
         ),
     );
     insert_cursor_props(&mut p);
@@ -211,65 +228,77 @@ fn build_capture_screen_schema() -> serde_json::Value {
         "som".into(),
         schema_prop(
             "boolean",
-            "Optional flag to detect interactive UI elements and overlay Set-of-Mark badges.",
+            "Detect interactive UI elements and draw numbered Set-of-Mark badges with screen coordinates (default: false).",
         ),
     );
     p.insert(
         "somThreshold".into(),
-        schema_prop(
-            "integer",
-            "Optional edge sensitivity threshold (5-100, default: 25) for UI element detection.",
+        schema_int_range(
+            "Edge-detection sensitivity for Set-of-Mark element clustering.",
+            Some(5),
+            Some(100),
+            Some(25),
         ),
     );
     p.insert(
         "somMaxElements".into(),
-        schema_prop(
-            "integer",
-            "Optional maximum number of UI elements to detect and mark (default: 50).",
+        schema_int_range(
+            "Maximum number of Set-of-Mark UI elements to return and draw.",
+            Some(1),
+            Some(200),
+            Some(50),
         ),
     );
     p.insert(
         "accessibility".into(),
         schema_prop(
             "boolean",
-            "Optional flag to fuse OS accessibility tree semantics with Set-of-Mark elements.",
+            "Fuse OS accessibility tree semantics (Windows UIA) into Set-of-Mark elements (default: false).",
         ),
     );
     p.insert(
         "findTemplate".into(),
         schema_prop(
             "string",
-            "Optional file path or base64 data URI of a template/icon image to locate.",
+            "File path or Base64 data URI of an icon/template image to locate inside the capture.",
         ),
     );
     p.insert(
         "templateThreshold".into(),
-        schema_prop(
-            "number",
-            "Optional minimum confidence threshold (0.0-1.0, default: 0.85) for template matching.",
+        schema_num_range(
+            "Minimum normalized cross-correlation confidence score for template matches.",
+            Some(0.0),
+            Some(1.0),
+            Some(0.85),
         ),
     );
     p.insert(
         "templateMaxMatches".into(),
-        schema_prop(
-            "integer",
-            "Optional maximum number of matching occurrences to return (default: 1).",
+        schema_int_range(
+            "Maximum number of template matches to return.",
+            Some(1),
+            Some(100),
+            Some(1),
         ),
     );
     p.insert(
         "highlightTemplate".into(),
         schema_prop(
             "boolean",
-            "Optional flag to highlight found template matches with bounding boxes.",
+            "Draw bounding boxes around located template matches on the returned image (default: false).",
         ),
     );
     p.insert(
         "clickAt".into(),
-        schema_any("Optional click target coordinate(s) in 'X,Y' or 'X,Y,LABEL' format (string or array of strings)."),
+        schema_string_or_string_array(
+            "Overlay click target marker(s) in 'X,Y' or 'X,Y,LABEL' format (string or array of strings).",
+        ),
     );
     p.insert(
         "drag".into(),
-        schema_any("Optional drag trajectory coordinate(s) in 'X1,Y1,X2,Y2[,LABEL]' format (string or array of strings)."),
+        schema_string_or_string_array(
+            "Overlay drag trajectory arrow(s) in 'X1,Y1,X2,Y2[,LABEL]' format (string or array of strings).",
+        ),
     );
     build_object_schema(p, &[])
 }
@@ -280,21 +309,25 @@ fn build_find_template_schema() -> serde_json::Value {
         "template".into(),
         schema_prop(
             "string",
-            "Required file path or base64 data URI of the target template/icon image to locate.",
+            "Local image file path or Base64/data-URI of the icon/template to locate.",
         ),
     );
     p.insert(
         "threshold".into(),
-        schema_prop(
-            "number",
-            "Optional minimum confidence score in range 0.0-1.0 (default: 0.85).",
+        schema_num_range(
+            "Minimum normalized cross-correlation confidence score (0.0-1.0).",
+            Some(0.0),
+            Some(1.0),
+            Some(0.85),
         ),
     );
     p.insert(
         "maxMatches".into(),
-        schema_prop(
-            "integer",
-            "Optional maximum number of matching occurrences to return (default: 1).",
+        schema_int_range(
+            "Maximum number of non-overlapping matches to return.",
+            Some(1),
+            Some(100),
+            Some(1),
         ),
     );
     insert_window_selector_props(&mut p);
@@ -302,14 +335,16 @@ fn build_find_template_schema() -> serde_json::Value {
         "region".into(),
         schema_prop(
             "string",
-            "Optional region of interest (ROI) in 'X,Y,WIDTH,HEIGHT' format.",
+            "Search region of interest (ROI) in 'x,y,width,height' format relative to the capture target.",
         ),
     );
     p.insert(
         "waitTimeoutMs".into(),
-        schema_prop(
-            "integer",
-            "Optional timeout in milliseconds to wait for template to appear (default: 0).",
+        schema_int_range(
+            "Milliseconds to poll until at least one match appears (0 = single immediate search).",
+            Some(0),
+            Some(60000),
+            Some(0),
         ),
     );
     build_object_schema(p, &["template"])
@@ -321,37 +356,72 @@ pub fn get_tool_definitions() -> Vec<ToolDefinition> {
         "includeNoise".into(),
         schema_prop(
             "boolean",
-            "Optional flag to include OS/shell utility noise windows (e.g. IME, Program Manager, tiny <=1x1 windows). Defaults to false.",
+            "Include OS/shell utility noise windows (IME, Program Manager, <=1x1 windows). Defaults to false.",
         ),
     );
 
     vec![
         ToolDefinition {
             name: "list_monitors".to_string(),
-            description: "List all active physical displays/monitors with index, dimensions, DPI scale factor, and primary display flag.".to_string(),
+            title: Some("List Physical Monitors".to_string()),
+            description: "List all connected physical displays on the local machine with 0-based index, name, origin (x, y), dimensions, DPI scale factor, and isPrimary flag. Use to discover monitor indices before targeting a specific display; use list_windows instead to inspect application windows. Read-only, local-only, no side effects; returns a JSON array or error on headless/permission-denied systems.".to_string(),
             input_schema: build_object_schema(SchemaProps::new(), &[]),
+            annotations: Some(ToolAnnotations {
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            }),
         },
         ToolDefinition {
             name: "list_windows".to_string(),
-            description: "List all active application windows with window ID, HWND (Windows), PID, title, application/process name, coordinates, dimensions, focus, and presentation state.".to_string(),
+            title: Some("List Application Windows".to_string()),
+            description: "List visible top-level application windows on the local desktop with id, hex hwnd (Windows), pid, className, title, appName, geometry, isFocused, isMaximized, and state (normal/minimized/maximized). Use to resolve exact window selectors before calling capture_screen, capture_session, record_screen, or find_template; use list_monitors for display geometry. Read-only, local-only, no side effects; returns a JSON array.".to_string(),
             input_schema: build_object_schema(list_windows_props, &[]),
+            annotations: Some(ToolAnnotations {
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            }),
         },
         ToolDefinition {
             name: "capture_screen".to_string(),
-            description: "Capture screen image from a monitor, application window, or rectangular region. Can return image base64 data directly or save to a file path.".to_string(),
+            title: Some("Capture Screen or Window".to_string()),
+            description: "Capture a stateless single frame from a monitor, application window, active window, multi-monitor panorama, cursor crop, or region, with optional fail-closed privacy redaction, Set-of-Mark + UIA element fusion, template matching, diffing, and overlays. Use for one-shot screenshots; use capture_session for multi-step polling loops with in-memory diff baselines, record_screen for animated GIF/WebP clips, find_template when only icon coordinates are needed, or verify_action for before/after click checks. Returns JSON metadata (dimensions, captureMethod, coordinates, elements, diff) plus inline image when returnBase64 is enabled. Side effects: writes to outputPath only when provided (subject to configured allowed_output_dirs; requires allowOverwrite=true to overwrite) and may un-minimize a Windows window only when restore=true. Requires OS screen-capture permission; emits structured ApiError JSON for AMBIGUOUS_WINDOW_MATCH, WINDOW_MINIMIZED, or CAPTURE_TIMEOUT.".to_string(),
             input_schema: build_capture_screen_schema(),
+            annotations: Some(ToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: false,
+                open_world_hint: false,
+            }),
         },
         crate::mcp::record::get_record_tool_definition(),
         crate::mcp::action::get_verify_action_tool_definition(),
         ToolDefinition {
             name: "doctor".to_string(),
-            description: "Run hardware, display, and environment diagnostics to check screen capture availability.".to_string(),
+            title: Some("Check Capture Environment Diagnostics".to_string()),
+            description: "Inspect local OS display subsystem, active capture backend, connected monitor/window counts, clipboard availability, and supported output formats (PNG/JPEG/WebP/GIF). Use to diagnose capture permission errors or headless environment failures; use list_monitors or list_windows to inspect individual targets. Read-only, local-only, no side effects; returns a structured JSON diagnostic report.".to_string(),
             input_schema: build_object_schema(SchemaProps::new(), &[]),
+            annotations: Some(ToolAnnotations {
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            }),
         },
         ToolDefinition {
             name: "find_template".to_string(),
-            description: "Locate a visual template or icon on the active screen or window and return its exact desktop coordinates and confidence score.".to_string(),
+            title: Some("Find Visual Template on Screen".to_string()),
+            description: "Locate a reference icon or UI template image on a monitor or window using multi-scale normalized cross-correlation (NCC) with optional ROI cropping and wait polling, returning exact desktop coordinates, bounding boxes, and confidence scores as JSON without returning a screenshot. Use when you only need click coordinates for a known icon; use capture_screen with findTemplate and highlightTemplate if you also need the annotated image. Never writes files; read-only unless restore=true un-minimizes a Windows window. Applies active privacy redactions before matching; fails on unreadable/oversized templates (>16384px) or structured window capture errors.".to_string(),
             input_schema: build_find_template_schema(),
+            annotations: Some(ToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            }),
         },
         crate::mcp::session::get_session_tool_definition(),
     ]

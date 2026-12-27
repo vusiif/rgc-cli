@@ -894,13 +894,68 @@ pub fn schema_prop(ty: &str, description: &str) -> serde_json::Value {
     serde_json::Value::Object(obj)
 }
 
-pub fn schema_any(description: &str) -> serde_json::Value {
-    let mut obj = serde_json::Map::with_capacity(1);
+pub fn schema_int_range(
+    description: &str,
+    min: Option<i64>,
+    max: Option<i64>,
+    default: Option<i64>,
+) -> serde_json::Value {
+    let mut obj = serde_json::Map::with_capacity(5);
+    obj.insert(
+        "type".to_string(),
+        serde_json::Value::String("integer".to_string()),
+    );
     obj.insert(
         "description".to_string(),
         serde_json::Value::String(description.to_string()),
     );
+    if let Some(v) = min {
+        obj.insert("minimum".to_string(), serde_json::json!(v));
+    }
+    if let Some(v) = max {
+        obj.insert("maximum".to_string(), serde_json::json!(v));
+    }
+    if let Some(v) = default {
+        obj.insert("default".to_string(), serde_json::json!(v));
+    }
     serde_json::Value::Object(obj)
+}
+
+pub fn schema_num_range(
+    description: &str,
+    min: Option<f64>,
+    max: Option<f64>,
+    default: Option<f64>,
+) -> serde_json::Value {
+    let mut obj = serde_json::Map::with_capacity(5);
+    obj.insert(
+        "type".to_string(),
+        serde_json::Value::String("number".to_string()),
+    );
+    obj.insert(
+        "description".to_string(),
+        serde_json::Value::String(description.to_string()),
+    );
+    if let Some(v) = min {
+        obj.insert("minimum".to_string(), serde_json::json!(v));
+    }
+    if let Some(v) = max {
+        obj.insert("maximum".to_string(), serde_json::json!(v));
+    }
+    if let Some(v) = default {
+        obj.insert("default".to_string(), serde_json::json!(v));
+    }
+    serde_json::Value::Object(obj)
+}
+
+pub fn schema_string_or_string_array(description: &str) -> serde_json::Value {
+    serde_json::json!({
+        "description": description,
+        "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+        ]
+    })
 }
 
 pub fn schema_enum(values: &[&str], description: &str) -> serde_json::Value {
@@ -972,83 +1027,95 @@ pub fn build_object_schema(props: SchemaProps, required: &[&str]) -> serde_json:
 pub fn insert_window_selector_props(props: &mut SchemaProps) {
     props.insert(
         "monitor".to_string(),
-        schema_prop(
-            "integer",
-            "0-indexed monitor index. Captures primary display if omitted.",
+        schema_int_range(
+            "0-indexed display index from list_monitors. Defaults to the primary display.",
+            Some(0),
+            None,
+            None,
         ),
     );
     props.insert(
         "window".to_string(),
         schema_prop(
             "string",
-            "Optional window ID (e.g. '1234'), 0x-prefixed hex HWND (e.g. '0x000B0CAC'), or window title/app name.",
+            "Window title/app substring, numeric window ID (e.g. '1234'), or 0x-prefixed hex HWND (e.g. '0x000B0CAC').",
         ),
     );
     props.insert(
         "hwnd".to_string(),
-        schema_any("Optional explicit window handle / ID (integer or '0x...'/decimal string)."),
+        serde_json::json!({
+            "description": "Explicit native window handle / ID as a positive integer or decimal/0x-prefixed hex string (e.g. '0x000B0CAC').",
+            "oneOf": [
+                { "type": "integer", "minimum": 1 },
+                { "type": "string" }
+            ]
+        }),
     );
     props.insert(
         "pid".to_string(),
-        schema_prop(
-            "integer",
-            "Optional owning process ID (PID) filter for window targeting.",
+        schema_int_range(
+            "Owning process ID (PID) filter for window targeting.",
+            Some(1),
+            None,
+            None,
         ),
     );
     props.insert(
         "process".to_string(),
         schema_prop(
             "string",
-            "Optional process / application name filter (case-insensitive, optional .exe suffix).",
+            "Process or application name filter (case-insensitive; '.exe' suffix optional).",
         ),
     );
     props.insert(
         "className".to_string(),
         schema_prop(
             "string",
-            "Optional native window class name filter (Windows Win32 class name, case-insensitive).",
+            "Windows Win32 class name filter (case-insensitive, e.g. 'Notepad').",
         ),
     );
     props.insert(
         "exact".to_string(),
         schema_prop(
             "boolean",
-            "Optional flag requiring exact case-insensitive window title / process / className matching.",
+            "Require exact case-insensitive matching on window title, process, and className (default: false).",
         ),
     );
     props.insert(
         "requireUnique".to_string(),
         schema_prop(
             "boolean",
-            "Optional flag failing with structured AMBIGUOUS_WINDOW_MATCH candidate list JSON if multiple windows match.",
+            "Fail with structured AMBIGUOUS_WINDOW_MATCH JSON listing candidates when multiple windows match (default: false).",
         ),
     );
     props.insert(
         "includeNoise".to_string(),
         schema_prop(
             "boolean",
-            "Optional flag to include OS/shell utility noise windows during non-ID window matching. Defaults to false.",
+            "Include OS/shell utility windows (IME, Program Manager, <=1x1) during title/process matching (default: false).",
         ),
     );
     props.insert(
         "noFallback".to_string(),
         schema_prop(
             "boolean",
-            "Optional flag to fail fast instead of falling back to monitor-region cropping when direct window capture fails.",
+            "Fail fast instead of falling back to monitor-region cropping if direct window capture fails (default: false).",
         ),
     );
     props.insert(
         "restore".to_string(),
         schema_prop(
             "boolean",
-            "Optional flag (Windows only) to automatically restore a minimized target window before capture. Defaults to false.",
+            "Windows only: restore a minimized target window before capture; mutates window state when true (default: false).",
         ),
     );
     props.insert(
         "captureTimeoutMs".to_string(),
-        schema_prop(
-            "integer",
-            "Optional per-window capture timeout in milliseconds (100-60000, default: 3000).",
+        schema_int_range(
+            "Per-window capture timeout in milliseconds before returning CAPTURE_TIMEOUT.",
+            Some(100),
+            Some(60000),
+            Some(3000),
         ),
     );
 }
@@ -1101,16 +1168,20 @@ pub fn insert_png_compression_prop(props: &mut SchemaProps) {
 pub fn insert_resize_props(props: &mut SchemaProps) {
     props.insert(
         "scale".to_string(),
-        schema_prop(
-            "number",
-            "Optional downscale factor between 0.01 and 1.0 (e.g. 0.5 for half resolution).",
+        schema_num_range(
+            "Uniform downscale multiplier (e.g. 0.5 for half resolution).",
+            Some(0.01),
+            Some(1.0),
+            None,
         ),
     );
     props.insert(
         "maxDimension".to_string(),
-        schema_prop(
-            "integer",
-            "Optional maximum width or height in pixels (preserves aspect ratio).",
+        schema_int_range(
+            "Maximum output width or height in pixels, preserving aspect ratio (clamped by server security.max_dimension).",
+            Some(1),
+            Some(16384),
+            None,
         ),
     );
 }

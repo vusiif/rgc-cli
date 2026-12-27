@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.13.3] - 2026-12-27
+
+### Improved
+- **MCP Tool Definition Quality (TDQS)**:
+  - Added standard MCP `title` and 4-axis `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) across all 8 MCP tools (`list_monitors`, `list_windows`, `capture_screen`, `capture_session`, `record_screen`, `verify_action`, `find_template`, `doctor`).
+  - Clarified explicit usage boundaries ("when to use / when not to use"), return JSON payloads, side-effect disclosures, and structured error contracts across all tool descriptions.
+  - Replaced untyped `schema_any` fields (`hwnd`, `clickAt`, `drag`) with strict `oneOf` JSON Schemas and added machine-readable `minimum`, `maximum`, and `default` bounds on numeric parameters.
+- **Security Automation**: Added Dependabot (`cargo` + `github-actions`) and CodeQL (`rust` + `actions`) workflows.
+
+---
+
 ## [2.13.2] - 2026-12-27
 
 ### Changed

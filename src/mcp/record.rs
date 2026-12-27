@@ -2,12 +2,12 @@ use crate::capture;
 use crate::cli::CoordMode;
 use crate::mcp::base64::base64_encode;
 use crate::mcp::tools::{capture_error_to_tool_result, tool_error};
-use crate::mcp::types::{ToolCallResult, ToolContent, ToolDefinition};
+use crate::mcp::types::{ToolAnnotations, ToolCallResult, ToolContent, ToolDefinition};
 use crate::mcp::validation::{
     build_object_schema, insert_cursor_props, insert_output_props, insert_privacy_props,
     insert_resize_props, insert_target_flag_props, insert_window_selector_props, parse_bool_arg,
     parse_mcp_capture_target, parse_mcp_output_path, parse_mcp_privacy_policy, parse_mcp_scale,
-    parse_optional_u32_range, schema_enum, schema_prop, SchemaProps,
+    parse_optional_u32_range, schema_enum, schema_int_range, schema_num_range, SchemaProps,
 };
 use crate::output;
 
@@ -19,14 +19,21 @@ pub fn get_record_tool_definition() -> ToolDefinition {
     let mut p = SchemaProps::new();
     p.insert(
         "durationSecs".into(),
-        schema_prop(
-            "number",
-            "Duration in seconds to record (0.1 to 30.0 seconds).",
+        schema_num_range(
+            "Recording duration in seconds (0.1 to 30.0).",
+            Some(0.1),
+            Some(30.0),
+            None,
         ),
     );
     p.insert(
         "fps".into(),
-        schema_prop("integer", "Sampling framerate (1 to 30 FPS, default: 5)."),
+        schema_int_range(
+            "Target capture frame rate (1 to 30 FPS).",
+            Some(1),
+            Some(30),
+            Some(5),
+        ),
     );
     insert_window_selector_props(&mut p);
     insert_target_flag_props(&mut p, true, false, true);
@@ -34,7 +41,7 @@ pub fn get_record_tool_definition() -> ToolDefinition {
         "format".into(),
         schema_enum(
             &["gif", "webp"],
-            "Animation container format ('gif' or 'webp'). Defaults to 'gif', or inferred from outputPath.",
+            "Animation format ('gif' or truecolor animated 'webp'). Inferred from outputPath if omitted, defaulting to 'gif'.",
         ),
     );
     insert_cursor_props(&mut p);
@@ -44,8 +51,15 @@ pub fn get_record_tool_definition() -> ToolDefinition {
 
     ToolDefinition {
         name: "record_screen".to_string(),
-        description: "Continuously record screen frames over a specified duration and encode them into an animated GIF or sequence of images.".to_string(),
+        title: Some("Record Animated Screen Clip".to_string()),
+        description: "Record consecutive frames from a monitor, application window, or multi-monitor panorama over durationSecs and encode them into an animated GIF or truecolor Animated WebP (capped at 100 MiB). Use to capture animations, loading sequences, or UI transitions; use capture_screen for a single frame or capture_session for stateful diff loops. Returns JSON recording metadata (frames, actualFps, sizeBytes, path) plus inline Base64 animation when returnBase64 is enabled. Side effects: blocks for durationSecs, writes to outputPath only when provided (enforcing allowed_output_dirs and allowOverwrite=false by default), and may un-minimize a Windows window when restore=true. Applies fail-closed privacy redactions to every frame; fails on conflicting targets or size limit overflow.".to_string(),
         input_schema: build_object_schema(p, &["durationSecs"]),
+        annotations: Some(ToolAnnotations {
+            read_only_hint: false,
+            destructive_hint: false,
+            idempotent_hint: false,
+            open_world_hint: false,
+        }),
     }
 }
 

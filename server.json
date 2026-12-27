@@ -3,7 +3,7 @@
   "name": "io.github.vusiif/rgc-cli",
   "title": "rgc-cli — Screen Capture & AI Agent Vision MCP Server",
   "description": "Pure-Rust cross-platform screen capture, privacy redaction, SoM+UIA & recording MCP server.",
-  "version": "2.13.2",
+  "version": "2.13.3",
   "websiteUrl": "https://github.com/vusiif/rgc-cli",
   "repository": {
     "url": "https://github.com/vusiif/rgc-cli",
@@ -13,7 +13,7 @@
     {
       "registryType": "cargo",
       "identifier": "rgc-cli",
-      "version": "2.13.2",
+      "version": "2.13.3",
       "packageArguments": [
         {
           "type": "positional",

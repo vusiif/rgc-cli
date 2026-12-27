@@ -17,13 +17,14 @@ use crate::capture;
 use crate::cli::CoordMode;
 use crate::coords::CoordinateSpaceInfo;
 use crate::mcp::tools::{capture_error_to_tool_result, encode_image_to_tool_content, tool_error};
-use crate::mcp::types::{ToolCallResult, ToolContent, ToolDefinition};
+use crate::mcp::types::{ToolAnnotations, ToolCallResult, ToolContent, ToolDefinition};
 use crate::mcp::validation::{
     build_object_schema, insert_cursor_props, insert_output_props, insert_png_compression_prop,
     insert_privacy_props, insert_resize_props, insert_target_flag_props,
     insert_window_selector_props, parse_bool_arg, parse_mcp_capture_target, parse_mcp_image_format,
     parse_mcp_output_path, parse_mcp_png_compression, parse_mcp_privacy_policy, parse_mcp_scale,
-    parse_optional_u32_range, parse_optional_u8_range, schema_enum, schema_prop, SchemaProps,
+    parse_optional_u32_range, parse_optional_u8_range, schema_enum, schema_int_range, schema_prop,
+    SchemaProps,
 };
 use crate::output::{self, OutputDestination};
 use crate::pipeline::{execute_image_pipeline, PipelineOptions};
@@ -264,9 +265,11 @@ pub fn get_session_tool_definition() -> ToolDefinition {
     );
     p.insert(
         "threshold".into(),
-        schema_prop(
-            "integer",
-            "Per-pixel color delta threshold (0-255, default: 16) for change detection.",
+        schema_int_range(
+            "Per-channel pixel delta threshold (0-255) for change detection.",
+            Some(0),
+            Some(255),
+            Some(16),
         ),
     );
     insert_window_selector_props(&mut p);
@@ -274,9 +277,11 @@ pub fn get_session_tool_definition() -> ToolDefinition {
     insert_png_compression_prop(&mut p);
     p.insert(
         "aroundCursor".into(),
-        schema_prop(
-            "integer",
-            "Optional radius in pixels to dynamically crop a square bounding box centered around the mouse cursor.",
+        schema_int_range(
+            "Radius in pixels for a square crop centered on the live mouse cursor.",
+            Some(10),
+            Some(4096),
+            None,
         ),
     );
     insert_resize_props(&mut p);
@@ -285,7 +290,7 @@ pub fn get_session_tool_definition() -> ToolDefinition {
         "som".into(),
         schema_prop(
             "boolean",
-            "Detect interactive UI elements and overlay Set-of-Mark numbered badges.",
+            "Detect interactive UI elements and overlay Set-of-Mark numbered badges with desktop coordinates (default: false).",
         ),
     );
     insert_output_props(&mut p, false);
@@ -301,35 +306,48 @@ pub fn get_session_tool_definition() -> ToolDefinition {
         "tiles".into(),
         schema_prop(
             "boolean",
-            "Optional flag to decompose visual change detection into spatial grid tiles.",
+            "Decompose visual changes into spatial grid diff tiles in the JSON response (default: false).",
         ),
     );
     p.insert(
         "tileSize".into(),
-        schema_prop(
-            "integer",
-            "Spatial grid tile size in pixels (16-512, default: 64) when 'tiles' is enabled.",
+        schema_int_range(
+            "Spatial grid tile size in pixels when 'tiles' is true.",
+            Some(16),
+            Some(512),
+            Some(64),
         ),
     );
     p.insert(
         "waitStableMs".into(),
-        schema_prop(
-            "integer",
-            "Optional duration in milliseconds the screen must remain visually stable before capturing.",
+        schema_int_range(
+            "Duration in milliseconds the target must remain visually unchanged before returning.",
+            Some(50),
+            Some(60000),
+            None,
         ),
     );
     p.insert(
         "waitTimeoutMs".into(),
-        schema_prop(
-            "integer",
-            "Optional timeout in milliseconds for visual stability waiting (default: 5000).",
+        schema_int_range(
+            "Maximum wait duration in milliseconds for waitStableMs.",
+            Some(100),
+            Some(60000),
+            Some(5000),
         ),
     );
 
     ToolDefinition {
         name: "capture_session".to_string(),
-        description: "Stateful incremental screen capture session for AI Agents. Caches prior visual state in memory to detect changes and return cropped deltas, eliminating redundant disk I/O and saving vision tokens.".to_string(),
+        title: Some("Stateful Incremental Screen Capture".to_string()),
+        description: "Stateful incremental capture of a monitor or window (256 MiB LRU, 15-minute TTL, up to 16 sessions), diffing against the prior cached baseline to return cropped changed regions or spatial tiles and minimize vision tokens. Use for multi-step GUI agent loops; use capture_screen instead for stateless one-shot screenshots, full-feature overlays, or template matching. Automatically resets baseline when target geometry or scale changes, or when reset=true. Returns JSON summary (sessionId, frameIndex, isFirstFrame, changed, changedPercent, bbox, tiles, coordinates, captureMethod) plus an inline image on first frame or change. Side effects: mutates in-memory session cache, writes to outputPath only when provided (enforcing allowed_output_dirs and allowOverwrite=false by default), and may un-minimize a Windows window when restore=true.".to_string(),
         input_schema: build_object_schema(p, &[]),
+        annotations: Some(ToolAnnotations {
+            read_only_hint: false,
+            destructive_hint: false,
+            idempotent_hint: false,
+            open_world_hint: false,
+        }),
     }
 }
 

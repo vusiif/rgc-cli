@@ -9,12 +9,12 @@ use crate::action::{self, ClickMarker};
 use crate::capture;
 use crate::cli::CoordMode;
 use crate::mcp::tools::{capture_error_to_tool_result, encode_image_to_tool_content, tool_error};
-use crate::mcp::types::{ToolCallResult, ToolContent, ToolDefinition};
+use crate::mcp::types::{ToolAnnotations, ToolCallResult, ToolContent, ToolDefinition};
 use crate::mcp::validation::{
     build_object_schema, insert_output_props, insert_png_compression_prop,
     insert_target_flag_props, insert_window_selector_props, parse_bool_arg,
     parse_mcp_capture_target, parse_mcp_output_path, parse_mcp_png_compression,
-    parse_optional_u32_range, parse_optional_u8_range, schema_prop, SchemaProps,
+    parse_optional_u32_range, parse_optional_u8_range, schema_int_range, schema_prop, SchemaProps,
 };
 use crate::output::{self, ImageFormat, OutputDestination};
 
@@ -23,37 +23,47 @@ pub fn get_verify_action_tool_definition() -> ToolDefinition {
     let mut p = SchemaProps::new();
     p.insert(
         "x".into(),
-        schema_prop(
-            "integer",
-            "Horizontal target coordinate (X) of the interaction.",
+        schema_int_range(
+            "Horizontal pixel coordinate (X) of the click/interaction target.",
+            Some(0),
+            None,
+            None,
         ),
     );
     p.insert(
         "y".into(),
-        schema_prop(
-            "integer",
-            "Vertical target coordinate (Y) of the interaction.",
+        schema_int_range(
+            "Vertical pixel coordinate (Y) of the click/interaction target.",
+            Some(0),
+            None,
+            None,
         ),
     );
     p.insert(
         "radius".into(),
-        schema_prop(
-            "integer",
-            "Search radius in pixels around (x, y) to check for changes (default: 100, 0 for full screen).",
+        schema_int_range(
+            "Pixel radius around (x, y) to evaluate visual change (0 = entire frame).",
+            Some(0),
+            Some(4096),
+            Some(100),
         ),
     );
     p.insert(
         "timeoutMs".into(),
-        schema_prop(
-            "integer",
-            "Wait duration in milliseconds before sampling follow-up state (default: 500 ms).",
+        schema_int_range(
+            "Wait duration in milliseconds between the baseline and follow-up frame.",
+            Some(0),
+            Some(60000),
+            Some(500),
         ),
     );
     p.insert(
         "threshold".into(),
-        schema_prop(
-            "integer",
-            "Pixel difference threshold (1-255, default: 10).",
+        schema_int_range(
+            "Per-channel pixel delta threshold (1-255) for localized change detection.",
+            Some(1),
+            Some(255),
+            Some(10),
         ),
     );
     insert_window_selector_props(&mut p);
@@ -63,15 +73,22 @@ pub fn get_verify_action_tool_definition() -> ToolDefinition {
         "cropToRoi".into(),
         schema_prop(
             "boolean",
-            "Optional flag to crop the returned annotated image to the ROI bounding box around (x, y).",
+            "Crop the annotated follow-up screenshot to the ROI around (x, y) (default: false).",
         ),
     );
     insert_output_props(&mut p, true);
 
     ToolDefinition {
         name: "verify_action".to_string(),
-        description: "Capture screen state before and after an interaction, verifying whether a localized visual UI change occurred within a radius around (x, y). Returns verification status, changed pixel stats, bounding box, and an annotated screenshot with click ripple feedback.".to_string(),
+        title: Some("Verify Localized UI Action Change".to_string()),
+        description: "Sample a monitor or window before and after timeoutMs to verify whether a localized visual change occurred within radius pixels of (x, y), returning JSON verification stats (verified, changedPixels, changedPercent, bbox) and a click-ripple annotated screenshot. Use to confirm UI feedback right around an interaction point; use capture_screen with diffWith to compare against an arbitrary saved image, or capture_session for ongoing multi-step diff loops. Does not inject mouse/keyboard input. Side effects: waits timeoutMs, writes to outputPath only when provided (subject to allowed_output_dirs and allowOverwrite=false by default), and may un-minimize a Windows window when restore=true. Applies active privacy redactions to both frames.".to_string(),
         input_schema: build_object_schema(p, &["x", "y"]),
+        annotations: Some(ToolAnnotations {
+            read_only_hint: false,
+            destructive_hint: false,
+            idempotent_hint: false,
+            open_world_hint: false,
+        }),
     }
 }
 
