@@ -10,7 +10,7 @@ readme = "README.md"
 description = "Fast, pure-Rust cross-platform screen capture CLI, persistent stdio pipe, and MCP server for humans and AI agents"
 keywords = ["screenshot", "screen-capture", "cli", "mcp", "automation"]
 categories = ["command-line-utilities", "multimedia::images"]
-exclude = ["docs/", "scripts/", "dist/", ".github/"]
+exclude = ["docs/", "scripts/", "dist/", ".github/", "glama.json"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
