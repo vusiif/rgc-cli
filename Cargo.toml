@@ -26,7 +26,7 @@ serde_json = "1.0.157"
 toml = { version = "1.1", default-features = false, features = ["parse", "serde"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-xcap = { version = "0.9", features = ["wgc"] }
+xcap = { version = "0.11", features = ["wgc"] }
 uiautomation = { version = "0.25", default-features = false, features = ["input", "pattern"] }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
