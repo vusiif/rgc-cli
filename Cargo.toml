@@ -1,6 +1,6 @@
 [package]
 name = "rgc-cli"
-version = "2.13.1"
+version = "2.13.2"
 edition = "2021"
 rust-version = "1.89"
 license = "GPL-3.0-or-later"
@@ -10,7 +10,7 @@ readme = "README.md"
 description = "Fast, pure-Rust cross-platform screen capture CLI, persistent stdio pipe, and MCP server for humans and AI agents"
 keywords = ["screenshot", "screen-capture", "cli", "mcp", "automation"]
 categories = ["command-line-utilities", "multimedia::images"]
-exclude = ["docs/", "scripts/", "dist/", ".github/", "glama.json"]
+exclude = ["docs/", "scripts/", "dist/", ".github/", "assets/", "glama.json", "server.json"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

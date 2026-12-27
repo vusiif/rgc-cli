@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.13.2] - 2026-12-27
+
+### Changed
+- **License**: Switched repository and crate licensing from `Apache-2.0` to `GPL-3.0-or-later`.
+- **Distribution & Discoverability**:
+  - Added Official MCP Registry manifest (`server.json`, `io.github.vusiif/rgc-cli`) and visible `mcp-name` verification entry in `README.md` for native Cargo (`crates.io`) MCP Registry publishing.
+  - Added `glama.json` maintainer manifest and documented `cargo install`, `cargo binstall`, and `vusiif/scoop-bucket` installation methods.
+  - Added an interactive first-screen visual demo (`assets/demo.gif`) showcasing real `--client-only`, `--mask :blackout`, `--som --a11y`, and `--diff-with --highlight-diff` outputs.
+
+---
+
 ## [2.13.1] - 2026-12-26
 
 ### Security & Hardening

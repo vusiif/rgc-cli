@@ -15,6 +15,10 @@
 
 **[English](README.md)** | **[简体中文](README_zh.md)**
 
+<br/>
+
+<img src="https://raw.githubusercontent.com/vusiif/rgc-cli/main/assets/demo.gif" alt="rgc-cli 演示：窗口客户端区域直抓、Fail-Closed 隐私脱敏、SoM + UIA 无障碍树融合与增量差异高亮" width="820" />
+
 </div>
 
 ---

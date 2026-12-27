@@ -15,6 +15,10 @@
 
 **[English](README.md)** | **[简体中文](README_zh.md)**
 
+<br/>
+
+<img src="https://raw.githubusercontent.com/vusiif/rgc-cli/main/assets/demo.gif" alt="rgc-cli demo: client-only window capture, fail-closed privacy redaction, Set-of-Mark + Windows UIA fusion, and visual diff highlight" width="820" />
+
 </div>
 
 ---
@@ -478,3 +482,5 @@ Looking for an **ultra-tiny (~185 KB) Windows-only native C++/WinRT binary** wit
 ## 📄 License
 
 Licensed under the [GNU General Public License v3.0 or later](LICENSE) (`GPL-3.0-or-later`).
+
+- Official MCP Registry: `mcp-name: io.github.vusiif/rgc-cli`
