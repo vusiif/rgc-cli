@@ -157,8 +157,7 @@ impl SessionManager {
             let img_bytes = image.as_bytes().len();
             if img_bytes > max_cache_bytes {
                 log::warn!(
-                    "Skipping session '{}' baseline cache: image size ({} bytes) exceeds budget ({} bytes)",
-                    session_id,
+                    "Skipping capture session baseline cache: image size ({} bytes) exceeds budget ({} bytes)",
                     img_bytes,
                     max_cache_bytes
                 );
@@ -536,8 +535,7 @@ fn execute_capture_session_tool_inner(
         manager.get(&session_id).and_then(|rec| {
             if !rec.target_fingerprint.is_empty() && rec.target_fingerprint != target_fingerprint {
                 log::debug!(
-                    "Session '{}' target context changed from '{}' to '{}'. Resetting baseline.",
-                    session_id,
+                    "Capture session target context changed from '{}' to '{}'. Resetting baseline.",
                     rec.target_fingerprint,
                     target_fingerprint
                 );
