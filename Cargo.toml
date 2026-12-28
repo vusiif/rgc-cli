@@ -81,3 +81,7 @@ pkg-fmt = "tgz"
 [package.metadata.binstall.overrides.aarch64-apple-darwin]
 pkg-url = "{ repo }/releases/download/v{ version }/rgc-cli-macos-aarch64.tar.gz"
 pkg-fmt = "tgz"
+
+# Temporary patch until upstream PR https://github.com/nashaofu/xcap/pull/312 is merged and released.
+[patch.crates-io]
+xcap = { git = "https://github.com/vusiif/xcap.git", branch = "patch/v0.9.10-owned-window-fallback" }

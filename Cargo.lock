@@ -1054,8 +1054,7 @@ dependencies = [
 [[package]]
 name = "libwayshot-xcap"
 version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea8a46e4d016ef464e386e4970f5415fe0939c2d63abe0c2f539c05ef88c5fe5"
+source = "git+https://github.com/nashaofu/wayshot?branch=main#4351de93758fa02e3c01b712aabbb8fdb8d7ef19"
 dependencies = [
  "drm 0.15.0",
  "gbm",
@@ -2427,8 +2426,7 @@ checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 [[package]]
 name = "xcap"
 version = "0.9.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e833d39f662982a09608f2550fd4036725f98d78738e40fa7206a26258b06384"
+source = "git+https://github.com/vusiif/xcap.git?branch=patch%2Fv0.9.10-owned-window-fallback#b27ccfbe490fef2edd43ca70cc49ea7f8ea52a2c"
 dependencies = [
  "ashpd",
  "dispatch2",
