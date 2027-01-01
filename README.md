@@ -64,6 +64,9 @@ cargo binstall rgc-cli
 ```
 
 ```powershell
+# WinGet (Windows — built-in package manager)
+winget install vusiif.rgc-cli
+
 # Scoop (Windows)
 scoop bucket add vusiif https://github.com/vusiif/scoop-bucket
 scoop install vusiif/rgc-cli
