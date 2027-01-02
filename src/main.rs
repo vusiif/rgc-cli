@@ -62,7 +62,7 @@ fn sanitize_captured_for_wait(
         mask_regions: args.mask.clone(),
         allow_missing_mask: args.allow_missing_mask,
     };
-    captured.image = pipeline::sanitize_raw_frame(
+    let (sanitized_image, redactions) = pipeline::sanitize_raw_frame_with_redactions(
         captured.image,
         captured.scale_factor,
         captured.crop_offset,
@@ -70,6 +70,8 @@ fn sanitize_captured_for_wait(
         args.coords,
         &policy,
     )?;
+    captured.image = sanitized_image;
+    captured.pre_applied_redactions = Some(redactions);
     Ok(captured)
 }
 
@@ -743,6 +745,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
         mask_windows: args.mask_window.clone(),
         exclude_windows: args.exclude_window.clone(),
         allow_missing_mask: args.allow_missing_mask,
+        pre_applied_redactions: raw_captured.pre_applied_redactions,
         coords_mode: args.coords,
         scale: args.scale,
         max_dimension: args.max_dimension,
@@ -1409,6 +1412,7 @@ fn capture_and_sanitize_target(args: &Cli) -> Result<image::DynamicImage, ApiErr
         mask_windows: args.mask_window.clone(),
         exclude_windows: args.exclude_window.clone(),
         allow_missing_mask: args.allow_missing_mask,
+        pre_applied_redactions: captured.pre_applied_redactions,
         coords_mode: args.coords,
         scale: args.scale,
         max_dimension: args.max_dimension,
@@ -1621,6 +1625,7 @@ mod tests {
             capture_method: capture::CaptureMethod::DirectMonitor,
             warnings: Vec::new(),
             window_id: None,
+            pre_applied_redactions: None,
         };
 
         let sanitized = sanitize_captured_for_wait(&args, captured).unwrap();

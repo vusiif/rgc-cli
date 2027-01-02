@@ -909,11 +909,11 @@ pub fn compute_monitor_relative_window_crop_in_space(
 /// Compute unscaled 1:1 monitor-relative crop bounds `(x, y, width, height)` when window and
 /// monitor bounds already share the same coordinate unit.
 ///
-/// Used by `capture_window_via_monitor_crop` because `xcap::Monitor::capture_region` accepts
-/// coordinates in the same native unit as `window.x()/y()/width()/height()` and
-/// `monitor.x()/y()/width()/height()` on every platform (physical pixels on Windows/Linux,
-/// logical points on macOS).
+/// Used by `capture_window_via_monitor_crop` on Windows (both physical) and macOS (both logical),
+/// where `xcap::Monitor::capture_region` accepts coordinates in the same native unit as
+/// `window.x()/y()/width()/height()` and `monitor.x()/y()/width()/height()`.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn compute_same_unit_monitor_relative_crop(
     win_x: i32,
     win_y: i32,
@@ -936,6 +936,60 @@ fn compute_same_unit_monitor_relative_crop(
         1.0,
         ScreenCoordSpace::Physical,
     )
+}
+
+/// Result of computing a physical-pixel fallback monitor crop: `((x, y, w, h), (clipped_left, clipped_top))`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+type FallbackMonitorCrop = ((u32, u32, u32, u32), (u32, u32));
+
+/// Compute physical-pixel monitor-relative crop bounds and `(clipped_left, clipped_top)` when
+/// window bounds (`win_*`) are physical pixels while monitor bounds (`mon_*`) are reported in
+/// logical units scaled by `scale_factor` (Linux X11 `xcap` convention).
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn compute_linux_physical_monitor_relative_crop(
+    win_x: i32,
+    win_y: i32,
+    win_w: u32,
+    win_h: u32,
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: u32,
+    mon_h: u32,
+    scale_factor: f32,
+) -> Option<FallbackMonitorCrop> {
+    if win_w == 0 || win_h == 0 || mon_w == 0 || mon_h == 0 {
+        return None;
+    }
+
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor as f64
+    } else {
+        1.0
+    };
+    let phys_mon_x = (mon_x as f64 * scale).round() as i64;
+    let phys_mon_y = (mon_y as f64 * scale).round() as i64;
+    let phys_mon_w = ((mon_w as f64) * scale).round().clamp(1.0, u32::MAX as f64) as i64;
+    let phys_mon_h = ((mon_h as f64) * scale).round().clamp(1.0, u32::MAX as f64) as i64;
+
+    let rel_x = (win_x as i64) - phys_mon_x;
+    let rel_y = (win_y as i64) - phys_mon_y;
+
+    let x0 = rel_x.clamp(0, phys_mon_w);
+    let y0 = rel_y.clamp(0, phys_mon_h);
+    let x1 = (rel_x + win_w as i64).clamp(0, phys_mon_w);
+    let y1 = (rel_y + win_h as i64).clamp(0, phys_mon_h);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+
+    let clipped_left = (phys_mon_x - win_x as i64).clamp(0, u32::MAX as i64) as u32;
+    let clipped_top = (phys_mon_y - win_y as i64).clamp(0, u32::MAX as i64) as u32;
+
+    Some((
+        (x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32),
+        (clipped_left, clipped_top),
+    ))
 }
 
 fn capture_window_via_monitor_crop(
@@ -961,41 +1015,91 @@ fn capture_window_via_monitor_crop(
         .map_err(|e| format!("monitor.height(): {e}"))?;
     let scale_factor = monitor.scale_factor().unwrap_or(1.0);
 
-    // xcap::Monitor::capture_region expects coordinates in the same unit as monitor.width()/height()
-    // and window.x()/y()/width()/height() on all platforms (1:1 unscaled subtraction + clamping).
-    let (crop_x, crop_y, crop_w, crop_h) = compute_same_unit_monitor_relative_crop(
-        win_x, win_y, win_w, win_h, mon_x, mon_y, mon_w, mon_h,
-    )
-    .ok_or_else(|| {
-        format!(
-            "window bounds ({win_x}, {win_y}, {win_w}x{win_h}) do not overlap monitor ({mon_x}, {mon_y}, {mon_w}x{mon_h})"
-        )
-    })?;
+    #[cfg(target_os = "linux")]
+    {
+        // On Linux/X11, `xcap::Monitor::x/y/width/height` are divided by `scale_factor` (logical)
+        // while `Window::x/y/width/height` and `Monitor::capture_image()` are physical pixels.
+        // Convert monitor bounds to physical pixels and crop from the physical monitor capture
+        // directly (avoiding xcap's logical-vs-physical `capture_region` mismatch on HiDPI).
+        let ((crop_x, crop_y, crop_w, crop_h), (clipped_left, clipped_top)) =
+            compute_linux_physical_monitor_relative_crop(
+                win_x,
+                win_y,
+                win_w,
+                win_h,
+                mon_x,
+                mon_y,
+                mon_w,
+                mon_h,
+                scale_factor,
+            )
+            .ok_or_else(|| {
+                format!(
+                    "window bounds ({win_x}, {win_y}, {win_w}x{win_h}) do not overlap monitor ({mon_x}, {mon_y}, {mon_w}x{mon_h}, scale={scale_factor})"
+                )
+            })?;
 
-    debug!(
-        "Fallback monitor-region crop: x={}, y={}, w={}, h={} (scale={}, win=({}, {}) {}x{}, mon=({}, {}) {}x{})",
-        crop_x, crop_y, crop_w, crop_h, scale_factor, win_x, win_y, win_w, win_h, mon_x, mon_y, mon_w, mon_h
-    );
-    let raw = monitor
-        .capture_region(crop_x, crop_y, crop_w, crop_h)
-        .map_err(|e| format!("monitor.capture_region(): {e}"))?;
-
-    // Track left/top clipping offset if the window extended past the monitor's origin edge.
-    let clip_scale = match platform_screen_coord_space() {
-        ScreenCoordSpace::Physical => 1.0,
-        ScreenCoordSpace::Logical => {
-            if scale_factor.is_finite() && scale_factor > 0.0 {
-                scale_factor as f64
-            } else {
-                1.0
-            }
+        debug!(
+            "Fallback Linux physical monitor crop: x={}, y={}, w={}, h={} (scale={}, win=({}, {}) {}x{}, mon_logical=({}, {}) {}x{})",
+            crop_x, crop_y, crop_w, crop_h, scale_factor, win_x, win_y, win_w, win_h, mon_x, mon_y, mon_w, mon_h
+        );
+        let raw_mon = monitor
+            .capture_image()
+            .map_err(|e| format!("monitor.capture_image(): {e}"))?;
+        let actual_w = raw_mon.width();
+        let actual_h = raw_mon.height();
+        let x0 = crop_x.min(actual_w);
+        let y0 = crop_y.min(actual_h);
+        let x1 = crop_x.saturating_add(crop_w).min(actual_w);
+        let y1 = crop_y.saturating_add(crop_h).min(actual_h);
+        if x1 <= x0 || y1 <= y0 {
+            return Err(format!(
+                "computed physical fallback crop ({crop_x}, {crop_y}, {crop_w}x{crop_h}) lies outside captured monitor ({actual_w}x{actual_h})"
+            ));
         }
-    };
-    let clipped_left =
-        (((mon_x as i64) - (win_x as i64)).max(0) as f64 * clip_scale).round() as u32;
-    let clipped_top = (((mon_y as i64) - (win_y as i64)).max(0) as f64 * clip_scale).round() as u32;
+        let cropped = image::imageops::crop_imm(&raw_mon, x0, y0, x1 - x0, y1 - y0).to_image();
+        Ok((cropped, (clipped_left, clipped_top)))
+    }
 
-    Ok((raw, (clipped_left, clipped_top)))
+    #[cfg(not(target_os = "linux"))]
+    {
+        // On Windows (physical) and macOS (logical), `xcap::Monitor::capture_region` expects
+        // coordinates in the same unit as monitor.width()/height() and window.x()/y()/width()/height().
+        let (crop_x, crop_y, crop_w, crop_h) = compute_same_unit_monitor_relative_crop(
+            win_x, win_y, win_w, win_h, mon_x, mon_y, mon_w, mon_h,
+        )
+        .ok_or_else(|| {
+            format!(
+                "window bounds ({win_x}, {win_y}, {win_w}x{win_h}) do not overlap monitor ({mon_x}, {mon_y}, {mon_w}x{mon_h})"
+            )
+        })?;
+
+        debug!(
+            "Fallback monitor-region crop: x={}, y={}, w={}, h={} (scale={}, win=({}, {}) {}x{}, mon=({}, {}) {}x{})",
+            crop_x, crop_y, crop_w, crop_h, scale_factor, win_x, win_y, win_w, win_h, mon_x, mon_y, mon_w, mon_h
+        );
+        let raw = monitor
+            .capture_region(crop_x, crop_y, crop_w, crop_h)
+            .map_err(|e| format!("monitor.capture_region(): {e}"))?;
+
+        // Track left/top clipping offset if the window extended past the monitor's origin edge.
+        let clip_scale = match platform_screen_coord_space() {
+            ScreenCoordSpace::Physical => 1.0,
+            ScreenCoordSpace::Logical => {
+                if scale_factor.is_finite() && scale_factor > 0.0 {
+                    scale_factor as f64
+                } else {
+                    1.0
+                }
+            }
+        };
+        let clipped_left =
+            (((mon_x as i64) - (win_x as i64)).max(0) as f64 * clip_scale).round() as u32;
+        let clipped_top =
+            (((mon_y as i64) - (win_y as i64)).max(0) as f64 * clip_scale).round() as u32;
+
+        Ok((raw, (clipped_left, clipped_top)))
+    }
 }
 
 struct RawWindowCapture {
@@ -3136,5 +3240,30 @@ mod tests {
                 "alias-{}",
                 MAX_SELECTOR_CACHE_ENTRIES + 14
             ))));
+    }
+
+    #[test]
+    fn test_compute_linux_physical_monitor_relative_crop_hidpi() {
+        // Logical monitor (960, 0, 1280x720) at 1.5x -> physical (1440, 0, 1920x1080).
+        let ((cx, cy, cw, ch), (cl, ct)) = compute_linux_physical_monitor_relative_crop(
+            1640, 100, 800, 600, 960, 0, 1280, 720, 1.5,
+        )
+        .expect("physical window inside HiDPI monitor must overlap");
+        assert_eq!((cx, cy, cw, ch), (200, 100, 800, 600));
+        assert_eq!((cl, ct), (0, 0));
+
+        // Window extending 100px left and 20px above the HiDPI monitor's physical origin.
+        let ((cx2, cy2, cw2, ch2), (cl2, ct2)) = compute_linux_physical_monitor_relative_crop(
+            1340, -20, 400, 300, 960, 0, 1280, 720, 1.5,
+        )
+        .expect("partially overlapping physical window must clip cleanly");
+        assert_eq!((cx2, cy2, cw2, ch2), (0, 0, 300, 280));
+        assert_eq!((cl2, ct2), (100, 20));
+
+        // Physical window completely on left monitor (0..1440) must NOT overlap right monitor.
+        assert!(compute_linux_physical_monitor_relative_crop(
+            0, 0, 1000, 600, 960, 0, 1280, 720, 1.5,
+        )
+        .is_none());
     }
 }

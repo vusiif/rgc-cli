@@ -2426,7 +2426,7 @@ checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 [[package]]
 name = "xcap"
 version = "0.9.10"
-source = "git+https://github.com/vusiif/xcap.git?branch=patch%2Fv0.9.10-owned-window-fallback#b27ccfbe490fef2edd43ca70cc49ea7f8ea52a2c"
+source = "git+https://github.com/vusiif/xcap.git?branch=patch%2Fv0.9.10-owned-window-fallback#7a1a767504942e660fb7cc09575468ecfa033789"
 dependencies = [
  "ashpd",
  "dispatch2",

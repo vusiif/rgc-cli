@@ -1036,6 +1036,7 @@ mod tests {
                 capture_method: crate::capture::CaptureMethod::DirectMonitor,
                 warnings: Vec::new(),
                 window_id: None,
+                pre_applied_redactions: None,
             })
         };
 

@@ -430,15 +430,18 @@ fn execute_capture_session_tool_inner(
         let mut cap = capture::capture_unified(target.clone(), None, CoordMode::Logical)
             .map_err(SessionWaitErr::Capture)?;
         if sanitize_in_wait {
-            cap.image = crate::pipeline::sanitize_raw_frame(
-                cap.image,
-                cap.scale_factor,
-                cap.crop_offset,
-                Some(cap.origin),
-                CoordMode::Logical,
-                &privacy_policy,
-            )
-            .map_err(SessionWaitErr::Pipeline)?;
+            let (sanitized_image, redactions) =
+                crate::pipeline::sanitize_raw_frame_with_redactions(
+                    cap.image,
+                    cap.scale_factor,
+                    cap.crop_offset,
+                    Some(cap.origin),
+                    CoordMode::Logical,
+                    &privacy_policy,
+                )
+                .map_err(SessionWaitErr::Pipeline)?;
+            cap.image = sanitized_image;
+            cap.pre_applied_redactions = Some(redactions);
         }
         Ok(cap)
     };
@@ -482,22 +485,11 @@ fn execute_capture_session_tool_inner(
         som: som_flag,
         som_threshold: 25,
         som_max_elements: 50,
-        manual_masks: if sanitize_in_wait {
-            Vec::new()
-        } else {
-            privacy_policy.mask_regions.clone()
-        },
-        mask_windows: if sanitize_in_wait {
-            Vec::new()
-        } else {
-            privacy_policy.mask_windows.clone()
-        },
-        exclude_windows: if sanitize_in_wait {
-            Vec::new()
-        } else {
-            privacy_policy.exclude_windows.clone()
-        },
+        manual_masks: privacy_policy.mask_regions.clone(),
+        mask_windows: privacy_policy.mask_windows.clone(),
+        exclude_windows: privacy_policy.exclude_windows.clone(),
         allow_missing_mask: privacy_policy.allow_missing_mask,
+        pre_applied_redactions: c.pre_applied_redactions,
         target_window_id: c.window_id,
         ..Default::default()
     };

@@ -1,28 +1,165 @@
-use image::{DynamicImage, RgbaImage};
+use image::{imageops::FilterType, DynamicImage, RgbaImage};
 use log::debug;
 use xcap::Monitor;
 
 use crate::capture::crop::resolve_crop_region;
-use crate::capture::screen::{
-    capture_screen_with_details, get_monitors, monitor_bounds_to_physical,
-    monitor_origin_in_screen_space,
-};
+use crate::capture::screen::{capture_screen_with_details, get_monitors};
 use crate::capture::types::{CaptureError, CaptureMethod, CapturedScreen};
 use crate::cli::{CoordMode, Region};
 
 const MAX_PANORAMA_DIMENSION: i64 = 16384;
+const MAX_PANORAMA_PIXELS: u64 = 67_108_864;
 
-/// Clamp a virtual desktop axis span (`i64`) safely into `[1, 16384]` before converting to `u32`,
-/// preventing wrap-around truncation when a span exceeds `u32::MAX` or is non-positive.
-#[inline]
-fn clamp_panorama_dimension(span: i64) -> u32 {
-    span.clamp(1, MAX_PANORAMA_DIMENSION) as u32
+/// Validate virtual desktop axis spans (`i64`) explicitly against `[1, 16384]` and the 64 MP
+/// canvas pixel budget, returning `CanvasTooLarge` instead of silently clamping/truncating monitors.
+fn validate_panorama_dimensions(diff_w: i64, diff_h: i64) -> Result<(u32, u32), CaptureError> {
+    if diff_w <= 0 || diff_h <= 0 {
+        return Err(CaptureError::NoMonitorsFound);
+    }
+    if diff_w > MAX_PANORAMA_DIMENSION || diff_h > MAX_PANORAMA_DIMENSION {
+        return Err(CaptureError::CanvasTooLarge {
+            width: diff_w.clamp(1, u32::MAX as i64) as u32,
+            height: diff_h.clamp(1, u32::MAX as i64) as u32,
+        });
+    }
+    let total_w = diff_w as u32;
+    let total_h = diff_h as u32;
+    if (total_w as u64).saturating_mul(total_h as u64) > MAX_PANORAMA_PIXELS {
+        return Err(CaptureError::CanvasTooLarge {
+            width: total_w,
+            height: total_h,
+        });
+    }
+    Ok((total_w, total_h))
 }
 
-struct MonItem {
-    monitor: Monitor,
-    phys_x: i64,
-    phys_y: i64,
+#[derive(Debug, Clone, Copy)]
+struct MonitorLayoutInput {
+    raw_x: i32,
+    raw_y: i32,
+    raw_w: u32,
+    raw_h: u32,
+    scale_factor: f32,
+    is_primary: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MonitorCanvasSlot {
+    rel_x: i64,
+    rel_y: i64,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Debug, Clone)]
+struct PanoramaLayout {
+    total_w: u32,
+    total_h: u32,
+    layout_scale: f32,
+    min_canvas_x: i64,
+    min_canvas_y: i64,
+    min_logical_x: i32,
+    min_logical_y: i32,
+    slots: Vec<MonitorCanvasSlot>,
+}
+
+/// Compute unified canvas coordinates for multi-monitor stitching.
+///
+/// - When `logical_coords` is `false` (Windows), `xcap::Monitor::x/y/width/height` already live
+///   in a single shared physical pixel space.
+/// - When `logical_coords` is `true` (macOS/Linux), `xcap::Monitor::x/y/width/height` share a
+///   unified logical desktop space; scaling each monitor's origin by its own DPI would create
+///   black gaps or overlaps on mixed-DPI setups. Instead, we project all monitors with a single
+///   unified `layout_scale = max(scale_factors)` (no-op when all monitors share the same DPI).
+fn compute_panorama_layout(
+    inputs: &[MonitorLayoutInput],
+    logical_coords: bool,
+) -> Result<PanoramaLayout, CaptureError> {
+    if inputs.is_empty() {
+        return Err(CaptureError::NoMonitorsFound);
+    }
+
+    let mut primary_scale: Option<f32> = None;
+    let mut fallback_scale: Option<f32> = None;
+    let mut max_scale: f32 = 1.0;
+
+    for m in inputs {
+        if m.scale_factor.is_finite() && m.scale_factor > 0.0 {
+            if fallback_scale.is_none() {
+                fallback_scale = Some(m.scale_factor);
+            }
+            if m.is_primary {
+                primary_scale = Some(m.scale_factor);
+            }
+            if m.scale_factor > max_scale {
+                max_scale = m.scale_factor;
+            }
+        }
+    }
+
+    let layout_scale = if logical_coords {
+        max_scale
+    } else {
+        primary_scale.or(fallback_scale).unwrap_or(1.0)
+    };
+    let coord_scale = if logical_coords {
+        layout_scale as f64
+    } else {
+        1.0
+    };
+
+    let mut abs_slots = Vec::with_capacity(inputs.len());
+    let mut min_x = i64::MAX;
+    let mut min_y = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut max_y = i64::MIN;
+    let mut min_logical_x = i32::MAX;
+    let mut min_logical_y = i32::MAX;
+
+    for m in inputs {
+        let px = (m.raw_x as f64 * coord_scale).round() as i64;
+        let py = (m.raw_y as f64 * coord_scale).round() as i64;
+        let pw = ((m.raw_w as f64) * coord_scale)
+            .round()
+            .clamp(1.0, u32::MAX as f64) as u32;
+        let ph = ((m.raw_h as f64) * coord_scale)
+            .round()
+            .clamp(1.0, u32::MAX as f64) as u32;
+
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px.saturating_add(pw as i64));
+        max_y = max_y.max(py.saturating_add(ph as i64));
+        min_logical_x = min_logical_x.min(m.raw_x);
+        min_logical_y = min_logical_y.min(m.raw_y);
+
+        abs_slots.push((px, py, pw, ph));
+    }
+
+    let diff_w = max_x.saturating_sub(min_x);
+    let diff_h = max_y.saturating_sub(min_y);
+    let (total_w, total_h) = validate_panorama_dimensions(diff_w, diff_h)?;
+
+    let slots = abs_slots
+        .into_iter()
+        .map(|(px, py, pw, ph)| MonitorCanvasSlot {
+            rel_x: px.saturating_sub(min_x),
+            rel_y: py.saturating_sub(min_y),
+            width: pw,
+            height: ph,
+        })
+        .collect();
+
+    Ok(PanoramaLayout {
+        total_w,
+        total_h,
+        layout_scale,
+        min_canvas_x: min_x,
+        min_canvas_y: min_y,
+        min_logical_x,
+        min_logical_y,
+        slots,
+    })
 }
 
 /// Safely blit a monitor RGBA buffer into a panorama canvas without out-of-bounds slice panics.
@@ -72,15 +209,8 @@ pub fn capture_all_monitors_with_details(
         return capture_screen_with_details(Some(0), region, coords);
     }
 
-    let mut items = Vec::with_capacity(monitors.len());
-    let mut min_phys_x = i64::MAX;
-    let mut min_phys_y = i64::MAX;
-    let mut max_phys_x = i64::MIN;
-    let mut max_phys_y = i64::MIN;
-    let mut min_screen_x = i32::MAX;
-    let mut min_screen_y = i32::MAX;
-    let mut primary_scale: Option<f32> = None;
-    let mut fallback_scale: Option<f32> = None;
+    let mut active_monitors: Vec<Monitor> = Vec::with_capacity(monitors.len());
+    let mut layout_inputs: Vec<MonitorLayoutInput> = Vec::with_capacity(monitors.len());
 
     for m in monitors {
         let w = m.width().map_err(CaptureError::MonitorPropertyFailed)?;
@@ -91,89 +221,62 @@ pub fn capture_all_monitors_with_details(
         let raw_x = m.x().unwrap_or(0);
         let raw_y = m.y().unwrap_or(0);
         let scale = m.scale_factor().unwrap_or(1.0);
-        if scale.is_finite() && scale > 0.0 {
-            if fallback_scale.is_none() {
-                fallback_scale = Some(scale);
-            }
-            if m.is_primary().unwrap_or(false) {
-                primary_scale = Some(scale);
-            }
-        }
+        let is_primary = m.is_primary().unwrap_or(false);
 
-        let (phys_x, phys_y, phys_w, phys_h) =
-            monitor_bounds_to_physical(raw_x, raw_y, w, h, scale);
-        let (screen_x, screen_y) = monitor_origin_in_screen_space(raw_x, raw_y, scale);
-
-        min_phys_x = min_phys_x.min(phys_x);
-        min_phys_y = min_phys_y.min(phys_y);
-        max_phys_x = max_phys_x.max(phys_x.saturating_add(phys_w as i64));
-        max_phys_y = max_phys_y.max(phys_y.saturating_add(phys_h as i64));
-        min_screen_x = min_screen_x.min(screen_x);
-        min_screen_y = min_screen_y.min(screen_y);
-
-        items.push(MonItem {
-            monitor: m,
-            phys_x,
-            phys_y,
+        layout_inputs.push(MonitorLayoutInput {
+            raw_x,
+            raw_y,
+            raw_w: w,
+            raw_h: h,
+            scale_factor: scale,
+            is_primary,
         });
+        active_monitors.push(m);
     }
 
-    if items.is_empty() {
-        return Err(CaptureError::NoMonitorsFound);
-    }
-
-    let primary_scale = primary_scale.or(fallback_scale).unwrap_or(1.0);
-    let diff_w = max_phys_x.saturating_sub(min_phys_x);
-    let diff_h = max_phys_y.saturating_sub(min_phys_y);
-    let total_w = clamp_panorama_dimension(diff_w);
-    let total_h = clamp_panorama_dimension(diff_h);
-
-    let total_pixels = (total_w as u64) * (total_h as u64);
-    if total_pixels > 67_108_864 {
-        return Err(CaptureError::CanvasTooLarge {
-            width: total_w,
-            height: total_h,
-        });
-    }
+    let logical_coords = !cfg!(target_os = "windows");
+    let layout = compute_panorama_layout(&layout_inputs, logical_coords)?;
 
     // Pre-validate crop region before capturing all monitors and allocating up to 256MB.
     let prevalidated_crop = if let Some(reg) = region {
         Some(resolve_crop_region(
             reg,
             coords,
-            primary_scale,
-            total_w,
-            total_h,
+            layout.layout_scale,
+            layout.total_w,
+            layout.total_h,
         )?)
     } else {
         None
     };
 
     debug!(
-        "Stitching multi-monitor panorama: virtual desktop ({}, {})..({}, {}) = {}x{}, displays: {}",
-        min_phys_x,
-        min_phys_y,
-        max_phys_x,
-        max_phys_y,
-        total_w,
-        total_h,
-        items.len()
+        "Stitching multi-monitor panorama: canvas origin ({}, {}), size={}x{}, scale={}, displays={}",
+        layout.min_canvas_x,
+        layout.min_canvas_y,
+        layout.total_w,
+        layout.total_h,
+        layout.layout_scale,
+        active_monitors.len()
     );
 
-    let mut canvas = RgbaImage::new(total_w, total_h);
+    let mut canvas = RgbaImage::new(layout.total_w, layout.total_h);
 
-    for item in items {
-        let raw = item
-            .monitor
+    for (monitor, slot) in active_monitors.into_iter().zip(layout.slots.iter()) {
+        let raw = monitor
             .capture_image()
             .map_err(CaptureError::CaptureFailed)?;
-        let rel_x = item.phys_x.saturating_sub(min_phys_x);
-        let rel_y = item.phys_y.saturating_sub(min_phys_y);
-        blit_monitor_into_canvas(&mut canvas, &raw, rel_x, rel_y);
+        if logical_coords && (raw.width() != slot.width || raw.height() != slot.height) {
+            let scaled =
+                image::imageops::resize(&raw, slot.width, slot.height, FilterType::Triangle);
+            blit_monitor_into_canvas(&mut canvas, &scaled, slot.rel_x, slot.rel_y);
+        } else {
+            blit_monitor_into_canvas(&mut canvas, &raw, slot.rel_x, slot.rel_y);
+        }
     }
 
     let (image, crop_offset) = if let Some((crop_x, crop_y, crop_w, crop_h)) = prevalidated_crop {
-        if crop_x == 0 && crop_y == 0 && crop_w == total_w && crop_h == total_h {
+        if crop_x == 0 && crop_y == 0 && crop_w == layout.total_w && crop_h == layout.total_h {
             (DynamicImage::ImageRgba8(canvas), (0, 0))
         } else {
             let cropped =
@@ -184,11 +287,20 @@ pub fn capture_all_monitors_with_details(
         (DynamicImage::ImageRgba8(canvas), (0, 0))
     };
 
+    let monitor_origin = if cfg!(target_os = "macos") {
+        (layout.min_logical_x, layout.min_logical_y)
+    } else {
+        (
+            layout.min_canvas_x.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            layout.min_canvas_y.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+        )
+    };
+
     Ok(CapturedScreen {
         image,
-        scale_factor: primary_scale,
+        scale_factor: layout.layout_scale,
         crop_offset,
-        monitor_origin: (min_screen_x, min_screen_y),
+        monitor_origin,
         capture_method: CaptureMethod::AllMonitorsPanorama,
         warnings: Vec::new(),
     })
@@ -230,19 +342,118 @@ mod tests {
     }
 
     #[test]
-    fn test_clamp_panorama_dimension_prevents_u32_wraparound() {
-        assert_eq!(clamp_panorama_dimension(i64::MIN), 1);
-        assert_eq!(clamp_panorama_dimension(-100), 1);
-        assert_eq!(clamp_panorama_dimension(0), 1);
-        assert_eq!(clamp_panorama_dimension(1), 1);
-        assert_eq!(clamp_panorama_dimension(1920), 1920);
-        assert_eq!(clamp_panorama_dimension(16384), 16384);
-        assert_eq!(clamp_panorama_dimension(20000), 16384);
-        // Values exceeding u32::MAX must clamp to 16384 rather than wrapping around to 0..16383.
-        assert_eq!(clamp_panorama_dimension(u32::MAX as i64), 16384);
-        assert_eq!(clamp_panorama_dimension((u32::MAX as i64) + 1), 16384);
-        assert_eq!(clamp_panorama_dimension((u32::MAX as i64) + 500), 16384);
-        assert_eq!(clamp_panorama_dimension(i64::MAX), 16384);
+    fn test_validate_panorama_dimensions_rejects_oversized_instead_of_silent_clamping() {
+        assert!(matches!(
+            validate_panorama_dimensions(i64::MIN, 1080),
+            Err(CaptureError::NoMonitorsFound)
+        ));
+        assert!(matches!(
+            validate_panorama_dimensions(0, 1080),
+            Err(CaptureError::NoMonitorsFound)
+        ));
+        assert_eq!(
+            validate_panorama_dimensions(1920, 1080).unwrap(),
+            (1920, 1080)
+        );
+        assert_eq!(
+            validate_panorama_dimensions(16384, 2160).unwrap(),
+            (16384, 2160)
+        );
+
+        // Width > 16384 must fail explicitly instead of silently truncating monitors beyond 16384.
+        assert!(matches!(
+            validate_panorama_dimensions(20000, 1080),
+            Err(CaptureError::CanvasTooLarge {
+                width: 20000,
+                height: 1080
+            })
+        ));
+        // Values exceeding u32::MAX must also return CanvasTooLarge without wrapping around.
+        assert!(matches!(
+            validate_panorama_dimensions((u32::MAX as i64) + 500, 1080),
+            Err(CaptureError::CanvasTooLarge {
+                width: u32::MAX,
+                height: 1080
+            })
+        ));
+        // Within 16384 per axis but exceeding 64 MP total budget.
+        assert!(matches!(
+            validate_panorama_dimensions(16384, 8192),
+            Err(CaptureError::CanvasTooLarge {
+                width: 16384,
+                height: 8192
+            })
+        ));
+    }
+
+    #[test]
+    fn test_compute_panorama_layout_mixed_dpi_logical_eliminates_gaps_and_overlaps() {
+        // 1.0x left monitor adjacent to 2.0x right monitor in shared logical desktop coordinates.
+        let left_1x_right_2x = [
+            MonitorLayoutInput {
+                raw_x: 0,
+                raw_y: 0,
+                raw_w: 1920,
+                raw_h: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            MonitorLayoutInput {
+                raw_x: 1920,
+                raw_y: 0,
+                raw_w: 1920,
+                raw_h: 1080,
+                scale_factor: 2.0,
+                is_primary: false,
+            },
+        ];
+        let layout = compute_panorama_layout(&left_1x_right_2x, true).unwrap();
+        assert_eq!(layout.layout_scale, 2.0);
+        assert_eq!((layout.total_w, layout.total_h), (7680, 2160));
+        assert_eq!(
+            layout.slots[0],
+            MonitorCanvasSlot {
+                rel_x: 0,
+                rel_y: 0,
+                width: 3840,
+                height: 2160,
+            }
+        );
+        assert_eq!(
+            layout.slots[1],
+            MonitorCanvasSlot {
+                rel_x: 3840,
+                rel_y: 0,
+                width: 3840,
+                height: 2160,
+            }
+        );
+
+        // Reversed order (2.0x left, 1.0x right) must also abut seamlessly with zero overlap.
+        let left_2x_right_1x = [
+            MonitorLayoutInput {
+                raw_x: 0,
+                raw_y: 0,
+                raw_w: 1920,
+                raw_h: 1080,
+                scale_factor: 2.0,
+                is_primary: true,
+            },
+            MonitorLayoutInput {
+                raw_x: 1920,
+                raw_y: 0,
+                raw_w: 1920,
+                raw_h: 1080,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+        ];
+        let layout_rev = compute_panorama_layout(&left_2x_right_1x, true).unwrap();
+        assert_eq!((layout_rev.total_w, layout_rev.total_h), (7680, 2160));
+        assert_eq!(
+            layout_rev.slots[0].rel_x + layout_rev.slots[0].width as i64,
+            layout_rev.slots[1].rel_x
+        );
     }
 
     #[test]

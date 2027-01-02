@@ -601,15 +601,18 @@ fn execute_capture_tool_inner(
         let mut c = capture::capture_unified(target.clone(), region.as_ref(), coords)
             .map_err(WaitCaptureErr::Capture)?;
         if sanitize_in_wait {
-            c.image = crate::pipeline::sanitize_raw_frame(
-                c.image,
-                c.scale_factor,
-                c.crop_offset,
-                Some(c.origin),
-                coords,
-                &privacy_policy,
-            )
-            .map_err(WaitCaptureErr::Pipeline)?;
+            let (sanitized_image, redactions) =
+                crate::pipeline::sanitize_raw_frame_with_redactions(
+                    c.image,
+                    c.scale_factor,
+                    c.crop_offset,
+                    Some(c.origin),
+                    coords,
+                    &privacy_policy,
+                )
+                .map_err(WaitCaptureErr::Pipeline)?;
+            c.image = sanitized_image;
+            c.pre_applied_redactions = Some(redactions);
         }
         Ok(c)
     };
@@ -661,22 +664,11 @@ fn execute_capture_tool_inner(
     let pipeline_options = crate::pipeline::PipelineOptions {
         cursor: cursor_flag,
         highlight_cursor: highlight_cursor_flag,
-        manual_masks: if sanitize_in_wait {
-            Vec::new()
-        } else {
-            privacy_policy.mask_regions
-        },
-        mask_windows: if sanitize_in_wait {
-            Vec::new()
-        } else {
-            privacy_policy.mask_windows
-        },
-        exclude_windows: if sanitize_in_wait {
-            Vec::new()
-        } else {
-            privacy_policy.exclude_windows
-        },
+        manual_masks: privacy_policy.mask_regions,
+        mask_windows: privacy_policy.mask_windows,
+        exclude_windows: privacy_policy.exclude_windows,
         allow_missing_mask: privacy_policy.allow_missing_mask,
+        pre_applied_redactions: captured.pre_applied_redactions,
         coords_mode: coords,
         scale,
         max_dimension,

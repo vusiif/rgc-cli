@@ -29,6 +29,9 @@ use crate::output;
 use crate::som;
 use crate::transform::{self, DiffResult};
 
+/// A physical-pixel privacy redaction rectangle `(x, y, width, height, effect)`.
+pub type RedactionRect = (u32, u32, u32, u32, crate::cli::MaskEffect);
+
 /// Configuration options controlling all processing stages of the pipeline.
 #[derive(Debug, Clone, Default)]
 pub struct PipelineOptions {
@@ -38,6 +41,11 @@ pub struct PipelineOptions {
     pub mask_windows: Vec<MaskWindow>,
     pub exclude_windows: Vec<String>,
     pub allow_missing_mask: bool,
+    /// When `Some`, privacy redactions were already applied to `raw_image` (e.g., during a wait loop).
+    /// Stage 2 skips re-redacting pixels (preventing double blur/pixelate) while forwarding these
+    /// rectangles (adjusted for any `around_cursor` crop) to Stage 5 UIA filtering alongside
+    /// `mask_windows` and `exclude_windows`.
+    pub pre_applied_redactions: Option<Vec<RedactionRect>>,
     pub coords_mode: CoordMode,
     pub scale: Option<f64>,
     pub max_dimension: Option<u32>,
@@ -174,7 +182,7 @@ fn apply_stage3_resize(
     current
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 fn apply_privacy_redactions(
     rgba: &mut RgbaImage,
     scale_factor: f32,
@@ -185,7 +193,7 @@ fn apply_privacy_redactions(
     mask_windows: &[MaskWindow],
     exclude_windows: &[String],
     allow_missing_mask: bool,
-) -> Result<Vec<(u32, u32, u32, u32, crate::cli::MaskEffect)>, ApiError> {
+) -> Result<Vec<RedactionRect>, ApiError> {
     let mut combined_mask_windows = mask_windows.to_vec();
     for query in exclude_windows {
         combined_mask_windows.push(MaskWindow {
@@ -238,24 +246,25 @@ fn apply_privacy_redactions(
 }
 
 /// Sanitize a raw captured frame by applying all configured privacy redactions (manual mask
-/// regions, masked windows, and excluded windows) before diffing, wait loops, or template matching.
-pub fn sanitize_raw_frame(
+/// regions, masked windows, and excluded windows) before diffing, wait loops, or template matching,
+/// returning both the sanitized image and the applied physical-pixel redaction rectangles.
+pub fn sanitize_raw_frame_with_redactions(
     image: DynamicImage,
     scale_factor: f32,
     crop_offset: (u32, u32),
     monitor_origin: Option<(i32, i32)>,
     coords_mode: CoordMode,
     policy: &crate::config::PrivacyPolicy,
-) -> Result<DynamicImage, ApiError> {
+) -> Result<(DynamicImage, Vec<RedactionRect>), ApiError> {
     if policy.mask_regions.is_empty()
         && policy.mask_windows.is_empty()
         && policy.exclude_windows.is_empty()
     {
-        return Ok(image);
+        return Ok((image, Vec::new()));
     }
 
     let mut rgba = image.into_rgba8();
-    apply_privacy_redactions(
+    let redactions = apply_privacy_redactions(
         &mut rgba,
         scale_factor,
         crop_offset,
@@ -266,7 +275,51 @@ pub fn sanitize_raw_frame(
         &policy.exclude_windows,
         policy.allow_missing_mask,
     )?;
-    Ok(DynamicImage::ImageRgba8(rgba))
+    Ok((DynamicImage::ImageRgba8(rgba), redactions))
+}
+
+/// Sanitize a raw captured frame by applying all configured privacy redactions (manual mask
+/// regions, masked windows, and excluded windows) before diffing, wait loops, or template matching.
+pub fn sanitize_raw_frame(
+    image: DynamicImage,
+    scale_factor: f32,
+    crop_offset: (u32, u32),
+    monitor_origin: Option<(i32, i32)>,
+    coords_mode: CoordMode,
+    policy: &crate::config::PrivacyPolicy,
+) -> Result<DynamicImage, ApiError> {
+    sanitize_raw_frame_with_redactions(
+        image,
+        scale_factor,
+        crop_offset,
+        monitor_origin,
+        coords_mode,
+        policy,
+    )
+    .map(|(img, _)| img)
+}
+
+fn shift_redactions_for_crop(
+    redactions: &[RedactionRect],
+    crop_x: u32,
+    crop_y: u32,
+    canvas_w: u32,
+    canvas_h: u32,
+) -> Vec<RedactionRect> {
+    redactions
+        .iter()
+        .filter_map(|&(rx, ry, rw, rh, effect)| {
+            let x0 = rx.max(crop_x);
+            let y0 = ry.max(crop_y);
+            let x1 = rx.saturating_add(rw).min(crop_x.saturating_add(canvas_w));
+            let y1 = ry.saturating_add(rh).min(crop_y.saturating_add(canvas_h));
+            if x1 > x0 && y1 > y0 {
+                Some((x0 - crop_x, y0 - crop_y, x1 - x0, y1 - y0, effect))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// Execute the unified capture pipeline on raw captured canvas.
@@ -300,6 +353,7 @@ pub fn execute_image_pipeline(
 
     let mut rgba = raw_image.into_rgba8();
     let mut effective_crop_offset = crop_offset;
+    let mut around_cursor_delta = (0u32, 0u32);
     let mut raw_canvas_cursor = raw_canvas_cursor;
 
     // Draw cursor overlay on raw canvas before scaling (ensures sharp cursor glyph)
@@ -343,6 +397,7 @@ pub fn execute_image_pipeline(
         rgba = image::imageops::crop_imm(&rgba, ac_x, ac_y, ac_w, ac_h).to_image();
         effective_crop_offset.0 += ac_x;
         effective_crop_offset.1 += ac_y;
+        around_cursor_delta = (ac_x, ac_y);
         canvas_w = rgba.width();
         canvas_h = rgba.height();
 
@@ -354,18 +409,31 @@ pub fn execute_image_pipeline(
         }
     }
 
-    // Stage 2: Privacy redaction masks (blackout, transparent, pixelate, blur, and excluded windows)
-    let redactions = apply_privacy_redactions(
-        &mut rgba,
-        scale_factor,
-        effective_crop_offset,
-        monitor_origin,
-        options.coords_mode,
-        &options.manual_masks,
-        &options.mask_windows,
-        &options.exclude_windows,
-        options.allow_missing_mask,
-    )?;
+    // Stage 2: Privacy redaction masks (blackout, transparent, pixelate, blur, and excluded windows).
+    // If wait-loop sanitization already redacted the raw frame, reuse its rectangles (translated for
+    // any Stage 1.5 around_cursor crop) instead of re-redacting pixels a second time, while still
+    // keeping `options.mask_windows` / `options.exclude_windows` intact for Stage 5 UIA filtering.
+    let redactions = if let Some(ref pre_applied) = options.pre_applied_redactions {
+        shift_redactions_for_crop(
+            pre_applied,
+            around_cursor_delta.0,
+            around_cursor_delta.1,
+            canvas_w,
+            canvas_h,
+        )
+    } else {
+        apply_privacy_redactions(
+            &mut rgba,
+            scale_factor,
+            effective_crop_offset,
+            monitor_origin,
+            options.coords_mode,
+            &options.manual_masks,
+            &options.mask_windows,
+            &options.exclude_windows,
+            options.allow_missing_mask,
+        )?
+    };
 
     // Stage 3: Image scaling & hard security.max_dimension upper cap
     let security_max_dim = crate::config::get_active_config().security.max_dimension;
@@ -1556,5 +1624,127 @@ mod tests {
             &tolerant_policy,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn test_pre_applied_redactions_preserve_uia_filtering_and_avoid_double_redaction() {
+        // Simulate a frame already pre-sanitized by a wait loop, using a distinctive non-black
+        // pixel inside the redacted rect (20, 20, 120, 80) to prove Stage 2 does NOT overwrite
+        // pixels a second time while Stage 5 still filters both geometric and window-name UIA nodes.
+        let sentinel = image::Rgba([11, 22, 33, 255]);
+        let mut rgba = RgbaImage::from_pixel(400, 300, image::Rgba([24, 24, 24, 255]));
+        for y in 20..100 {
+            for x in 20..140 {
+                rgba.put_pixel(x, y, sentinel);
+            }
+        }
+        // Visible public button outside the redacted region
+        for y in 180..220 {
+            for x in 220..340 {
+                rgba.put_pixel(x, y, image::Rgba([230, 230, 230, 255]));
+            }
+        }
+
+        let a11y_nodes = vec![
+            // Inside pre-applied redaction rect (canvas 20..140, 20..100 -> screen 120..240, 70..150)
+            crate::accessibility::AccessibilityNode::new(
+                130,
+                80,
+                90,
+                30,
+                "Button",
+                Some("Secret Vault Token".to_string()),
+                true,
+            ),
+            // Outside redaction rect, but matches exclude_windows rule
+            crate::accessibility::AccessibilityNode::new(
+                110,
+                250,
+                100,
+                30,
+                "Button",
+                Some("1Password Quick Unlock".to_string()),
+                true,
+            ),
+            // Public button -> must survive
+            crate::accessibility::AccessibilityNode::new(
+                320,
+                230,
+                120,
+                40,
+                "Button",
+                Some("Continue".to_string()),
+                true,
+            ),
+        ];
+
+        let options = PipelineOptions {
+            som: true,
+            som_threshold: 15,
+            som_max_elements: 50,
+            accessibility: true,
+            manual_masks: vec![MaskRegion {
+                region: crate::cli::Region {
+                    x: 20,
+                    y: 20,
+                    width: 120,
+                    height: 80,
+                },
+                effect: crate::cli::MaskEffect::Blackout,
+            }],
+            exclude_windows: vec!["1Password".to_string()],
+            allow_missing_mask: true,
+            pre_applied_redactions: Some(vec![(20, 20, 120, 80, crate::cli::MaskEffect::Blackout)]),
+            coords_mode: CoordMode::Physical,
+            a11y_nodes_override: Some(a11y_nodes),
+            screen_coord_space_override: Some(ScreenCoordSpace::Physical),
+            ..Default::default()
+        };
+
+        let res = execute_image_pipeline(
+            DynamicImage::ImageRgba8(rgba),
+            1.0,
+            (0, 0),
+            Some((100, 50)),
+            &options,
+        )
+        .expect("Pipeline with pre_applied_redactions should succeed");
+
+        // 1. Sentinel pixel inside pre-applied region was NOT overwritten by a second blackout pass.
+        assert_eq!(res.image.to_rgba8().get_pixel(50, 50), &sentinel);
+
+        // 2. Both redacted-area and excluded-window UIA nodes were stripped; public button survived.
+        let elements = res.elements.expect("SoM elements should be present");
+        assert!(
+            !elements
+                .iter()
+                .any(|e| e.label.as_deref() == Some("Secret Vault Token")),
+            "UIA node inside pre-applied redaction must be filtered out"
+        );
+        assert!(
+            !elements
+                .iter()
+                .any(|e| e.label.as_deref() == Some("1Password Quick Unlock")),
+            "UIA node matching exclude_windows must be filtered out even when pre-sanitized"
+        );
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.label.as_deref() == Some("Continue")),
+            "Non-redacted UIA node must survive"
+        );
+
+        // 3. Verify shift_redactions_for_crop translates and clips rectangles for around_cursor crops.
+        let shifted = shift_redactions_for_crop(
+            &[(20, 20, 120, 80, crate::cli::MaskEffect::Blackout)],
+            50,
+            30,
+            100,
+            100,
+        );
+        assert_eq!(
+            shifted,
+            vec![(0, 0, 90, 70, crate::cli::MaskEffect::Blackout)]
+        );
     }
 }

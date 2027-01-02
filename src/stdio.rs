@@ -104,6 +104,7 @@ impl StdioBackend for SystemStdioBackend {
 
 #[derive(Clone)]
 struct CachedStdioFrame {
+    context_fingerprint: String,
     image: Arc<DynamicImage>,
     last_accessed: Instant,
 }
@@ -132,7 +133,31 @@ impl StdioFrameCache {
         Some(Arc::clone(&entry.image))
     }
 
+    /// Retrieve the cached previous frame for `key` only when its capture context fingerprint
+    /// matches `expected_context`, preventing bogus cross-window/region/scale/mask diffs.
+    pub fn get_with_context(
+        &mut self,
+        key: &str,
+        expected_context: &str,
+    ) -> Option<Arc<DynamicImage>> {
+        let entry = self.slots.get_mut(key)?;
+        if entry.context_fingerprint != expected_context {
+            return None;
+        }
+        entry.last_accessed = Instant::now();
+        Some(Arc::clone(&entry.image))
+    }
+
     pub fn store(&mut self, key: String, image: Arc<DynamicImage>) {
+        self.store_with_context(key, String::new(), image);
+    }
+
+    pub fn store_with_context(
+        &mut self,
+        key: String,
+        context_fingerprint: String,
+        image: Arc<DynamicImage>,
+    ) {
         // Remove any stale baseline for `key` first so an oversized frame cannot leave
         // an outdated previous frame cached under the same session key.
         self.slots.remove(&key);
@@ -161,6 +186,7 @@ impl StdioFrameCache {
         self.slots.insert(
             key,
             CachedStdioFrame {
+                context_fingerprint,
                 image,
                 last_accessed: Instant::now(),
             },
@@ -801,7 +827,13 @@ fn sanitize_captured_for_wait(
     coords: CoordMode,
     privacy_policy: &PrivacyPolicy,
 ) -> Result<UnifiedCaptured, ApiError> {
-    captured.image = pipeline::sanitize_raw_frame(
+    if privacy_policy.mask_regions.is_empty()
+        && privacy_policy.mask_windows.is_empty()
+        && privacy_policy.exclude_windows.is_empty()
+    {
+        return Ok(captured);
+    }
+    let (sanitized_image, redactions) = pipeline::sanitize_raw_frame_with_redactions(
         captured.image,
         captured.scale_factor,
         captured.crop_offset,
@@ -809,6 +841,8 @@ fn sanitize_captured_for_wait(
         coords,
         privacy_policy,
     )?;
+    captured.image = sanitized_image;
+    captured.pre_applied_redactions = Some(redactions);
     Ok(captured)
 }
 
@@ -1053,6 +1087,7 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
         .clamp(10, MAX_STDIO_WAIT_TIMEOUT_MS)
         .min(wait_timeout_ms.max(10));
     let wait_interval = Duration::from_millis(wait_interval_ms);
+    let target_desc = format!("{target:?}");
 
     let raw_captured = if params.wait_window.is_some() {
         let selector = match &target {
@@ -1128,8 +1163,21 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
         .map(|s| s.chars().take(128).collect::<String>())
         .unwrap_or_else(|| "default".to_string());
 
+    let context_fingerprint = format!(
+        "target={target_desc}|win_id={:?}|region={region:?}|around_cursor={:?}|coords={coords:?}|scale={:?}|max_dim={:?}|cursor={effective_cursor}|hl_cursor={}|masks={:?}|mask_win={:?}|excl_win={:?}|allow_missing={}",
+        raw_captured.window_id,
+        params.around_cursor,
+        effective_scale,
+        effective_max_dimension,
+        params.highlight_cursor,
+        privacy_policy.mask_regions,
+        privacy_policy.mask_windows,
+        privacy_policy.exclude_windows,
+        privacy_policy.allow_missing_mask,
+    );
+
     let cached_prev_ref = if params.diff_with_prev {
-        cache.get(&session_key)
+        cache.get_with_context(&session_key, &context_fingerprint)
     } else {
         None
     };
@@ -1148,6 +1196,7 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
         mask_windows: privacy_policy.mask_windows,
         exclude_windows: privacy_policy.exclude_windows,
         allow_missing_mask: privacy_policy.allow_missing_mask,
+        pre_applied_redactions: raw_captured.pre_applied_redactions,
         coords_mode: coords,
         scale: effective_scale,
         max_dimension: effective_max_dimension,
@@ -1231,7 +1280,7 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
     };
 
     // Commit previous-frame cache only after output encoding/saving succeeded.
-    cache.store(session_key, next_prev_arc);
+    cache.store_with_context(session_key, context_fingerprint, next_prev_arc);
 
     let clicks_out = pipeline_result.clicks.filter(|c| !c.is_empty());
     let drags_out = pipeline_result.drags.filter(|d| !d.is_empty());
@@ -1448,6 +1497,23 @@ pub fn run_stdio_loop_with_backend<B: StdioBackend>(
                 if e.kind() == ErrorKind::UnexpectedEof || e.kind() == ErrorKind::BrokenPipe {
                     break;
                 }
+                if e.kind() == ErrorKind::InvalidData {
+                    // Line exceeded MAX_STDIO_REQUEST_BYTES or contained invalid UTF-8;
+                    // `read_bounded_line` already drained through `\n`, so report the error
+                    // and keep the persistent session + LRU frame cache alive.
+                    error!("Malformed/oversized line on --stdio stdin: {e}");
+                    let err_resp = StdioResponse::<()>::failure(
+                        None,
+                        ApiError::new(ErrorCode::BadArgs, format!("Input stream error: {e}"))
+                            .with_stage("stdio_read"),
+                    );
+                    if let Ok(line) = serde_json::to_string(&err_resp) {
+                        if !write_jsonl_line(&mut writer, &line)? {
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 error!("Error reading line from --stdio stdin: {e}");
                 let err_resp = StdioResponse::<()>::failure(
                     None,
@@ -1520,6 +1586,7 @@ mod tests {
                 capture_method: capture::CaptureMethod::DirectMonitor,
                 warnings: Vec::new(),
                 window_id: None,
+                pre_applied_redactions: None,
             })
         }
 
@@ -2024,5 +2091,120 @@ mod tests {
         let windows = backend.list_windows(false).unwrap();
         let serialized = serde_json::to_value(&windows).unwrap();
         assert_eq!(serialized[0]["className"], "MockWindowClass");
+    }
+
+    #[test]
+    fn test_diff_with_prev_invalidates_baseline_when_capture_context_changes() {
+        let base_a = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            64,
+            64,
+            image::Rgba([20, 20, 20, 255]),
+        ));
+        let mut changed_a = base_a.clone();
+        if let Some(rgba) = changed_a.as_mut_rgba8() {
+            for y in 0..16 {
+                for x in 0..16 {
+                    rgba.put_pixel(x, y, image::Rgba([240, 240, 240, 255]));
+                }
+            }
+        }
+        let frame_b = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            64,
+            64,
+            image::Rgba([80, 120, 200, 255]),
+        ));
+        let frame_b2 = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            64,
+            64,
+            image::Rgba([80, 120, 200, 255]),
+        ));
+
+        let mut backend = MockBackend::new(vec![base_a, changed_a, frame_b, frame_b2]);
+        let mut cache = StdioFrameCache::new();
+        let cfg = RgcConfig::default();
+
+        // 1. Capture baseline in session "s-ctx" on monitor 0.
+        let p1: StdioCaptureParams = serde_json::from_str(
+            r#"{"session_id":"s-ctx","monitor":0,"diff_with_prev":true,"include_image":false}"#,
+        )
+        .unwrap();
+        let r1 = execute_stdio_capture_with_config(p1, &mut cache, &mut backend, &cfg).unwrap();
+        assert!(r1.diff.is_none());
+
+        // 2. Same session + same context -> computes diff against frame 1.
+        let p2: StdioCaptureParams = serde_json::from_str(
+            r#"{"session_id":"s-ctx","monitor":0,"diff_with_prev":true,"include_image":false}"#,
+        )
+        .unwrap();
+        let r2 = execute_stdio_capture_with_config(p2, &mut cache, &mut backend, &cfg).unwrap();
+        assert!(r2.diff.is_some());
+
+        // 3. Same session_id, but switched region/context -> must NOT diff against stale baseline.
+        let p3: StdioCaptureParams = serde_json::from_str(
+            r#"{"session_id":"s-ctx","monitor":0,"region":"0,0,32,32","diff_with_prev":true,"include_image":false}"#,
+        )
+        .unwrap();
+        let r3 = execute_stdio_capture_with_config(p3, &mut cache, &mut backend, &cfg).unwrap();
+        assert!(
+            r3.diff.is_none(),
+            "Switching capture region within the same session_id must invalidate prior baseline"
+        );
+
+        // 4. Subsequent capture in the new context -> computes diff against frame 3.
+        let p4: StdioCaptureParams = serde_json::from_str(
+            r#"{"session_id":"s-ctx","monitor":0,"region":"0,0,32,32","diff_with_prev":true,"include_image":false}"#,
+        )
+        .unwrap();
+        let r4 = execute_stdio_capture_with_config(p4, &mut cache, &mut backend, &cfg).unwrap();
+        assert!(r4.diff.is_some());
+    }
+
+    #[test]
+    fn test_stdio_loop_survives_invalid_utf8_line_preserving_cache() {
+        let frame1 = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            32,
+            32,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        let frame2 = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            32,
+            32,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        let mut backend = MockBackend::new(vec![frame1, frame2]);
+
+        let mut input_bytes = Vec::new();
+        input_bytes.extend_from_slice(
+            br#"{"id":1,"op":"capture","session_id":"keep","include_image":false}"#,
+        );
+        input_bytes.push(b'\n');
+        // Invalid UTF-8 line — must emit error without tearing down the loop or clearing cache.
+        input_bytes.extend_from_slice(&[0xff, 0xfe, b'b', b'a', b'd', b'\n']);
+        input_bytes.extend_from_slice(
+            br#"{"id":2,"op":"capture","session_id":"keep","diff_with_prev":true,"include_image":false}"#,
+        );
+        input_bytes.push(b'\n');
+        input_bytes.extend_from_slice(br#"{"id":3,"op":"quit"}"#);
+        input_bytes.push(b'\n');
+
+        let mut output = Vec::new();
+        run_stdio_loop_with_backend(std::io::Cursor::new(input_bytes), &mut output, &mut backend)
+            .unwrap();
+
+        let text = String::from_utf8(output).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 4, "Expected 4 JSONL responses, got: {text}");
+        assert_eq!(lines[0]["ok"], true);
+        assert_eq!(lines[1]["ok"], false);
+        assert_eq!(lines[1]["error"]["stage"], "stdio_read");
+        assert_eq!(lines[2]["ok"], true);
+        assert!(
+            lines[2]["data"]["diff"].is_object(),
+            "LRU cache must survive an invalid input line"
+        );
+        assert_eq!(lines[3]["ok"], true);
     }
 }

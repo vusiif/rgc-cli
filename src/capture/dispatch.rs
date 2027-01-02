@@ -36,6 +36,10 @@ pub struct UnifiedCaptured {
     pub warnings: Vec<String>,
     /// Platform window ID / HWND when capturing a specific window, or `None` for monitor/panorama captures.
     pub window_id: Option<u32>,
+    /// Privacy redaction rectangles already applied to `image` during a wait loop, if any.
+    /// When `Some`, downstream pipeline stages skip re-redacting pixels while retaining these
+    /// rectangles for UIA accessibility filtering.
+    pub pre_applied_redactions: Option<Vec<crate::pipeline::RedactionRect>>,
 }
 
 impl From<CapturedScreen> for UnifiedCaptured {
@@ -48,6 +52,7 @@ impl From<CapturedScreen> for UnifiedCaptured {
             capture_method: c.capture_method,
             warnings: c.warnings,
             window_id: None,
+            pre_applied_redactions: None,
         }
     }
 }
@@ -62,6 +67,7 @@ impl From<CapturedWindow> for UnifiedCaptured {
             capture_method: c.capture_method,
             warnings: c.warnings,
             window_id: (c.window_id != 0).then_some(c.window_id),
+            pre_applied_redactions: None,
         }
     }
 }
@@ -226,6 +232,7 @@ mod tests {
                 capture_method: CaptureMethod::DirectMonitor,
                 warnings: Vec::new(),
                 window_id: None,
+                pre_applied_redactions: None,
             })
         };
 
@@ -252,6 +259,7 @@ mod tests {
                 capture_method: CaptureMethod::DirectMonitor,
                 warnings: Vec::new(),
                 window_id: None,
+                pre_applied_redactions: None,
             })
         };
 
@@ -277,6 +285,7 @@ mod tests {
                 capture_method: CaptureMethod::DirectMonitor,
                 warnings: Vec::new(),
                 window_id: None,
+                pre_applied_redactions: None,
             })
         };
 
@@ -313,6 +322,7 @@ mod tests {
                 capture_method: CaptureMethod::DirectMonitor,
                 warnings: Vec::new(),
                 window_id: None,
+                pre_applied_redactions: None,
             })
         };
 
