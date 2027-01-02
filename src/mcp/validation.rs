@@ -460,9 +460,9 @@ pub fn parse_optional_u8_range(
     Ok(Some(parsed))
 }
 
-/// Parse an optional `hwnd` parameter from MCP JSON arguments (accepts decimal integer, decimal string,
-/// or `0x`-prefixed hexadecimal HWND string).
-pub fn parse_mcp_hwnd(arguments: &serde_json::Value) -> Result<Option<u32>, String> {
+/// Parse an optional `hwnd` parameter from MCP JSON arguments (accepts 64-bit unsigned/signed
+/// integer, decimal string, or `0x`-prefixed hexadecimal HWND string).
+pub fn parse_mcp_hwnd(arguments: &serde_json::Value) -> Result<Option<u64>, String> {
     let Some(val) = arguments.get("hwnd") else {
         return Ok(None);
     };
@@ -470,8 +470,10 @@ pub fn parse_mcp_hwnd(arguments: &serde_json::Value) -> Result<Option<u32>, Stri
         return Ok(None);
     }
     if let Some(n) = val.as_u64() {
-        let id = u32::try_from(n).map_err(|_| format!("Invalid hwnd '{n}': exceeds u32 range"))?;
-        return Ok(Some(id));
+        return Ok(Some(n));
+    }
+    if let Some(n) = val.as_i64() {
+        return Ok(Some(n as u64));
     }
     if let Some(s) = val.as_str() {
         return capture::parse_hwnd_arg(s).map(Some);
@@ -1471,5 +1473,26 @@ mod tests {
         assert!(!policy.mask_regions.is_empty());
         assert!(!policy.mask_windows.is_empty());
         assert!(!policy.exclude_windows.is_empty());
+    }
+
+    #[test]
+    fn test_parse_mcp_hwnd_supports_64bit_and_signed_handles() {
+        assert_eq!(
+            parse_mcp_hwnd(&serde_json::json!({ "hwnd": 0x000B_0CACu64 })).unwrap(),
+            Some(0x000B_0CAC)
+        );
+        assert_eq!(
+            parse_mcp_hwnd(&serde_json::json!({ "hwnd": -2147418080i64 })).unwrap(),
+            Some(0xFFFF_FFFF_8001_0020)
+        );
+        assert_eq!(
+            parse_mcp_hwnd(&serde_json::json!({ "hwnd": "0xFFFFFFFF80010020" })).unwrap(),
+            Some(0xFFFF_FFFF_8001_0020)
+        );
+        assert_eq!(
+            parse_mcp_hwnd(&serde_json::json!({ "hwnd": 0x0000_0001_000B_0CACu64 })).unwrap(),
+            Some(0x0000_0001_000B_0CAC)
+        );
+        assert!(parse_mcp_hwnd(&serde_json::json!({ "hwnd": "not_hex" })).is_err());
     }
 }

@@ -2,9 +2,10 @@ use image::DynamicImage;
 use log::debug;
 use xcap::Monitor;
 
-use crate::capture::crop::resolve_crop_region;
+use crate::capture::crop::resolve_crop_region_with_origin;
 use crate::capture::types::{CaptureError, CaptureMethod, CapturedScreen, MonitorInfo};
 use crate::cli::{CoordMode, Region};
+use crate::coords::platform_screen_coord_space;
 
 /// Normalize `xcap::Monitor` bounds into physical pixels.
 ///
@@ -70,6 +71,43 @@ pub(crate) fn monitor_origin_in_screen_space(x: i32, y: i32, scale_factor: f32) 
     }
 }
 
+/// Normalize `xcap::Monitor` bounds for `MonitorInfo` (`--list-monitors` / MCP `list_monitors`)
+/// so reported display coordinates match each platform's [`crate::coords::ScreenCoordSpace`].
+///
+/// - Windows: already physical pixels (`scale_to_physical = false`).
+/// - macOS: logical points matching `ScreenCoordSpace::Logical` (`scale_to_physical = false`).
+/// - Linux: `xcap` divides physical RandR bounds by `scale_factor`, while `ScreenCoordSpace::Physical`,
+///   `Monitor::capture_image()`, `Window::x/y`, and X11 cursor coordinates are all physical pixels;
+///   multiply back by `scale_factor` (`scale_to_physical = true`) to restore consistent physical units.
+pub(crate) fn normalize_monitor_info_bounds(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    scale_to_physical: bool,
+) -> (i32, i32, u32, u32) {
+    if !scale_to_physical {
+        return (x, y, width, height);
+    }
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor as f64
+    } else {
+        1.0
+    };
+    let phys_x = (x as f64 * scale)
+        .round()
+        .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+    let phys_y = (y as f64 * scale)
+        .round()
+        .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+    let phys_w = ((width as f64) * scale).round().clamp(1.0, u32::MAX as f64) as u32;
+    let phys_h = ((height as f64) * scale)
+        .round()
+        .clamp(1.0, u32::MAX as f64) as u32;
+    (phys_x, phys_y, phys_w, phys_h)
+}
+
 /// Retrieve all connected monitors from the system.
 pub fn get_monitors() -> Result<Vec<Monitor>, CaptureError> {
     Monitor::all().map_err(CaptureError::ListMonitorsFailed)
@@ -85,15 +123,23 @@ pub fn get_monitor_infos() -> Result<Vec<MonitorInfo>, CaptureError> {
             .name()
             .unwrap_or_else(|_| format!("Monitor #{index}"));
         let is_primary = monitor.is_primary().unwrap_or(false);
-        let x = monitor.x().unwrap_or(0);
-        let y = monitor.y().unwrap_or(0);
-        let width = monitor
+        let raw_x = monitor.x().unwrap_or(0);
+        let raw_y = monitor.y().unwrap_or(0);
+        let raw_width = monitor
             .width()
             .map_err(CaptureError::MonitorPropertyFailed)?;
-        let height = monitor
+        let raw_height = monitor
             .height()
             .map_err(CaptureError::MonitorPropertyFailed)?;
         let scale_factor = monitor.scale_factor().unwrap_or(1.0);
+        let (x, y, width, height) = normalize_monitor_info_bounds(
+            raw_x,
+            raw_y,
+            raw_width,
+            raw_height,
+            scale_factor,
+            cfg!(target_os = "linux"),
+        );
 
         infos.push(MonitorInfo {
             index,
@@ -131,6 +177,7 @@ pub fn capture_screen_with_details(
         return Err(CaptureError::NoMonitorsFound);
     }
 
+    let origin_space = platform_screen_coord_space();
     let target_idx = match monitor_index {
         Some(idx) => {
             if idx >= monitors.len() {
@@ -138,7 +185,41 @@ pub fn capture_screen_with_details(
             }
             idx
         }
-        None => find_primary_monitor_index(&monitors),
+        None => {
+            let mut matched_idx = None;
+            if let Some(reg) = region {
+                if reg.x < 0 || reg.y < 0 {
+                    for (idx, m) in monitors.iter().enumerate() {
+                        let scale = m.scale_factor().unwrap_or(1.0);
+                        let raw_x = m.x().unwrap_or(0);
+                        let raw_y = m.y().unwrap_or(0);
+                        let origin = monitor_origin_in_screen_space(raw_x, raw_y, scale);
+                        if origin.0 >= 0 && origin.1 >= 0 {
+                            continue;
+                        }
+                        if let (Ok(raw_w), Ok(raw_h)) = (m.width(), m.height()) {
+                            let (_, _, phys_w, phys_h) =
+                                monitor_bounds_to_physical(raw_x, raw_y, raw_w, raw_h, scale);
+                            if resolve_crop_region_with_origin(
+                                reg,
+                                coords,
+                                scale,
+                                origin,
+                                origin_space,
+                                phys_w,
+                                phys_h,
+                            )
+                            .is_ok()
+                            {
+                                matched_idx = Some(idx);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            matched_idx.unwrap_or_else(|| find_primary_monitor_index(&monitors))
+        }
     };
 
     let target_monitor = &monitors[target_idx];
@@ -168,10 +249,12 @@ pub fn capture_screen_with_details(
             .map_err(CaptureError::MonitorPropertyFailed)?;
         let (_, _, phys_w, phys_h) =
             monitor_bounds_to_physical(raw_mon_x, raw_mon_y, raw_w, raw_h, scale_factor);
-        Some(resolve_crop_region(
+        Some(resolve_crop_region_with_origin(
             reg,
             coords,
             scale_factor,
+            (mon_x, mon_y),
+            origin_space,
             phys_w,
             phys_h,
         )?)
@@ -270,5 +353,24 @@ mod tests {
             }
             Err(other) => panic!("Expected MonitorNotFound or NoMonitorsFound, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_normalize_monitor_info_bounds_linux_vs_windows() {
+        // Linux: xcap divides RandR physical (1920, 0, 3840x2160) by 2.0 -> (960, 0, 1920x1080)
+        assert_eq!(
+            normalize_monitor_info_bounds(960, 0, 1920, 1080, 2.0, true),
+            (1920, 0, 3840, 2160)
+        );
+        // Negative secondary display on Linux at 1.5x: logical (-1280, 0, 1280x720) -> physical (-1920, 0, 1920x1080)
+        assert_eq!(
+            normalize_monitor_info_bounds(-1280, 0, 1280, 720, 1.5, true),
+            (-1920, 0, 1920, 1080)
+        );
+        // Windows / macOS: pass-through without rescaling
+        assert_eq!(
+            normalize_monitor_info_bounds(1920, 0, 3840, 2160, 2.0, false),
+            (1920, 0, 3840, 2160)
+        );
     }
 }

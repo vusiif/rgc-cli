@@ -2,6 +2,7 @@ use log::debug;
 
 use crate::capture::types::CaptureError;
 use crate::cli::{CoordMode, Region};
+use crate::coords::ScreenCoordSpace;
 
 /// Resolve crop region from user coordinates (logical or physical) to physical monitor pixels.
 /// Employs overflow-safe arithmetic, scale validation, and bounds checking.
@@ -12,87 +13,180 @@ pub fn resolve_crop_region(
     monitor_width: u32,
     monitor_height: u32,
 ) -> Result<(u32, u32, u32, u32), CaptureError> {
-    if region.x < 0 || region.y < 0 {
-        return Err(CaptureError::RegionOutOfBounds {
-            x: region.x,
-            y: region.y,
-            width: region.width,
-            height: region.height,
-            monitor_w: monitor_width,
-            monitor_h: monitor_height,
-        });
-    }
+    resolve_crop_region_with_origin(
+        region,
+        coords,
+        scale_factor,
+        (0, 0),
+        ScreenCoordSpace::Physical,
+        monitor_width,
+        monitor_height,
+    )
+}
 
-    let (phys_x, phys_y, phys_w, phys_h) = match coords {
-        CoordMode::Physical => (
-            region.x as u32,
-            region.y as u32,
-            region.width,
-            region.height,
-        ),
+/// Resolve crop region relative to a canvas with an explicit desktop `canvas_origin`.
+///
+/// - Non-negative regions (`x >= 0 && y >= 0`) are resolved relative to the canvas top-left `(0, 0)`.
+/// - Negative origins (`x < 0 || y < 0`) are accepted when the target canvas itself spans negative
+///   virtual-desktop coordinates (e.g. a secondary monitor placed left/above the primary display, or
+///   a multi-monitor panorama), translating from virtual-desktop coordinates into canvas-local
+///   physical pixels and rejecting anything outside `[0, canvas_width) x [0, canvas_height)`.
+pub fn resolve_crop_region_with_origin(
+    region: &Region,
+    coords: CoordMode,
+    scale_factor: f32,
+    canvas_origin: (i32, i32),
+    origin_space: ScreenCoordSpace,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> Result<(u32, u32, u32, u32), CaptureError> {
+    let scale = match coords {
+        CoordMode::Physical => 1.0,
         CoordMode::Logical => {
             if !scale_factor.is_finite() || scale_factor <= 0.0 {
                 return Err(CaptureError::InvalidScaleFactor(scale_factor));
             }
+            scale_factor as f64
+        }
+    };
 
-            let scale = scale_factor as f64;
-            let phys_x_f = (region.x as f64 * scale).round();
-            let phys_y_f = (region.y as f64 * scale).round();
-            let phys_w_f = (region.width as f64 * scale).round();
-            let phys_h_f = (region.height as f64 * scale).round();
+    let (phys_x, phys_y, phys_w, phys_h) = if region.x < 0 || region.y < 0 {
+        if canvas_origin.0 >= 0 && canvas_origin.1 >= 0 {
+            return Err(CaptureError::RegionOutOfBounds {
+                x: region.x,
+                y: region.y,
+                width: region.width,
+                height: region.height,
+                monitor_w: canvas_width,
+                monitor_h: canvas_height,
+            });
+        }
 
-            if phys_x_f < 0.0
-                || phys_y_f < 0.0
-                || phys_w_f <= 0.0
-                || phys_h_f <= 0.0
-                || phys_x_f > u32::MAX as f64
-                || phys_y_f > u32::MAX as f64
-                || phys_w_f > u32::MAX as f64
-                || phys_h_f > u32::MAX as f64
-            {
-                return Err(CaptureError::RegionOutOfBounds {
-                    x: phys_x_f.clamp(i32::MIN as f64, i32::MAX as f64) as i32,
-                    y: phys_y_f.clamp(i32::MIN as f64, i32::MAX as f64) as i32,
-                    width: phys_w_f.clamp(0.0, u32::MAX as f64) as u32,
-                    height: phys_h_f.clamp(0.0, u32::MAX as f64) as u32,
-                    monitor_w: monitor_width,
-                    monitor_h: monitor_height,
-                });
+        let origin_scale = match origin_space {
+            ScreenCoordSpace::Physical => 1.0,
+            ScreenCoordSpace::Logical => {
+                if !scale_factor.is_finite() || scale_factor <= 0.0 {
+                    return Err(CaptureError::InvalidScaleFactor(scale_factor));
+                }
+                scale_factor as f64
             }
+        };
 
-            (
-                phys_x_f as u32,
-                phys_y_f as u32,
-                phys_w_f as u32,
-                phys_h_f as u32,
-            )
+        let phys_origin_x = (canvas_origin.0 as f64) * origin_scale;
+        let phys_origin_y = (canvas_origin.1 as f64) * origin_scale;
+        let phys_x_f = ((region.x as f64) * scale - phys_origin_x).round();
+        let phys_y_f = ((region.y as f64) * scale - phys_origin_y).round();
+        let phys_w_f = ((region.width as f64) * scale).round();
+        let phys_h_f = ((region.height as f64) * scale).round();
+
+        if phys_x_f < 0.0
+            || phys_y_f < 0.0
+            || phys_w_f <= 0.0
+            || phys_h_f <= 0.0
+            || phys_x_f > u32::MAX as f64
+            || phys_y_f > u32::MAX as f64
+            || phys_w_f > u32::MAX as f64
+            || phys_h_f > u32::MAX as f64
+        {
+            return Err(CaptureError::RegionOutOfBounds {
+                x: region.x,
+                y: region.y,
+                width: region.width,
+                height: region.height,
+                monitor_w: canvas_width,
+                monitor_h: canvas_height,
+            });
+        }
+
+        (
+            phys_x_f as u32,
+            phys_y_f as u32,
+            phys_w_f as u32,
+            phys_h_f as u32,
+        )
+    } else {
+        match coords {
+            CoordMode::Physical => (
+                region.x as u32,
+                region.y as u32,
+                region.width,
+                region.height,
+            ),
+            CoordMode::Logical => {
+                let phys_x_f = (region.x as f64 * scale).round();
+                let phys_y_f = (region.y as f64 * scale).round();
+                let phys_w_f = (region.width as f64 * scale).round();
+                let phys_h_f = (region.height as f64 * scale).round();
+
+                if phys_x_f < 0.0
+                    || phys_y_f < 0.0
+                    || phys_w_f <= 0.0
+                    || phys_h_f <= 0.0
+                    || phys_x_f > u32::MAX as f64
+                    || phys_y_f > u32::MAX as f64
+                    || phys_w_f > u32::MAX as f64
+                    || phys_h_f > u32::MAX as f64
+                {
+                    return Err(CaptureError::RegionOutOfBounds {
+                        x: phys_x_f.clamp(i32::MIN as f64, i32::MAX as f64) as i32,
+                        y: phys_y_f.clamp(i32::MIN as f64, i32::MAX as f64) as i32,
+                        width: phys_w_f.clamp(0.0, u32::MAX as f64) as u32,
+                        height: phys_h_f.clamp(0.0, u32::MAX as f64) as u32,
+                        monitor_w: canvas_width,
+                        monitor_h: canvas_height,
+                    });
+                }
+
+                (
+                    phys_x_f as u32,
+                    phys_y_f as u32,
+                    phys_w_f as u32,
+                    phys_h_f as u32,
+                )
+            }
         }
     };
 
     debug!(
-        "Resolved crop region: coords={:?}, input={:?}, scale={} -> physical(x={}, y={}, w={}, h={}) on display({}x{})",
-        coords, region, scale_factor, phys_x, phys_y, phys_w, phys_h, monitor_width, monitor_height
+        "Resolved crop region: coords={:?}, input={:?}, origin={:?}, scale={} -> physical(x={}, y={}, w={}, h={}) on display({}x{})",
+        coords, region, canvas_origin, scale_factor, phys_x, phys_y, phys_w, phys_h, canvas_width, canvas_height
     );
 
     // Overflow-safe bounds check:
-    // 1. Starting coordinate must be within monitor dimensions.
+    // 1. Starting coordinate must be within canvas dimensions.
     // 2. Width/Height must not exceed the remaining room from the start coordinate.
     // 3. Width/Height must be greater than zero.
-    let is_valid = phys_x < monitor_width
-        && phys_y < monitor_height
-        && phys_w <= monitor_width - phys_x
-        && phys_h <= monitor_height - phys_y
+    let is_valid = phys_x < canvas_width
+        && phys_y < canvas_height
+        && phys_w <= canvas_width - phys_x
+        && phys_h <= canvas_height - phys_y
         && phys_w > 0
         && phys_h > 0;
 
     if !is_valid {
         return Err(CaptureError::RegionOutOfBounds {
-            x: phys_x.min(i32::MAX as u32) as i32,
-            y: phys_y.min(i32::MAX as u32) as i32,
-            width: phys_w,
-            height: phys_h,
-            monitor_w: monitor_width,
-            monitor_h: monitor_height,
+            x: if region.x < 0 || region.y < 0 {
+                region.x
+            } else {
+                phys_x.min(i32::MAX as u32) as i32
+            },
+            y: if region.x < 0 || region.y < 0 {
+                region.y
+            } else {
+                phys_y.min(i32::MAX as u32) as i32
+            },
+            width: if region.x < 0 || region.y < 0 {
+                region.width
+            } else {
+                phys_w
+            },
+            height: if region.x < 0 || region.y < 0 {
+                region.height
+            } else {
+                phys_h
+            },
+            monitor_w: canvas_width,
+            monitor_h: canvas_height,
         });
     }
 
@@ -291,5 +385,77 @@ mod tests {
         // Canvas smaller than 2*radius: canvas 150x120, radius 100 -> target box clamped to 150x120
         let (x_s, y_s, w_s, h_s) = calculate_around_cursor_crop(70, 60, 100, 150, 120).unwrap();
         assert_eq!((x_s, y_s, w_s, h_s), (0, 0, 150, 120));
+    }
+
+    #[test]
+    fn test_resolve_crop_region_with_negative_origin_canvas() {
+        // Secondary display / panorama starting at (-1920, 0) in physical desktop coordinates.
+        let neg_phys = Region {
+            x: -500,
+            y: 100,
+            width: 400,
+            height: 300,
+        };
+        let resolved = resolve_crop_region_with_origin(
+            &neg_phys,
+            CoordMode::Physical,
+            1.0,
+            (-1920, 0),
+            ScreenCoordSpace::Physical,
+            3840,
+            1080,
+        )
+        .unwrap();
+        assert_eq!(resolved, (1420, 100, 400, 300));
+
+        // Logical coordinates on a 1.5x monitor whose physical origin is (-1920, -1080).
+        let neg_logical = Region {
+            x: -1000,
+            y: -600,
+            width: 200,
+            height: 100,
+        };
+        let resolved_logical = resolve_crop_region_with_origin(
+            &neg_logical,
+            CoordMode::Logical,
+            1.5,
+            (-1920, -1080),
+            ScreenCoordSpace::Physical,
+            1920,
+            1080,
+        )
+        .unwrap();
+        // (-1000 * 1.5) - (-1920) = 420, (-600 * 1.5) - (-1080) = 180
+        assert_eq!(resolved_logical, (420, 180, 300, 150));
+
+        // Out-of-bounds negative region (left of canvas origin) must still be rejected.
+        let too_left = Region {
+            x: -2000,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        assert!(resolve_crop_region_with_origin(
+            &too_left,
+            CoordMode::Physical,
+            1.0,
+            (-1920, 0),
+            ScreenCoordSpace::Physical,
+            1920,
+            1080,
+        )
+        .is_err());
+
+        // Non-negative canvas origin (0, 0) must still reject negative regions.
+        assert!(resolve_crop_region_with_origin(
+            &neg_phys,
+            CoordMode::Physical,
+            1.0,
+            (0, 0),
+            ScreenCoordSpace::Physical,
+            1920,
+            1080,
+        )
+        .is_err());
     }
 }

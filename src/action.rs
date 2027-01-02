@@ -516,8 +516,10 @@ pub fn verify_action_change(
     let aw = a_cow.width();
     let ah = a_cow.height();
 
-    let w = bw.max(aw);
-    let h = bh.max(ah);
+    // Restrict comparison to the overlapping region of both frames so frame-size changes
+    // never mark out-of-frame pixels as false-positive visual diffs.
+    let w = bw.min(aw);
+    let h = bh.min(ah);
 
     let (min_x, max_x, min_y, max_y) = if radius == 0 {
         (0, w, 0, h)
@@ -590,22 +592,18 @@ pub fn verify_action_change(
 
                 total_roi_pixels += 1;
 
-                let is_diff = if x < bw && y < bh && x < aw && y < ah {
-                    let bp = b_cow.get_pixel(x, y);
-                    let ap = a_cow.get_pixel(x, y);
+                let bp = b_cow.get_pixel(x, y);
+                let ap = a_cow.get_pixel(x, y);
 
-                    if threshold == 0 {
-                        bp != ap
-                    } else if bp == ap {
-                        false
-                    } else {
-                        bp[0].abs_diff(ap[0]) > threshold
-                            || bp[1].abs_diff(ap[1]) > threshold
-                            || bp[2].abs_diff(ap[2]) > threshold
-                            || bp[3].abs_diff(ap[3]) > threshold
-                    }
+                let is_diff = if threshold == 0 {
+                    bp != ap
+                } else if bp == ap {
+                    false
                 } else {
-                    true
+                    bp[0].abs_diff(ap[0]) > threshold
+                        || bp[1].abs_diff(ap[1]) > threshold
+                        || bp[2].abs_diff(ap[2]) > threshold
+                        || bp[3].abs_diff(ap[3]) > threshold
                 };
 
                 if is_diff {
@@ -856,5 +854,45 @@ mod tests {
         assert!(!res1.verified);
         let res2 = verify_action_change(&a, &b, 8, 8, u32::MAX, 10);
         assert!(!res2.verified);
+    }
+
+    #[test]
+    fn test_verify_action_change_mismatched_dimensions_ignores_out_of_frame_pixels() {
+        let before =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(100, 100, Rgba([50, 60, 70, 255])));
+        let after =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(130, 120, Rgba([50, 60, 70, 255])));
+
+        // Identical overlapping area with different frame dimensions must NOT report false diffs.
+        let res_full = verify_action_change(&before, &after, 50, 50, 0, 10);
+        assert!(!res_full.verified);
+        assert_eq!(res_full.changed_pixels, 0);
+        assert_eq!(res_full.total_roi_pixels, 100 * 100);
+        assert!(res_full.bbox.is_none());
+
+        let res_roi = verify_action_change(&before, &after, 95, 95, 30, 10);
+        assert!(!res_roi.verified);
+        assert_eq!(res_roi.changed_pixels, 0);
+        assert!(res_roi.bbox.is_none());
+
+        // Real change inside the overlapping area is still detected accurately.
+        let mut after_mut = after.to_rgba8();
+        for y in 40..50 {
+            for x in 40..50 {
+                after_mut.put_pixel(x, y, Rgba([255, 0, 0, 255]));
+            }
+        }
+        let res_changed = verify_action_change(
+            &before,
+            &DynamicImage::ImageRgba8(after_mut),
+            45,
+            45,
+            20,
+            10,
+        );
+        assert!(res_changed.verified);
+        assert_eq!(res_changed.changed_pixels, 100);
+        let bbox = res_changed.bbox.unwrap();
+        assert_eq!((bbox.x, bbox.y, bbox.width, bbox.height), (40, 40, 10, 10));
     }
 }

@@ -625,27 +625,37 @@ fn execute_capture_tool_inner(
         }
     };
 
-    let captured = if let Some(stable_ms) = wait_stable_ms {
-        capture::wait_for_visual_stability(
+    let (captured, wait_satisfied) = if let Some(stable_ms) = wait_stable_ms {
+        let (mut c, satisfied) = capture::wait_for_visual_stability(
             &mut capture_once,
             diff_threshold,
             std::time::Duration::from_millis(stable_ms),
             std::time::Duration::from_millis(wait_timeout_ms),
             std::time::Duration::from_millis(wait_interval_ms),
         )
-        .map(|(c, _)| c)
-        .map_err(render_wait_err)?
+        .map_err(render_wait_err)?;
+        if !satisfied {
+            c.warnings.push(format!(
+                "wait_stable timed out after {wait_timeout_ms} ms before screen stabilized; returning latest frame"
+            ));
+        }
+        (c, Some(satisfied))
     } else if wait_change {
-        capture::wait_for_visual_change(
+        let (mut c, satisfied) = capture::wait_for_visual_change(
             &mut capture_once,
             diff_threshold,
             std::time::Duration::from_millis(wait_timeout_ms),
             std::time::Duration::from_millis(wait_interval_ms),
         )
-        .map(|(c, _)| c)
-        .map_err(render_wait_err)?
+        .map_err(render_wait_err)?;
+        if !satisfied {
+            c.warnings.push(format!(
+                "wait_change timed out after {wait_timeout_ms} ms before visual change was detected; returning latest frame"
+            ));
+        }
+        (c, Some(satisfied))
     } else {
-        capture_once().map_err(render_wait_err)?
+        (capture_once().map_err(render_wait_err)?, None)
     };
 
     let image = captured.image;
@@ -720,11 +730,25 @@ fn execute_capture_tool_inner(
 
     let mut content = Vec::new();
 
+    if let Some(satisfied) = wait_satisfied {
+        let wait_json = serde_json::json!({
+            "waitSatisfied": satisfied,
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&wait_json) {
+            content.push(ToolContent::Text {
+                text: format!("Wait Status:\n{text}"),
+            });
+        }
+    }
+
     if !resolved_warnings.is_empty() {
-        let warnings_json = serde_json::json!({
+        let mut warnings_json = serde_json::json!({
             "captureMethod": resolved_method,
             "warnings": resolved_warnings,
         });
+        if let Some(satisfied) = wait_satisfied {
+            warnings_json["waitSatisfied"] = serde_json::Value::Bool(satisfied);
+        }
         if let Ok(text) = serde_json::to_string_pretty(&warnings_json) {
             content.push(ToolContent::Text {
                 text: format!("Capture Warnings:\n{text}"),
@@ -740,8 +764,13 @@ fn execute_capture_tool_inner(
 
     if let Some(ref elems) = detected_elements {
         if let Ok(elems_json) = serde_json::to_string_pretty(elems) {
+            let heading = if som_flag {
+                "Detected UI Elements (Set-of-Mark)"
+            } else {
+                "Detected UI Elements (Accessibility)"
+            };
             content.push(ToolContent::Text {
-                text: format!("Detected UI Elements (Set-of-Mark):\n{elems_json}"),
+                text: format!("{heading}:\n{elems_json}"),
             });
         }
     }
@@ -790,14 +819,20 @@ fn execute_capture_tool_inner(
             String::new()
         };
         let som_desc = if let Some(ref elems) = detected_elements {
-            format!(" [SoM: {} UI elements detected]", elems.len())
+            let label = if som_flag { "SoM" } else { "Accessibility" };
+            format!(" [{label}: {} UI elements detected]", elems.len())
+        } else {
+            String::new()
+        };
+        let wait_desc = if let Some(satisfied) = wait_satisfied {
+            format!(" [waitSatisfied={satisfied}]")
         } else {
             String::new()
         };
 
         content.push(ToolContent::Text {
             text: format!(
-                "Captured {}x{} image ({:?}, {} bytes) [captureMethod={}]{cursor_desc}{som_desc}",
+                "Captured {}x{} image ({:?}, {} bytes) [captureMethod={}]{cursor_desc}{som_desc}{wait_desc}",
                 image.width(),
                 image.height(),
                 format,
@@ -993,7 +1028,26 @@ fn execute_find_template_tool_inner(
         capture_and_search().map_err(render_err)?
     };
 
-    let json_str = serde_json::to_string_pretty(&matches)
+    format_find_template_tool_result(&matches, wait_timeout_ms, threshold)
+}
+
+fn format_find_template_tool_result(
+    matches: &[crate::api::TemplateMatchResult],
+    wait_timeout_ms: u64,
+    threshold: f32,
+) -> Result<ToolCallResult, ToolCallResult> {
+    if wait_timeout_ms > 0 && matches.is_empty() {
+        return Ok(ToolCallResult {
+            content: vec![ToolContent::Text {
+                text: format!(
+                    "Template match timed out after {wait_timeout_ms} ms with 0 matches (threshold={threshold})"
+                ),
+            }],
+            is_error: true,
+        });
+    }
+
+    let json_str = serde_json::to_string_pretty(matches)
         .map_err(|e| tool_error(format!("Failed to serialize match results: {e}")))?;
     Ok(ToolCallResult {
         content: vec![ToolContent::Text {
@@ -1006,3 +1060,31 @@ fn execute_find_template_tool_inner(
 pub use crate::mcp::action::execute_verify_action_tool;
 pub use crate::mcp::record::execute_record_tool;
 pub use crate::mcp::session::execute_capture_session_tool;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_find_template_timeout_zero_matches_sets_is_error() {
+        let timed_out = format_find_template_tool_result(&[], 500, 0.85).unwrap();
+        assert!(
+            timed_out.is_error,
+            "waitTimeoutMs > 0 with 0 matches must return is_error: true"
+        );
+
+        let one_shot_empty = format_find_template_tool_result(&[], 0, 0.85).unwrap();
+        assert!(
+            !one_shot_empty.is_error,
+            "One-shot find_template (waitTimeoutMs == 0) with 0 matches remains non-error"
+        );
+
+        let matched = format_find_template_tool_result(
+            &[crate::api::TemplateMatchResult::new(10, 20, 30, 40, 0.95)],
+            500,
+            0.85,
+        )
+        .unwrap();
+        assert!(!matched.is_error);
+    }
+}

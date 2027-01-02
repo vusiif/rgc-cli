@@ -46,8 +46,11 @@ pub struct CoordinateSpaceInfo {
     pub screen_coord_space: ScreenCoordSpace,
     /// Physical crop offset applied during capture (X, Y) on the screen canvas.
     pub initial_crop_offset: (u32, u32),
-    /// Downscale factor applied to image (e.g. 0.5 for half resolution).
+    /// Downscale factor applied to image along the X axis (e.g. 0.5 for half resolution).
     pub image_scale: f64,
+    /// Vertical downscale factor when aspect-ratio rounding yields a distinct Y scale (`output_h / canvas_h`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_scale_y: Option<f64>,
     /// Additional crop offset applied after diff detection in scaled image coordinates.
     pub diff_crop_offset: (u32, u32),
     /// Dimensions of raw captured canvas (width, height).
@@ -61,7 +64,7 @@ pub struct CoordinateSpaceInfo {
 impl CoordinateSpaceInfo {
     /// Convert serialized coordinate metadata back into an active `CoordinateTransform`.
     pub fn to_transform(&self) -> CoordinateTransform {
-        CoordinateTransform::new(
+        let tf = CoordinateTransform::new(
             self.screen_origin,
             self.screen_scale_factor,
             self.initial_crop_offset,
@@ -70,7 +73,11 @@ impl CoordinateSpaceInfo {
             (self.canvas_width, self.canvas_height),
             (self.output_width, self.output_height),
         )
-        .with_screen_coord_space(self.screen_coord_space)
+        .with_screen_coord_space(self.screen_coord_space);
+        match self.image_scale_y {
+            Some(sy) => tf.with_image_scale_y(sy),
+            None => tf,
+        }
     }
 }
 
@@ -82,6 +89,7 @@ pub struct CoordinateTransform {
     pub screen_coord_space: ScreenCoordSpace,
     pub crop_offset: (u32, u32),
     pub image_scale: f64,
+    pub image_scale_y: f64,
     pub diff_crop_offset: (u32, u32),
     pub canvas_size: (u32, u32),
     pub output_size: (u32, u32),
@@ -101,6 +109,11 @@ impl CoordinateTransform {
         canvas_size: (u32, u32),
         output_size: (u32, u32),
     ) -> Self {
+        let normalized_scale = if image_scale.is_finite() && image_scale > 0.0 {
+            image_scale
+        } else {
+            1.0
+        };
         Self {
             screen_origin,
             screen_scale_factor: if screen_scale_factor.is_finite() && screen_scale_factor > 0.0 {
@@ -110,15 +123,21 @@ impl CoordinateTransform {
             },
             screen_coord_space: platform_screen_coord_space(),
             crop_offset,
-            image_scale: if image_scale.is_finite() && image_scale > 0.0 {
-                image_scale
-            } else {
-                1.0
-            },
+            image_scale: normalized_scale,
+            image_scale_y: normalized_scale,
             diff_crop_offset,
             canvas_size,
             output_size,
         }
+    }
+
+    /// Override the vertical image scale factor when aspect-ratio rounding makes
+    /// `scaled_height / canvas_height` differ slightly from `scaled_width / canvas_width`.
+    pub fn with_image_scale_y(mut self, image_scale_y: f64) -> Self {
+        if image_scale_y.is_finite() && image_scale_y > 0.0 {
+            self.image_scale_y = image_scale_y;
+        }
+        self
     }
 
     /// Override the OS screen coordinate space (`Physical` vs `Logical`) on this transform.
@@ -180,7 +199,7 @@ impl CoordinateTransform {
     /// Map from unscaled canvas pixels to final output image pixels.
     pub fn canvas_to_image(&self, canvas_x: i32, canvas_y: i32) -> (i32, i32) {
         let scaled_x = (canvas_x as f64 * self.image_scale).round() as i64;
-        let scaled_y = (canvas_y as f64 * self.image_scale).round() as i64;
+        let scaled_y = (canvas_y as f64 * self.image_scale_y).round() as i64;
         let ix = (scaled_x - (self.diff_crop_offset.0 as i64))
             .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         let iy = (scaled_y - (self.diff_crop_offset.1 as i64))
@@ -195,7 +214,7 @@ impl CoordinateTransform {
         let cx = (scaled_x / self.image_scale)
             .round()
             .clamp(0.0, u32::MAX as f64) as u32;
-        let cy = (scaled_y / self.image_scale)
+        let cy = (scaled_y / self.image_scale_y)
             .round()
             .clamp(0.0, u32::MAX as f64) as u32;
         (cx.min(self.canvas_size.0), cy.min(self.canvas_size.1))
@@ -220,12 +239,15 @@ impl CoordinateTransform {
 
     /// Generate serializable metadata snapshot.
     pub fn to_info(&self) -> CoordinateSpaceInfo {
+        let image_scale_y =
+            ((self.image_scale_y - self.image_scale).abs() > 1e-12).then_some(self.image_scale_y);
         CoordinateSpaceInfo {
             screen_origin: self.screen_origin,
             screen_scale_factor: self.screen_scale_factor,
             screen_coord_space: self.screen_coord_space,
             initial_crop_offset: self.crop_offset,
             image_scale: self.image_scale,
+            image_scale_y,
             diff_crop_offset: self.diff_crop_offset,
             canvas_width: self.canvas_size.0,
             canvas_height: self.canvas_size.1,

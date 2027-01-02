@@ -5,7 +5,6 @@ edition = "2021"
 rust-version = "1.89"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/vusiif/rgc-cli"
-homepage = "https://github.com/vusiif/rgc-cli"
 readme = "README.md"
 description = "Fast, pure-Rust cross-platform screen capture CLI, persistent stdio pipe, and MCP server for humans and AI agents"
 keywords = ["screenshot", "screen-capture", "cli", "mcp", "automation"]

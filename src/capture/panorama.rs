@@ -2,10 +2,11 @@ use image::{imageops::FilterType, DynamicImage, RgbaImage};
 use log::debug;
 use xcap::Monitor;
 
-use crate::capture::crop::resolve_crop_region;
+use crate::capture::crop::resolve_crop_region_with_origin;
 use crate::capture::screen::{capture_screen_with_details, get_monitors};
 use crate::capture::types::{CaptureError, CaptureMethod, CapturedScreen};
 use crate::cli::{CoordMode, Region};
+use crate::coords::platform_screen_coord_space;
 
 const MAX_PANORAMA_DIMENSION: i64 = 16384;
 const MAX_PANORAMA_PIXELS: u64 = 67_108_864;
@@ -63,17 +64,25 @@ struct PanoramaLayout {
     slots: Vec<MonitorCanvasSlot>,
 }
 
+/// Coordinate space convention of `xcap::Monitor::x/y/width/height` when stitching panoramas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanoramaCoordMode {
+    /// Windows: `xcap::Monitor` bounds are already in a single shared physical pixel space.
+    DirectPhysical,
+    /// Linux/X11: `xcap` divides each monitor's physical RandR bounds by that monitor's own
+    /// `scale_factor`. Multiplying each monitor back by its own `scale_factor` recovers the
+    /// true shared physical desktop layout matching `Monitor::capture_image()`, `Window::x/y`,
+    /// `--list-monitors`, and X11 physical cursor coordinates.
+    PerMonitorPhysical,
+    /// macOS: `CGDisplayBounds` live in a single unified logical desktop space; project all
+    /// monitors with `max(scale_factor)` and scale lower-DPI captures into their slots.
+    UnifiedLogical,
+}
+
 /// Compute unified canvas coordinates for multi-monitor stitching.
-///
-/// - When `logical_coords` is `false` (Windows), `xcap::Monitor::x/y/width/height` already live
-///   in a single shared physical pixel space.
-/// - When `logical_coords` is `true` (macOS/Linux), `xcap::Monitor::x/y/width/height` share a
-///   unified logical desktop space; scaling each monitor's origin by its own DPI would create
-///   black gaps or overlaps on mixed-DPI setups. Instead, we project all monitors with a single
-///   unified `layout_scale = max(scale_factors)` (no-op when all monitors share the same DPI).
 fn compute_panorama_layout(
     inputs: &[MonitorLayoutInput],
-    logical_coords: bool,
+    mode: PanoramaCoordMode,
 ) -> Result<PanoramaLayout, CaptureError> {
     if inputs.is_empty() {
         return Err(CaptureError::NoMonitorsFound);
@@ -97,15 +106,11 @@ fn compute_panorama_layout(
         }
     }
 
-    let layout_scale = if logical_coords {
-        max_scale
-    } else {
-        primary_scale.or(fallback_scale).unwrap_or(1.0)
-    };
-    let coord_scale = if logical_coords {
-        layout_scale as f64
-    } else {
-        1.0
+    let layout_scale = match mode {
+        PanoramaCoordMode::UnifiedLogical => max_scale,
+        PanoramaCoordMode::DirectPhysical | PanoramaCoordMode::PerMonitorPhysical => {
+            primary_scale.or(fallback_scale).unwrap_or(1.0)
+        }
     };
 
     let mut abs_slots = Vec::with_capacity(inputs.len());
@@ -117,6 +122,17 @@ fn compute_panorama_layout(
     let mut min_logical_y = i32::MAX;
 
     for m in inputs {
+        let coord_scale = match mode {
+            PanoramaCoordMode::DirectPhysical => 1.0,
+            PanoramaCoordMode::PerMonitorPhysical => {
+                if m.scale_factor.is_finite() && m.scale_factor > 0.0 {
+                    m.scale_factor as f64
+                } else {
+                    1.0
+                }
+            }
+            PanoramaCoordMode::UnifiedLogical => layout_scale as f64,
+        };
         let px = (m.raw_x as f64 * coord_scale).round() as i64;
         let py = (m.raw_y as f64 * coord_scale).round() as i64;
         let pw = ((m.raw_w as f64) * coord_scale)
@@ -234,15 +250,32 @@ pub fn capture_all_monitors_with_details(
         active_monitors.push(m);
     }
 
-    let logical_coords = !cfg!(target_os = "windows");
-    let layout = compute_panorama_layout(&layout_inputs, logical_coords)?;
+    let coord_mode = if cfg!(target_os = "windows") {
+        PanoramaCoordMode::DirectPhysical
+    } else if cfg!(target_os = "linux") {
+        PanoramaCoordMode::PerMonitorPhysical
+    } else {
+        PanoramaCoordMode::UnifiedLogical
+    };
+    let layout = compute_panorama_layout(&layout_inputs, coord_mode)?;
+
+    let monitor_origin = if coord_mode == PanoramaCoordMode::UnifiedLogical {
+        (layout.min_logical_x, layout.min_logical_y)
+    } else {
+        (
+            layout.min_canvas_x.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            layout.min_canvas_y.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+        )
+    };
 
     // Pre-validate crop region before capturing all monitors and allocating up to 256MB.
     let prevalidated_crop = if let Some(reg) = region {
-        Some(resolve_crop_region(
+        Some(resolve_crop_region_with_origin(
             reg,
             coords,
             layout.layout_scale,
+            monitor_origin,
+            platform_screen_coord_space(),
             layout.total_w,
             layout.total_h,
         )?)
@@ -251,12 +284,13 @@ pub fn capture_all_monitors_with_details(
     };
 
     debug!(
-        "Stitching multi-monitor panorama: canvas origin ({}, {}), size={}x{}, scale={}, displays={}",
+        "Stitching multi-monitor panorama: canvas origin ({}, {}), size={}x{}, scale={}, mode={:?}, displays={}",
         layout.min_canvas_x,
         layout.min_canvas_y,
         layout.total_w,
         layout.total_h,
         layout.layout_scale,
+        coord_mode,
         active_monitors.len()
     );
 
@@ -266,7 +300,9 @@ pub fn capture_all_monitors_with_details(
         let raw = monitor
             .capture_image()
             .map_err(CaptureError::CaptureFailed)?;
-        if logical_coords && (raw.width() != slot.width || raw.height() != slot.height) {
+        if coord_mode == PanoramaCoordMode::UnifiedLogical
+            && (raw.width() != slot.width || raw.height() != slot.height)
+        {
             let scaled =
                 image::imageops::resize(&raw, slot.width, slot.height, FilterType::Triangle);
             blit_monitor_into_canvas(&mut canvas, &scaled, slot.rel_x, slot.rel_y);
@@ -285,15 +321,6 @@ pub fn capture_all_monitors_with_details(
         }
     } else {
         (DynamicImage::ImageRgba8(canvas), (0, 0))
-    };
-
-    let monitor_origin = if cfg!(target_os = "macos") {
-        (layout.min_logical_x, layout.min_logical_y)
-    } else {
-        (
-            layout.min_canvas_x.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-            layout.min_canvas_y.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-        )
     };
 
     Ok(CapturedScreen {
@@ -407,7 +434,8 @@ mod tests {
                 is_primary: false,
             },
         ];
-        let layout = compute_panorama_layout(&left_1x_right_2x, true).unwrap();
+        let layout =
+            compute_panorama_layout(&left_1x_right_2x, PanoramaCoordMode::UnifiedLogical).unwrap();
         assert_eq!(layout.layout_scale, 2.0);
         assert_eq!((layout.total_w, layout.total_h), (7680, 2160));
         assert_eq!(
@@ -448,7 +476,8 @@ mod tests {
                 is_primary: false,
             },
         ];
-        let layout_rev = compute_panorama_layout(&left_2x_right_1x, true).unwrap();
+        let layout_rev =
+            compute_panorama_layout(&left_2x_right_1x, PanoramaCoordMode::UnifiedLogical).unwrap();
         assert_eq!((layout_rev.total_w, layout_rev.total_h), (7680, 2160));
         assert_eq!(
             layout_rev.slots[0].rel_x + layout_rev.slots[0].width as i64,
@@ -465,5 +494,52 @@ mod tests {
         blit_monitor_into_canvas(&mut canvas, &raw, 0, 60);
         blit_monitor_into_canvas(&mut canvas, &raw, -10, 0);
         assert_eq!(canvas.get_pixel(0, 0), &image::Rgba([0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn test_compute_panorama_layout_linux_per_monitor_physical_mixed_dpi() {
+        // Linux/X11 mixed DPI:
+        // Left 1.0x physical (0, 0, 1920x1080) -> xcap reports (0, 0, 1920x1080)
+        // Right 2.0x physical (1920, 0, 3840x2160) -> xcap divides by 2.0 -> (960, 0, 1920x1080)
+        let linux_mixed = [
+            MonitorLayoutInput {
+                raw_x: 0,
+                raw_y: 0,
+                raw_w: 1920,
+                raw_h: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            MonitorLayoutInput {
+                raw_x: 960,
+                raw_y: 0,
+                raw_w: 1920,
+                raw_h: 1080,
+                scale_factor: 2.0,
+                is_primary: false,
+            },
+        ];
+
+        let layout =
+            compute_panorama_layout(&linux_mixed, PanoramaCoordMode::PerMonitorPhysical).unwrap();
+        assert_eq!((layout.total_w, layout.total_h), (5760, 2160));
+        assert_eq!(
+            layout.slots[0],
+            MonitorCanvasSlot {
+                rel_x: 0,
+                rel_y: 0,
+                width: 1920,
+                height: 1080,
+            }
+        );
+        assert_eq!(
+            layout.slots[1],
+            MonitorCanvasSlot {
+                rel_x: 1920,
+                rel_y: 0,
+                width: 3840,
+                height: 2160,
+            }
+        );
     }
 }

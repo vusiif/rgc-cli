@@ -236,6 +236,8 @@ pub struct SessionResponseJson {
     pub capture_method: Option<capture::CaptureMethod>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_satisfied: Option<bool>,
 }
 
 /// Returns the MCP tool definition for `capture_session`.
@@ -350,6 +352,27 @@ pub fn get_session_tool_definition() -> ToolDefinition {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_session_target_fingerprint(
+    target: &capture::CaptureTarget,
+    window_id: Option<u32>,
+    scale: Option<f64>,
+    max_dimension: Option<u32>,
+    around_cursor: Option<u32>,
+    cursor_flag: bool,
+    highlight_cursor_flag: bool,
+    som_flag: bool,
+    privacy_policy: &crate::config::PrivacyPolicy,
+) -> String {
+    format!(
+        "target={target:?}|win_id={window_id:?}|scale={scale:?}|max_dim={max_dimension:?}|around_cursor={around_cursor:?}|cursor={cursor_flag}|hl_cursor={highlight_cursor_flag}|som={som_flag}|masks={:?}|mask_win={:?}|excl_win={:?}|allow_missing={}",
+        privacy_policy.mask_regions,
+        privacy_policy.mask_windows,
+        privacy_policy.exclude_windows,
+        privacy_policy.allow_missing_mask,
+    )
+}
+
 /// Execute the `capture_session` MCP tool.
 pub fn execute_capture_session_tool(arguments: &serde_json::Value) -> ToolCallResult {
     execute_capture_session_tool_inner(arguments).unwrap_or_else(|err| err)
@@ -454,18 +477,23 @@ fn execute_capture_session_tool_inner(
         }
     };
 
-    let c = if let Some(stable_ms) = wait_stable_ms {
-        capture::wait_for_visual_stability(
+    let (c, wait_satisfied) = if let Some(stable_ms) = wait_stable_ms {
+        let (mut captured, satisfied) = capture::wait_for_visual_stability(
             &mut capture_once,
             threshold,
             std::time::Duration::from_millis(stable_ms),
             std::time::Duration::from_millis(wait_timeout_ms),
             std::time::Duration::from_millis(100),
         )
-        .map(|(c, _)| c)
-        .map_err(render_session_err)?
+        .map_err(render_session_err)?;
+        if !satisfied {
+            captured.warnings.push(format!(
+                "wait_stable timed out after {wait_timeout_ms} ms before screen stabilized; returning latest frame"
+            ));
+        }
+        (captured, Some(satisfied))
     } else {
-        capture_once().map_err(render_session_err)?
+        (capture_once().map_err(render_session_err)?, None)
     };
 
     let raw_image = c.image;
@@ -506,18 +534,16 @@ fn execute_capture_session_tool_inner(
     let current_img = pipeline_res.image;
     let manager = get_session_manager();
 
-    let target_fingerprint = format!(
-        "{:?}:scale={:?}:max_dim={:?}:around_cursor={:?}:cursor={}:hl_cursor={}:som={}:masks={}:{}:{}",
-        target,
+    let target_fingerprint = build_session_target_fingerprint(
+        &target,
+        c.window_id,
         scale,
         max_dimension,
         around_cursor,
         cursor_flag,
         highlight_cursor_flag,
         som_flag,
-        privacy_policy.mask_regions.len(),
-        privacy_policy.mask_windows.len(),
-        privacy_policy.exclude_windows.len()
+        &privacy_policy,
     );
 
     // Defer baseline reset until final commit so failed encoding/saving never destroys prior state.
@@ -643,6 +669,7 @@ fn execute_capture_session_tool_inner(
             pipeline_res.transform.canvas_size,
             (output_img.width(), output_img.height()),
         )
+        .with_image_scale_y(pipeline_res.transform.image_scale_y)
         .with_screen_coord_space(pipeline_res.transform.screen_coord_space)
     } else {
         pipeline_res.transform
@@ -668,6 +695,7 @@ fn execute_capture_session_tool_inner(
         } else {
             Some(capture_warnings)
         },
+        wait_satisfied,
     };
 
     if let Ok(json_text) = serde_json::to_string_pretty(&response_json) {
@@ -1047,5 +1075,90 @@ mod tests {
             rec.target_fingerprint,
             "Target::Window('Calc'):scale=None:max_dim=None"
         );
+    }
+
+    #[test]
+    fn test_session_fingerprint_tracks_window_id_and_full_privacy_policy() {
+        use crate::cli::{MaskEffect, MaskRegion, MaskWindow, Region};
+        use crate::config::PrivacyPolicy;
+
+        let target = capture::CaptureTarget::ActiveWindow {
+            options: capture::WindowCaptureOptions::default(),
+        };
+        let policy_a = PrivacyPolicy {
+            mask_regions: vec![MaskRegion {
+                region: Region {
+                    x: 10,
+                    y: 20,
+                    width: 100,
+                    height: 40,
+                },
+                effect: MaskEffect::Blackout,
+            }],
+            mask_windows: vec![MaskWindow {
+                query: "1Password".to_string(),
+                effect: MaskEffect::Blur,
+            }],
+            exclude_windows: vec!["KeePass".to_string()],
+            allow_missing_mask: false,
+        };
+
+        let fp_base = build_session_target_fingerprint(
+            &target,
+            Some(101),
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            &policy_a,
+        );
+
+        // Switching resolved active window ID must invalidate baseline.
+        let fp_other_win = build_session_target_fingerprint(
+            &target,
+            Some(202),
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            &policy_a,
+        );
+        assert_ne!(fp_base, fp_other_win);
+
+        // Changing mask coordinates with identical mask count must invalidate baseline.
+        let mut policy_moved = policy_a.clone();
+        policy_moved.mask_regions[0].region.x = 50;
+        let fp_moved = build_session_target_fingerprint(
+            &target,
+            Some(101),
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            &policy_moved,
+        );
+        assert_ne!(fp_base, fp_moved);
+
+        // Changing mask window query or effect with identical count must invalidate baseline.
+        let mut policy_effect = policy_a.clone();
+        policy_effect.mask_windows[0].effect = MaskEffect::Blackout;
+        let fp_effect = build_session_target_fingerprint(
+            &target,
+            Some(101),
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            &policy_effect,
+        );
+        assert_ne!(fp_base, fp_effect);
     }
 }

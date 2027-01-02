@@ -303,6 +303,10 @@ pub struct CaptureResultJson {
     pub capture_method: Option<CaptureMethod>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<String>>,
+    /// Whether a requested wait condition (`wait_change`, `wait_stable`, `wait_template`,
+    /// `wait_window`) was satisfied before timing out. Omitted when no wait was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_satisfied: Option<bool>,
 }
 
 /// Structured JSON representation of the continuous recording result.
@@ -347,12 +351,14 @@ mod tests {
             mime_type: None,
             capture_method: None,
             warnings: None,
+            wait_satisfied: None,
         };
         let without_b64 = serde_json::to_string(&base).unwrap();
         assert!(!without_b64.contains("imageBase64"));
         assert!(!without_b64.contains("mimeType"));
         assert!(!without_b64.contains("captureMethod"));
         assert!(!without_b64.contains("warnings"));
+        assert!(!without_b64.contains("waitSatisfied"));
 
         let with_b64 = CaptureResultJson {
             image_base64: Some("AQID".to_string()),
@@ -372,11 +378,13 @@ mod tests {
             warnings: Some(vec![
                 "Direct window capture failed; fell back to monitor crop".to_string(),
             ]),
+            wait_satisfied: Some(false),
             ..with_b64
         };
         let fallback_json = serde_json::to_string(&with_fallback).unwrap();
         assert!(fallback_json.contains(r#""captureMethod":"monitor_crop_fallback""#));
         assert!(fallback_json
             .contains(r#""warnings":["Direct window capture failed; fell back to monitor crop"]"#));
+        assert!(fallback_json.contains(r#""waitSatisfied":false"#));
     }
 }

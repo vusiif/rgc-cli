@@ -463,7 +463,9 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
     }
 
     // 4. Perform capture (with optional verify-click or wait-change detection loop)
-    let (raw_captured, action_verification) = if let Some(ref verify_str) = args.verify_click {
+    let (raw_captured, action_verification, wait_satisfied) = if let Some(ref verify_str) =
+        args.verify_click
+    {
         let click_marker = action::parse_click_marker(verify_str).map_err(|e| {
             ApiError::new(ErrorCode::BadArgs, e)
                 .with_stage("verify_click_parsing")
@@ -497,7 +499,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
             args.verify_threshold,
         );
 
-        (follow_up, Some((click_marker, verification)))
+        (follow_up, Some((click_marker, verification)), None)
     } else if let Some(ref win_query) = args.wait_window {
         let timeout = Duration::from_millis(args.wait_timeout);
         let interval = Duration::from_millis(args.wait_interval.max(10));
@@ -531,7 +533,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
         )
         .map_err(ApiError::from)?;
 
-        (captured, None)
+        (captured, None, Some(true))
     } else if let Some(ref tpl_path) = args.wait_template {
         let timeout = Duration::from_millis(args.wait_timeout);
         let interval = Duration::from_millis(args.wait_interval.max(10));
@@ -562,7 +564,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
 
         // capture_target_for_wait already crops the frame to `args.region`; pass `None` for
         // template ROI so non-zero region origins are not double-cropped out of bounds.
-        let (captured, matches) = template::wait_for_template_matches(
+        let (mut captured, matches) = template::wait_for_template_matches(
             || capture_target_for_wait(&args),
             &tpl_img,
             args.template_threshold,
@@ -572,14 +574,19 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
             interval,
         )?;
 
-        if matches.is_empty() {
+        let matched = !matches.is_empty();
+        if !matched {
             debug!(
                 "No template matches found before timeout ({:?}), proceeding with latest frame",
                 timeout
             );
+            captured.warnings.push(format!(
+                "wait_template timed out after {} ms before finding a match; returning latest frame",
+                args.wait_timeout
+            ));
         }
 
-        (captured, None)
+        (captured, None, Some(matched))
     } else if let Some(stable_ms) = args.wait_stable {
         let timeout = Duration::from_millis(args.wait_timeout);
         let interval = Duration::from_millis(args.wait_interval.max(10));
@@ -597,7 +604,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
             }
         }
 
-        let (captured, stabilized) = capture::wait_for_visual_stability(
+        let (mut captured, stabilized) = capture::wait_for_visual_stability(
             || capture_target_for_wait(&args),
             args.diff_threshold,
             stable_duration,
@@ -610,9 +617,13 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
                 "Screen did not stabilize before timeout ({:?}), proceeding with latest frame",
                 timeout
             );
+            captured.warnings.push(format!(
+                "wait_stable timed out after {} ms before screen stabilized; returning latest frame",
+                args.wait_timeout
+            ));
         }
 
-        (captured, None)
+        (captured, None, Some(stabilized))
     } else if args.wait_change {
         let timeout = Duration::from_millis(args.wait_timeout);
         let interval = Duration::from_millis(args.wait_interval.max(10));
@@ -631,7 +642,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
             }
         }
 
-        let (captured, detected_change) = capture::wait_for_visual_change(
+        let (mut captured, detected_change) = capture::wait_for_visual_change(
             || capture_target_for_wait(&args),
             args.diff_threshold,
             timeout,
@@ -643,11 +654,15 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
                 "No visual change detected before timeout ({:?}), proceeding with latest frame",
                 timeout
             );
+            captured.warnings.push(format!(
+                "wait_change timed out after {} ms before visual change was detected; returning latest frame",
+                args.wait_timeout
+            ));
         }
 
-        (captured, None)
+        (captured, None, Some(detected_change))
     } else {
-        (capture_target(&args)?, None)
+        (capture_target(&args)?, None, None)
     };
 
     // Parse click markers and drag trajectories
@@ -965,6 +980,7 @@ fn run(mut args: Cli) -> Result<(), ApiError> {
             } else {
                 Some(capture_warnings)
             },
+            wait_satisfied,
         };
         print_json_success(result_payload)?;
     }

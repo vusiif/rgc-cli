@@ -439,14 +439,16 @@ impl MaskWindowInput {
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum HwndInput {
-    Int(u32),
+    Unsigned(u64),
+    Signed(i64),
     Str(String),
 }
 
 impl HwndInput {
-    fn into_u32(self) -> Result<u32, ApiError> {
+    fn into_u64(self) -> Result<u64, ApiError> {
         match self {
-            HwndInput::Int(v) => Ok(v),
+            HwndInput::Unsigned(v) => Ok(v),
+            HwndInput::Signed(v) => Ok(v as u64),
             HwndInput::Str(s) => capture::parse_hwnd_arg(&s).map_err(bad_args),
         }
     }
@@ -662,7 +664,7 @@ fn bad_args(msg: impl Into<String>) -> ApiError {
 
 fn resolve_target(
     params: &StdioCaptureParams,
-    hwnd: Option<u32>,
+    hwnd: Option<u64>,
     capture_timeout_ms: u64,
     coords: CoordMode,
     region_present: bool,
@@ -949,7 +951,7 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
         Some(raw) => PngCompression::from_str(raw).map_err(bad_args)?,
         None => PngCompression::Fast,
     };
-    let parsed_hwnd = params.hwnd.take().map(HwndInput::into_u32).transpose()?;
+    let parsed_hwnd = params.hwnd.take().map(HwndInput::into_u64).transpose()?;
     let region = params
         .region
         .take()
@@ -1089,12 +1091,12 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
     let wait_interval = Duration::from_millis(wait_interval_ms);
     let target_desc = format!("{target:?}");
 
-    let raw_captured = if params.wait_window.is_some() {
+    let (raw_captured, wait_satisfied) = if params.wait_window.is_some() {
         let selector = match &target {
             CaptureTarget::Window { selector, .. } => selector.clone(),
             _ => WindowSelector::from_query(params.wait_window.as_deref().unwrap_or_default()),
         };
-        backend.wait_for_window(
+        let captured = backend.wait_for_window(
             &selector,
             region.as_ref(),
             WindowCaptureOptions {
@@ -1107,12 +1109,13 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
             },
             wait_timeout,
             wait_interval,
-        )?
+        )?;
+        (captured, Some(true))
     } else if let Some(ref tpl_str) = params.wait_template {
         let tpl_img = load_untrusted_image_input(tpl_str, "wait_template").map_err(bad_args)?;
         // backend.capture_target already crops the frame to `region`; pass `None` for template ROI
         // so non-zero region origins are not double-cropped out of bounds.
-        let (captured, matches) = template::wait_for_template_matches(
+        let (mut captured, matches) = template::wait_for_template_matches(
             || {
                 let raw = backend.capture_target(target.clone(), region.as_ref(), coords)?;
                 sanitize_captured_for_wait(raw, coords, &privacy_policy)
@@ -1124,12 +1127,17 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
             wait_timeout,
             wait_interval,
         )?;
-        if matches.is_empty() {
+        let matched = !matches.is_empty();
+        if !matched {
             debug!("No wait_template match before timeout; proceeding with latest frame");
+            captured.warnings.push(format!(
+                "wait_template timed out after {} ms before finding a match; returning latest frame",
+                wait_timeout.as_millis()
+            ));
         }
-        captured
+        (captured, Some(matched))
     } else if let Some(stable_ms) = params.wait_stable {
-        let (captured, _) = capture::wait_for_visual_stability(
+        let (mut captured, stabilized) = capture::wait_for_visual_stability(
             || {
                 let raw = backend.capture_target(target.clone(), region.as_ref(), coords)?;
                 sanitize_captured_for_wait(raw, coords, &privacy_policy)
@@ -1139,9 +1147,16 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
             wait_timeout,
             wait_interval,
         )?;
-        captured
+        if !stabilized {
+            debug!("Screen did not stabilize before timeout; proceeding with latest frame");
+            captured.warnings.push(format!(
+                "wait_stable timed out after {} ms before screen stabilized; returning latest frame",
+                wait_timeout.as_millis()
+            ));
+        }
+        (captured, Some(stabilized))
     } else if params.wait_change {
-        let (captured, _) = capture::wait_for_visual_change(
+        let (mut captured, detected_change) = capture::wait_for_visual_change(
             || {
                 let raw = backend.capture_target(target.clone(), region.as_ref(), coords)?;
                 sanitize_captured_for_wait(raw, coords, &privacy_policy)
@@ -1150,9 +1165,19 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
             wait_timeout,
             wait_interval,
         )?;
-        captured
+        if !detected_change {
+            debug!("No visual change detected before timeout; proceeding with latest frame");
+            captured.warnings.push(format!(
+                "wait_change timed out after {} ms before visual change was detected; returning latest frame",
+                wait_timeout.as_millis()
+            ));
+        }
+        (captured, Some(detected_change))
     } else {
-        backend.capture_target(target, region.as_ref(), coords)?
+        (
+            backend.capture_target(target, region.as_ref(), coords)?,
+            None,
+        )
     };
 
     let session_key = params
@@ -1311,6 +1336,7 @@ fn execute_stdio_capture_with_config<B: StdioBackend>(
         mime_type,
         capture_method: pipeline_result.capture_method,
         warnings: warnings_out,
+        wait_satisfied,
     })
 }
 
@@ -2206,5 +2232,97 @@ mod tests {
             "LRU cache must survive an invalid input line"
         );
         assert_eq!(lines[3]["ok"], true);
+    }
+
+    #[test]
+    fn test_stdio_wait_timeout_reports_wait_satisfied_false_and_warning() {
+        let identical = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            32,
+            32,
+            image::Rgba([20, 20, 20, 255]),
+        ));
+        let mut backend = MockBackend::new(vec![identical.clone(), identical.clone(), identical]);
+        let mut cache = StdioFrameCache::new();
+        let cfg = RgcConfig::default();
+
+        // wait_change with unchanging frames times out -> waitSatisfied == Some(false) + warning
+        let p_change: StdioCaptureParams = serde_json::from_str(
+            r#"{"wait_change":true,"wait_timeout":30,"wait_interval":10,"include_image":false}"#,
+        )
+        .unwrap();
+        let res_change =
+            execute_stdio_capture_with_config(p_change, &mut cache, &mut backend, &cfg).unwrap();
+        assert_eq!(res_change.wait_satisfied, Some(false));
+        assert!(
+            res_change
+                .warnings
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|w| w.contains("wait_change timed out")),
+            "Expected timeout warning, got: {:?}",
+            res_change.warnings
+        );
+
+        // wait_stable on constantly changing frames times out -> waitSatisfied == Some(false)
+        let mut alternating = Vec::new();
+        for i in 0..10 {
+            let v = if i % 2 == 0 { 0 } else { 255 };
+            alternating.push(DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                32,
+                32,
+                image::Rgba([v, v, v, 255]),
+            )));
+        }
+        let mut alt_backend = MockBackend::new(alternating);
+        let p_stable: StdioCaptureParams = serde_json::from_str(
+            r#"{"wait_stable":80,"wait_timeout":40,"wait_interval":10,"include_image":false}"#,
+        )
+        .unwrap();
+        let res_stable =
+            execute_stdio_capture_with_config(p_stable, &mut cache, &mut alt_backend, &cfg)
+                .unwrap();
+        assert_eq!(res_stable.wait_satisfied, Some(false));
+        assert!(res_stable
+            .warnings
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|w| w.contains("wait_stable timed out")));
+
+        // wait_change when frame actually changes -> waitSatisfied == Some(true), no timeout warning
+        let dark = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            32,
+            32,
+            image::Rgba([0, 0, 0, 255]),
+        ));
+        let bright = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            32,
+            32,
+            image::Rgba([255, 255, 255, 255]),
+        ));
+        let mut change_backend = MockBackend::new(vec![dark, bright]);
+        let p_ok: StdioCaptureParams = serde_json::from_str(
+            r#"{"wait_change":true,"wait_timeout":200,"wait_interval":10,"include_image":false}"#,
+        )
+        .unwrap();
+        let res_ok =
+            execute_stdio_capture_with_config(p_ok, &mut cache, &mut change_backend, &cfg).unwrap();
+        assert_eq!(res_ok.wait_satisfied, Some(true));
+        assert!(res_ok.warnings.is_none());
+
+        // 64-bit sign-extended negative i64 and hex HWND inputs parse cleanly
+        let p_neg: StdioCaptureParams =
+            serde_json::from_str(r#"{"hwnd":-2147418080,"include_image":false}"#).unwrap();
+        assert_eq!(
+            p_neg.hwnd.unwrap().into_u64().unwrap(),
+            0xFFFF_FFFF_8001_0020
+        );
+        let p_hex64: StdioCaptureParams =
+            serde_json::from_str(r#"{"hwnd":"0x00000001000B0CAC","include_image":false}"#).unwrap();
+        assert_eq!(
+            p_hex64.hwnd.unwrap().into_u64().unwrap(),
+            0x0000_0001_000B_0CAC
+        );
     }
 }

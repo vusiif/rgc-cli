@@ -416,14 +416,15 @@ pub struct Cli {
     )]
     pub window: Option<String>,
 
-    /// Explicit window handle / ID to capture (supports decimal ID or 0x-prefixed hex HWND)
+    /// Explicit window handle / ID to capture (supports 64-bit decimal, sign-extended negative decimal, or 0x-prefixed hex HWND)
     #[arg(
         long = "hwnd",
         value_name = "HEX|DEC",
+        allow_hyphen_values = true,
         value_parser = crate::capture::parse_hwnd_arg,
         conflicts_with_all = ["monitor", "active_window", "all_monitors"]
     )]
-    pub hwnd: Option<u32>,
+    pub hwnd: Option<u64>,
 
     /// Filter target window by owning process ID (PID); composable with -w / --hwnd / --process
     #[arg(

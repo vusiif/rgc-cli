@@ -444,8 +444,13 @@ pub fn execute_image_pipeline(
         security_max_dim,
     );
 
-    let actual_scale = if canvas_w > 0 {
+    let actual_scale_x = if canvas_w > 0 {
         current_img.width() as f64 / canvas_w as f64
+    } else {
+        1.0
+    };
+    let actual_scale_y = if canvas_h > 0 {
+        current_img.height() as f64 / canvas_h as f64
     } else {
         1.0
     };
@@ -499,39 +504,50 @@ pub fn execute_image_pipeline(
         origin,
         scale_factor,
         effective_crop_offset,
-        actual_scale,
+        actual_scale_x,
         diff_crop_offset,
         (canvas_w, canvas_h),
         (rgba.width(), rgba.height()),
     )
+    .with_image_scale_y(actual_scale_y)
     .with_screen_coord_space(screen_coord_space);
 
     // Stage 5 (Analysis): Set-of-Mark (SoM) UI element detection & OS accessibility fusion
     // Executed on the clean buffer BEFORE visual overlays (grid, diff box, watermark) so
     // synthetic overlay lines/text never pollute edge detection or template matching.
-    let detected_elements = if options.som {
-        let effective_som_threshold = if options.som_threshold == 0 {
-            25
-        } else {
-            options.som_threshold
-        };
-        let effective_som_max = if options.som_max_elements == 0 {
-            50
-        } else {
-            options.som_max_elements
-        };
-        let mut elements =
-            som::detect_ui_elements_from_rgba(&rgba, effective_som_threshold, effective_som_max);
+    // Supports `--som` alone, `--accessibility` alone, or both fused together.
+    let detected_elements = if options.som || options.accessibility {
+        let mut elements = if options.som {
+            let effective_som_threshold = if options.som_threshold == 0 {
+                25
+            } else {
+                options.som_threshold
+            };
+            let effective_som_max = if options.som_max_elements == 0 {
+                50
+            } else {
+                options.som_max_elements
+            };
+            let mut elems = som::detect_ui_elements_from_rgba(
+                &rgba,
+                effective_som_threshold,
+                effective_som_max,
+            );
 
-        // Enrich each detected UI element with exact global OS desktop coordinates
-        for elem in &mut elements {
-            let (screen_cx, screen_cy) = transform.image_to_screen(elem.center_x, elem.center_y);
-            let (screen_tl_x, screen_tl_y) = transform.image_to_screen(elem.x, elem.y);
-            elem.screen_center_x = Some(screen_cx);
-            elem.screen_center_y = Some(screen_cy);
-            elem.screen_x = Some(screen_tl_x);
-            elem.screen_y = Some(screen_tl_y);
-        }
+            // Enrich each detected UI element with exact global OS desktop coordinates
+            for elem in &mut elems {
+                let (screen_cx, screen_cy) =
+                    transform.image_to_screen(elem.center_x, elem.center_y);
+                let (screen_tl_x, screen_tl_y) = transform.image_to_screen(elem.x, elem.y);
+                elem.screen_center_x = Some(screen_cx);
+                elem.screen_center_y = Some(screen_cy);
+                elem.screen_x = Some(screen_tl_x);
+                elem.screen_y = Some(screen_tl_y);
+            }
+            elems
+        } else {
+            Vec::new()
+        };
 
         // Spatial fusion with OS accessibility semantics (exclude BOTH exclude_windows & mask_windows)
         if options.accessibility {
@@ -612,8 +628,10 @@ pub fn execute_image_pipeline(
         options.tag.as_deref(),
     );
 
-    if let Some(ref elements) = detected_elements {
-        som::draw_som_overlay_in_place(&mut rgba, elements);
+    if options.som {
+        if let Some(ref elements) = detected_elements {
+            som::draw_som_overlay_in_place(&mut rgba, elements);
+        }
     }
 
     if let (Some(ref tpl_opts), Some(ref matches)) = (&options.template_match, &template_matches) {
@@ -1746,5 +1764,111 @@ mod tests {
             shifted,
             vec![(0, 0, 90, 70, crate::cli::MaskEffect::Blackout)]
         );
+    }
+
+    #[test]
+    fn test_standalone_accessibility_without_som_returns_filtered_elements_without_overlay() {
+        let base_color = image::Rgba([40, 80, 120, 255]);
+        let rgba = RgbaImage::from_pixel(300, 200, base_color);
+
+        let a11y_nodes = vec![
+            // Inside redacted region -> must be stripped
+            crate::accessibility::AccessibilityNode::new(
+                10,
+                10,
+                80,
+                30,
+                "Edit",
+                Some("Password".to_string()),
+                true,
+            ),
+            // Visible interactive button -> must be returned
+            crate::accessibility::AccessibilityNode::new(
+                140,
+                80,
+                100,
+                36,
+                "Button",
+                Some("Sign In".to_string()),
+                true,
+            ),
+        ];
+
+        let options = PipelineOptions {
+            som: false,
+            accessibility: true,
+            manual_masks: vec![MaskRegion {
+                region: crate::cli::Region {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 60,
+                },
+                effect: crate::cli::MaskEffect::Blackout,
+            }],
+            coords_mode: CoordMode::Physical,
+            a11y_nodes_override: Some(a11y_nodes),
+            screen_coord_space_override: Some(ScreenCoordSpace::Physical),
+            ..Default::default()
+        };
+
+        let res = execute_image_pipeline(
+            DynamicImage::ImageRgba8(rgba),
+            1.0,
+            (0, 0),
+            Some((0, 0)),
+            &options,
+        )
+        .expect("Standalone accessibility pipeline must succeed");
+
+        let elements = res
+            .elements
+            .expect("Standalone accessibility must populate elements");
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].label.as_deref(), Some("Sign In"));
+        assert_eq!(elements[0].source.as_deref(), Some("accessibility"));
+        assert_eq!(elements[0].screen_center_x, Some(190));
+        assert_eq!(elements[0].screen_center_y, Some(98));
+
+        // Because `som` is false, no SoM badge overlay should be drawn over the button area.
+        assert_eq!(res.image.to_rgba8().get_pixel(140, 80), &base_color);
+    }
+
+    #[test]
+    fn test_pipeline_dual_axis_image_scale_eliminates_bottom_right_drift() {
+        // 1920x1080 resized to max_dimension=1000 produces 1000x563 where scale_x != scale_y.
+        let rgba = RgbaImage::from_pixel(1920, 1080, image::Rgba([10, 20, 30, 255]));
+        let options = PipelineOptions {
+            max_dimension: Some(1000),
+            screen_coord_space_override: Some(ScreenCoordSpace::Physical),
+            ..Default::default()
+        };
+
+        let res = execute_image_pipeline(
+            DynamicImage::ImageRgba8(rgba),
+            1.0,
+            (0, 0),
+            Some((0, 0)),
+            &options,
+        )
+        .expect("Downscaled pipeline must succeed");
+
+        assert_eq!(res.image.width(), 1000);
+        let out_h = res.image.height();
+        assert_eq!(out_h, 563);
+
+        // Verify bottom-right edge maps back accurately to (1920, 1080) without 1px vertical drift.
+        assert_eq!(res.transform.image_to_screen(1000, out_h), (1920, 1080));
+        assert_eq!(
+            res.transform.screen_to_image(1920, 1080),
+            (1000, out_h as i32)
+        );
+
+        // Serialization round-trip preserves distinct imageScaleY.
+        let json = serde_json::to_string(&res.coordinates).unwrap();
+        assert!(json.contains("imageScaleY"));
+        let decoded: crate::coords::CoordinateSpaceInfo = serde_json::from_str(&json).unwrap();
+        let rebuilt = decoded.to_transform();
+        assert_eq!(rebuilt.image_to_screen(1000, out_h), (1920, 1080));
     }
 }

@@ -68,8 +68,8 @@ impl Default for WindowCaptureOptions {
 pub struct WindowSelector {
     /// Generic query: decimal ID, `0x`-prefixed hex HWND, window title, or app/process name.
     pub query: Option<String>,
-    /// Explicit numeric window ID / HWND (`--hwnd`).
-    pub hwnd: Option<u32>,
+    /// Explicit numeric window ID / HWND (`--hwnd`, supports 64-bit unsigned/hex and sign-extended `isize` handles).
+    pub hwnd: Option<u64>,
     /// Process ID filter (`--pid`).
     pub pid: Option<u32>,
     /// Application / process name filter (`--process`).
@@ -121,7 +121,11 @@ impl WindowSelector {
     pub fn describe(&self) -> String {
         let mut parts = Vec::new();
         if let Some(hwnd) = self.hwnd {
-            parts.push(format!("hwnd=0x{:08X}", hwnd));
+            if hwnd <= u32::MAX as u64 {
+                parts.push(format!("hwnd=0x{:08X}", hwnd));
+            } else {
+                parts.push(format!("hwnd=0x{:016X}", hwnd));
+            }
         }
         if let Some(pid) = self.pid {
             parts.push(format!("pid={pid}"));
@@ -185,7 +189,8 @@ impl WindowSelector {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        if let Some(id) = self.hwnd {
+        if let Some(raw_hwnd) = self.hwnd {
+            let id = normalize_hwnd_to_window_id(raw_hwnd)?;
             match query_trimmed {
                 None => Some(id),
                 Some(q) if parse_window_id(q) == Some(id) => Some(id),
@@ -197,9 +202,10 @@ impl WindowSelector {
     }
 }
 
-/// Parse a window identifier from either a decimal `u32` (e.g. `"724140"`) or a `0x`/`0X`-prefixed
-/// hexadecimal HWND (e.g. `"0x000B0CAC"`).
-pub fn parse_window_id(s: &str) -> Option<u32> {
+/// Parse a 64-bit window handle (`HWND`) from decimal `u64`, signed 64-bit `isize` decimal
+/// (e.g. sign-extended `-2147418080`), or `0x`/`0X`-prefixed hexadecimal (e.g. `"0x000B0CAC"` or
+/// `"0xFFFFFFFF80010020"`).
+pub fn parse_hwnd_u64(s: &str) -> Option<u64> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return None;
@@ -211,15 +217,38 @@ pub fn parse_window_id(s: &str) -> Option<u32> {
         if hex.is_empty() {
             return None;
         }
-        u32::from_str_radix(hex, 16).ok()
+        u64::from_str_radix(hex, 16).ok()
+    } else if trimmed.starts_with('-') {
+        trimmed.parse::<i64>().ok().map(|v| v as u64)
     } else {
-        trimmed.parse::<u32>().ok()
+        trimmed.parse::<u64>().ok()
     }
 }
 
-/// Clap value parser for `--hwnd <HEX|DEC>`.
-pub fn parse_hwnd_arg(s: &str) -> Result<u32, String> {
-    parse_window_id(s).ok_or_else(|| {
+/// Normalize a 64-bit window handle to the 32-bit `xcap::Window::id()` domain without silent
+/// truncation of arbitrary high bits.
+///
+/// Per Win32 32/64-bit handle interoperability rules, valid 64-bit user-mode `HWND`s are
+/// sign-extended 32-bit values (`0x0000_0000_xxxx_xxxx` or `0xFFFF_FFFF_8xxx_xxxx`). Handles with
+/// other non-zero upper 32 bits return `None` instead of aliasing an unrelated window.
+pub fn normalize_hwnd_to_window_id(hwnd: u64) -> Option<u32> {
+    if hwnd <= u32::MAX as u64 || (hwnd as i64) == (hwnd as i32 as i64) {
+        Some(hwnd as u32)
+    } else {
+        None
+    }
+}
+
+/// Parse a window identifier from a decimal ID, signed 64-bit sign-extended `HWND`, or
+/// `0x`/`0X`-prefixed hexadecimal `HWND` (e.g. `"724140"`, `"0x000B0CAC"`, `"0xFFFFFFFF80010020"`).
+pub fn parse_window_id(s: &str) -> Option<u32> {
+    parse_hwnd_u64(s).and_then(normalize_hwnd_to_window_id)
+}
+
+/// Clap value parser for `--hwnd <HEX|DEC>` accepting 64-bit unsigned, sign-extended negative
+/// decimal, or `0x`-prefixed hexadecimal window handles.
+pub fn parse_hwnd_arg(s: &str) -> Result<u64, String> {
+    parse_hwnd_u64(s).ok_or_else(|| {
         format!(
             "Invalid window handle '{s}': expected decimal ID or 0x-prefixed hex HWND (e.g. 0x000B0CAC or 724140)"
         )
@@ -585,9 +614,14 @@ fn select_window_index_generic<W: WindowCandidate>(
     // Pass 1 (Fast-Path): Explicit `--hwnd` or numeric/hex ID in `query`.
     // Checks ONLY `cand_id()` across windows before touching `title()`, `app_name()`, or `class_name`.
     // Never applies noise filtering so explicit ID/HWND lookups always succeed.
-    let explicit_id = selector
-        .hwnd
-        .or_else(|| query_trimmed.and_then(parse_window_id));
+    let explicit_id = if let Some(raw_hwnd) = selector.hwnd {
+        let Some(id) = normalize_hwnd_to_window_id(raw_hwnd) else {
+            return Err(CaptureError::WindowNotFound(selector.describe()));
+        };
+        Some(id)
+    } else {
+        query_trimmed.and_then(parse_window_id)
+    };
 
     if let Some(target_id) = explicit_id {
         let mut id_matches = Vec::new();
@@ -3265,5 +3299,52 @@ mod tests {
             0, 0, 1000, 600, 960, 0, 1280, 720, 1.5,
         )
         .is_none());
+    }
+
+    #[test]
+    fn test_parse_hwnd_64bit_and_sign_extended_handling() {
+        // Standard 32-bit decimal and hex handles
+        assert_eq!(parse_hwnd_arg("0x000B0CAC").unwrap(), 0x000B_0CAC);
+        assert_eq!(normalize_hwnd_to_window_id(0x000B_0CAC), Some(0x000B_0CAC));
+
+        // Win32 sign-extended 64-bit HWND (both hex and negative decimal isize form)
+        let sign_ext_hex = parse_hwnd_arg("0xFFFFFFFF80010020").unwrap();
+        let sign_ext_neg = parse_hwnd_arg("-2147418080").unwrap();
+        assert_eq!(sign_ext_hex, 0xFFFF_FFFF_8001_0020);
+        assert_eq!(sign_ext_neg, 0xFFFF_FFFF_8001_0020);
+        assert_eq!(normalize_hwnd_to_window_id(sign_ext_hex), Some(0x8001_0020));
+        assert_eq!(parse_window_id("0xFFFFFFFF80010020"), Some(0x8001_0020));
+        assert_eq!(parse_window_id("-2147418080"), Some(0x8001_0020));
+
+        // Non-sign-extended upper 32 bits must parse as u64 but NEVER silently truncate to low 32 bits
+        let high_bits = parse_hwnd_arg("0x0000000100000042").unwrap();
+        assert_eq!(high_bits, 0x0000_0001_0000_0042);
+        assert_eq!(normalize_hwnd_to_window_id(high_bits), None);
+        assert_eq!(parse_window_id("0x0000000100000042"), None);
+
+        // Selection with sign-extended HWND matches 0x8001_0020; arbitrary upper bits return WindowNotFound
+        let candidates = vec![
+            MockWindow::new(0x8001_0020, 100, "Target", "app"),
+            MockWindow::new(0x0000_0042, 101, "Other", "other"),
+        ];
+        let matched = select_window_index_generic(
+            &candidates,
+            &WindowSelector {
+                hwnd: Some(sign_ext_neg),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(matched, 0);
+
+        let err = select_window_index_generic(
+            &candidates,
+            &WindowSelector {
+                hwnd: Some(high_bits),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, CaptureError::WindowNotFound(_)));
     }
 }
