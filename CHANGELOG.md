@@ -9,6 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.13.4] - 2027-01-02
+
+### Fixed
+- **Wait Timeout Semantics & Template Matching Contracts**:
+  - Added `waitSatisfied` to `CaptureResultJson` (CLI / `--stdio`) and `SessionResponseJson` (MCP `capture_session`), plus structured `Wait Status` output and timeout warnings in MCP `capture_screen`, so callers can distinguish satisfied waits from timeout fallback frames (`wait_change`, `wait_stable`, `wait_template`, `wait_window`).
+  - Updated MCP `find_template` to return `is_error: true` when `waitTimeoutMs > 0` times out with zero matches (preserving non-error empty results for one-shot `waitTimeoutMs == 0` probes).
+- **Privacy Redaction, Session Fingerprints & Standalone Accessibility**:
+  - Eliminated UIA accessibility metadata leakage and double pixel redaction in wait-loop capture paths via `pre_applied_redactions` and `shift_redactions_for_crop`.
+  - Enabled standalone `--accessibility` / `accessibility: true` extraction without requiring `--som`, preserving full privacy redaction filtering while omitting SoM visual overlays when `som: false`.
+  - Hardened `--stdio` `diff_with_prev` cache keys and MCP `capture_session` `target_fingerprint` with resolved `window_id` and full privacy mask rules (`mask_regions`, `mask_windows`, `exclude_windows`, `allow_missing_mask`).
+  - Omitted raw `session_id` values from diagnostic logs to satisfy CodeQL log-injection hygiene.
+- **Cross-Platform HiDPI, Coordinates, Panorama & Regions**:
+  - Fixed Linux/X11 HiDPI window fallback cropping (`compute_linux_physical_monitor_relative_crop`), mixed-DPI panorama layout (`PanoramaCoordMode::PerMonitorPhysical`), and `--list-monitors` physical unit normalization (`normalize_monitor_info_bounds`).
+  - Fixed mixed-DPI macOS panorama gaps/overlaps (`PanoramaCoordMode::UnifiedLogical`) and replaced silent 16384px clamping with explicit `CanvasTooLarge` errors.
+  - Added independent `image_scale_y` tracking in `CoordinateTransform` / `CoordinateSpaceInfo` to eliminate ~1px vertical rounding drift on downscaled images.
+  - Added `resolve_crop_region_with_origin` so negative virtual-desktop crop origins work seamlessly on secondary monitors and multi-monitor panoramas while still rejecting out-of-bounds regions on non-negative canvases.
+- **64-bit HWND, Action Verification, Stdio Resilience & Windows Capture**:
+  - Widened `--hwnd`, `--stdio` `hwnd`, and MCP `hwnd` parsing to 64-bit (`u64`, 64-bit hex, and sign-extended negative `i64`/`isize`), rejecting silent truncation of arbitrary upper 32 bits.
+  - Restricted `verify_action_change` pixel comparison to overlapping frame dimensions so mismatched frame sizes do not trigger false-positive diffs.
+  - Kept persistent `--stdio` loops and LRU caches alive on oversized or invalid UTF-8 input lines instead of terminating the process.
+  - Patched `xcap` on Windows with `PrintWindow` fallback (3s timeout cap + `SendMessageTimeoutW` hang protection) for owned popup windows.
+  - Removed redundant `package.homepage` from `Cargo.toml`.
+
+### Documentation
+- Added `winget install vusiif.rgc-cli` instructions to `README.md` and `README_zh.md`.
+
+---
+
 ## [2.13.3] - 2026-12-27
 
 ### Improved
